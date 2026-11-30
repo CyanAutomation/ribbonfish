@@ -20,6 +20,45 @@ function percentile(values: number[], proportion: number): number | null {
   return sorted[Math.max(0, Math.ceil(sorted.length * proportion) - 1)];
 }
 
+function summarizeHostRequestStats(jobs: Array<Record<string, any>>) {
+  const hosts = new Map<string, {
+    host: string;
+    sample_count: number;
+    requestCount: number;
+    cacheHitCount: number;
+    queuedRequestCount: number;
+    cooldownSkippedRequestCount: number;
+    queueWaitMs: number;
+    peakConcurrency: number;
+  }>();
+  for (const job of jobs) {
+    let stats: unknown;
+    try { stats = JSON.parse(typeof job.api_host_request_stats_json === "string" ? job.api_host_request_stats_json : "[]"); }
+    catch { continue; }
+    if (!Array.isArray(stats)) continue;
+    for (const item of stats) {
+      if (!item || typeof item !== "object" || typeof item.host !== "string" || !item.host) continue;
+      const host = hosts.get(item.host) ?? {
+        host: item.host, sample_count: 0, requestCount: 0, cacheHitCount: 0,
+        queuedRequestCount: 0, cooldownSkippedRequestCount: 0, queueWaitMs: 0, peakConcurrency: 0,
+      };
+      const count = (key: string) => {
+        const value = Number((item as Record<string, unknown>)[key]);
+        return Number.isFinite(value) && value > 0 ? value : 0;
+      };
+      host.sample_count += 1;
+      host.requestCount += count("requestCount");
+      host.cacheHitCount += count("cacheHitCount");
+      host.queuedRequestCount += count("queuedRequestCount");
+      host.cooldownSkippedRequestCount += count("cooldownSkippedRequestCount");
+      host.queueWaitMs += count("queueWaitMs");
+      host.peakConcurrency = Math.max(host.peakConcurrency, count("peakConcurrency"));
+      hosts.set(host.host, host);
+    }
+  }
+  return [...hosts.values()].sort((a, b) => a.host.localeCompare(b.host));
+}
+
 function summarizeApiDashboardJobs(jobs: Array<Record<string, any>>) {
   const succeeded = jobs.filter((job) => job.status === "succeeded");
   const failed = jobs.filter((job) => job.status === "failed");
@@ -51,6 +90,7 @@ function summarizeApiDashboardJobs(jobs: Array<Record<string, any>>) {
     render_failures: jobs.filter((job) => Number(job.api_render_failed) === 1).length,
     content_hash_matches: succeeded.filter((job) => Number(job.api_content_hash_match) === 1).length,
     asset_reuses: succeeded.filter((job) => Number(job.api_asset_reused) === 1).length,
+    host_request_stats: summarizeHostRequestStats(jobs),
   };
 }
 
@@ -75,12 +115,12 @@ export async function readApiDashboards(env: WorkerEnvironment) {
     "FROM capture_targets t WHERE t.capture_type = 'api-dashboard' ORDER BY t.created_at DESC LIMIT 100",
   ).all(), env.DB.prepare(
     "WITH ranked AS (SELECT j.capture_id, j.status, j.attempts, j.created_at, j.api_fetch_ms, j.api_render_ms, j.api_total_ms, j.api_render_failed, j.api_asset_reused, " +
-    "j.api_request_count, j.api_not_modified_count, j.api_cache_hit_count, j.api_failed_request_count, j.api_response_bytes, j.api_content_hash_match, j.api_outcome, " +
+    "j.api_request_count, j.api_not_modified_count, j.api_cache_hit_count, j.api_host_request_stats_json, j.api_failed_request_count, j.api_response_bytes, j.api_content_hash_match, j.api_outcome, " +
     "ROW_NUMBER() OVER (PARTITION BY j.capture_id ORDER BY j.created_at DESC, j.job_id DESC) AS sample_rank " +
     "FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id " +
     "WHERE t.capture_type = 'api-dashboard' AND j.created_at >= ?) " +
     "SELECT capture_id, status, attempts, created_at, api_fetch_ms, api_render_ms, api_total_ms, api_render_failed, api_asset_reused, api_request_count, " +
-    "api_not_modified_count, api_cache_hit_count, api_failed_request_count, api_response_bytes, api_content_hash_match, api_outcome " +
+    "api_not_modified_count, api_cache_hit_count, api_host_request_stats_json, api_failed_request_count, api_response_bytes, api_content_hash_match, api_outcome " +
     "FROM ranked WHERE sample_rank <= 100 ORDER BY capture_id, created_at DESC",
   ).bind(Date.now() - 30 * 24 * 60 * 60 * 1000).all()]);
   const jobsByCapture = new Map<string, Array<Record<string, any>>>();

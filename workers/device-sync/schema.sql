@@ -184,6 +184,7 @@ CREATE TABLE IF NOT EXISTS capture_jobs (
   api_request_count INTEGER NOT NULL DEFAULT 0 CHECK (api_request_count >= 0),
   api_not_modified_count INTEGER NOT NULL DEFAULT 0 CHECK (api_not_modified_count >= 0),
   api_cache_hit_count INTEGER NOT NULL DEFAULT 0 CHECK (api_cache_hit_count >= 0),
+  api_host_request_stats_json TEXT NOT NULL DEFAULT '[]',
   api_failed_request_count INTEGER NOT NULL DEFAULT 0 CHECK (api_failed_request_count >= 0),
   api_response_bytes INTEGER NOT NULL DEFAULT 0 CHECK (api_response_bytes >= 0),
   api_source_count INTEGER NOT NULL DEFAULT 0 CHECK (api_source_count >= 0),

@@ -822,9 +822,16 @@ test("API dashboard captures bypass Browser Run budgets and reuse the shared pla
       cacheHits: listed[0].recent_metrics.worker_cache_hits,
       contentHashMatches: listed[0].recent_metrics.content_hash_matches,
       renders: listed[0].recent_metrics.render_operations,
-    }, { samples: 2, successes: 2, failures: 0, requests: 1, cacheHits: 1, contentHashMatches: 1, renders: 1 });
-    const successfulJobMetrics = { ...sqlite.prepare("SELECT api_total_ms > 0 AS total_measured, api_request_count, api_cache_hit_count, api_response_bytes > 0 AS bytes_measured, api_source_count, api_outcome FROM capture_jobs WHERE capture_id = ? AND status = 'succeeded' ORDER BY created_at DESC LIMIT 1").get(dashboard.capture_id) };
-    assert.deepEqual(successfulJobMetrics, { total_measured: 1, api_request_count: 0, api_cache_hit_count: 1, bytes_measured: 0, api_source_count: 1, api_outcome: "complete" });
+      hostStats: listed[0].recent_metrics.host_request_stats.map((host) => ({
+        host: host.host, sample_count: host.sample_count, requests: host.requestCount,
+        cacheHits: host.cacheHitCount, peakConcurrency: host.peakConcurrency,
+      })),
+    }, { samples: 2, successes: 2, failures: 0, requests: 1, cacheHits: 1, contentHashMatches: 1, renders: 1,
+      hostStats: [{ host: "status.example.org", sample_count: 2, requests: 1, cacheHits: 1, peakConcurrency: 1 }] });
+    const successfulJobMetrics = { ...sqlite.prepare("SELECT api_total_ms > 0 AS total_measured, api_request_count, api_cache_hit_count, api_host_request_stats_json, api_response_bytes > 0 AS bytes_measured, api_source_count, api_outcome FROM capture_jobs WHERE capture_id = ? AND status = 'succeeded' ORDER BY created_at DESC LIMIT 1").get(dashboard.capture_id) };
+    assert.deepEqual(successfulJobMetrics, { total_measured: 1, api_request_count: 0, api_cache_hit_count: 1,
+      api_host_request_stats_json: '[{"host":"status.example.org","requestCount":0,"cacheHitCount":1,"queuedRequestCount":0,"cooldownSkippedRequestCount":0,"queueWaitMs":0,"peakConcurrency":0}]',
+      bytes_measured: 0, api_source_count: 1, api_outcome: "complete" });
     const updated = await handleAdminRequest(await request(`/admin/api/api-dashboards/${dashboard.capture_id}`, {
       method: "PATCH", body: { capture_interval_seconds: 60 },
     }), env);

@@ -400,7 +400,8 @@ test("API dashboard editor adds provider-aware sources and preserves existing ID
       api_render_ms: 0,
       api_total_ms: 300,
       api_asset_reused: 1,
-      recent_metrics: { sample_count: 8, successes: 7, failures: 1, completed_count: 8, retry_attempts: 2, partial_source_failures: 1, all_source_failures: 1, upstream_requests: 12, not_modified_responses: 3, worker_cache_hits: 2, upstream_failed_requests: 1, response_bytes: 24000, fetch_p50_ms: 180, fetch_p90_ms: 560, render_p50_ms: 230, render_p90_ms: 410, total_p50_ms: 300, total_p90_ms: 600, render_operations: 4, render_failures: 1, content_hash_matches: 3, asset_reuses: 6 },
+      recent_metrics: { sample_count: 8, successes: 7, failures: 1, completed_count: 8, retry_attempts: 2, partial_source_failures: 1, all_source_failures: 1, upstream_requests: 12, not_modified_responses: 3, worker_cache_hits: 2, upstream_failed_requests: 1, response_bytes: 24000, fetch_p50_ms: 180, fetch_p90_ms: 560, render_p50_ms: 230, render_p90_ms: 410, total_p50_ms: 300, total_p90_ms: 600, render_operations: 4, render_failures: 1, content_hash_matches: 3, asset_reuses: 6,
+        host_request_stats: [{ host: "status.example.org", sample_count: 8, requestCount: 12, cacheHitCount: 2, queuedRequestCount: 5, cooldownSkippedRequestCount: 1, queueWaitMs: 1500, peakConcurrency: 1 }] },
     }]);
   try {
     await settle();
@@ -440,6 +441,9 @@ test("API dashboard editor adds provider-aware sources and preserves existing ID
     assert.match(card.textContent, /API fetch duration/);
     assert.match(card.textContent, /Capture work wall time/);
     assert.match(card.textContent, /1 render failure/);
+    assert.match(card.textContent, /Per-host request pressure/);
+    assert.match(card.textContent, /12 requests/);
+    assert.match(card.textContent, /5 queued/);
     assert.match(card.textContent, /p50/);
     assert.match(card.textContent, /Worker CPU and memory/);
     assert.match(card.textContent, /Kuma: Disabled/);

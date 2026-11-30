@@ -6,7 +6,7 @@ import { CAPTURE_AUTOMATION_ACTOR } from "./capture-skip-policy.ts";
 import { parseApiDashboardConfig, loadDashboardSources } from "./api-dashboard/index.ts";
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
 import { isPNG, storePngAsset, MAX_ASSET_BYTES } from "./asset-store.ts";
-import type { DashboardSource } from "./api-dashboard/model.ts";
+import type { ApiHostRequestStats, DashboardSource } from "./api-dashboard/model.ts";
 
 type CaptureEnv = ManagementBindings;
 type DueTarget = { capture_id: string; next_due_at: number; capture_type: string };
@@ -28,6 +28,7 @@ type ApiDashboardMetrics = {
   unavailableSourceCount: number;
   staleSourceCount: number;
   outcome: ApiDashboardOutcome;
+  hostRequestStats: ApiHostRequestStats[];
 };
 
 class ApiDashboardCaptureError extends Error {
@@ -57,7 +58,7 @@ const DEFAULT_REQUEST_GAP_MS = 10_000;
 const MAX_PENDING_CAPTURE_JOBS = 100;
 const CAPTURE_VALIDATOR_TIMEOUT_MS = 5_000;
 
-function summarizeApiDashboardSources(sources: DashboardSource[]): ApiDashboardMetrics {
+function summarizeApiDashboardSources(sources: DashboardSource[], hostRequestStats: ApiHostRequestStats[]): ApiDashboardMetrics {
   const activeSources = sources.filter((source) => !source.disabled);
   const unavailableSourceCount = activeSources.filter((source) => source.freshness === "unavailable").length;
   const staleSourceCount = activeSources.filter((source) => source.freshness === "stale").length;
@@ -71,6 +72,7 @@ function summarizeApiDashboardSources(sources: DashboardSource[]): ApiDashboardM
     unavailableSourceCount,
     staleSourceCount,
     outcome: activeSources.length === 0 || unavailableSourceCount === activeSources.length ? "all_failed" : unavailableSourceCount || staleSourceCount ? "partial" : "complete",
+    hostRequestStats,
   };
 }
 
@@ -88,11 +90,12 @@ function updateApiDashboardJobStatement(db: D1Database, jobID: string, {
   return db.prepare(
     "UPDATE capture_jobs SET api_fetch_ms = ?, api_render_ms = ?, api_asset_reused = ?, api_total_ms = ?, " +
     "api_request_count = ?, api_not_modified_count = ?, api_cache_hit_count = ?, api_failed_request_count = ?, api_response_bytes = ?, " +
-    "api_source_count = ?, api_unavailable_source_count = ?, api_stale_source_count = ?, api_content_hash_match = ?, api_render_failed = ?, api_outcome = ? " +
+    "api_source_count = ?, api_unavailable_source_count = ?, api_stale_source_count = ?, api_host_request_stats_json = ?, api_content_hash_match = ?, api_render_failed = ?, api_outcome = ? " +
     "WHERE job_id = ?",
   ).bind(fetchMs, renderMs, assetReused ? 1 : 0, totalMs,
     metrics?.requestCount ?? 0, metrics?.notModifiedCount ?? 0, metrics?.cacheHitCount ?? 0, metrics?.failedRequestCount ?? 0, metrics?.responseBytes ?? 0,
-    metrics?.sourceCount ?? 0, metrics?.unavailableSourceCount ?? 0, metrics?.staleSourceCount ?? 0, contentHashMatch ? 1 : 0, renderFailed ? 1 : 0,
+    metrics?.sourceCount ?? 0, metrics?.unavailableSourceCount ?? 0, metrics?.staleSourceCount ?? 0,
+    JSON.stringify(metrics?.hostRequestStats ?? []), contentHashMatch ? 1 : 0, renderFailed ? 1 : 0,
     metrics?.outcome ?? null, jobID);
 }
 
@@ -643,7 +646,7 @@ async function processApiDashboardCapture(message: CaptureMessage, job: CaptureJ
     const result = await loadApiDashboardSources(job, env, now);
     state.fetchMs = elapsedSince(state.fetchStarted);
     state.sources = result.sources;
-    state.metrics = summarizeApiDashboardSources(result.sources);
+    state.metrics = summarizeApiDashboardSources(result.sources, result.hostRequestStats);
     assertDashboardSourcesAvailable(result.sources);
     const svg = dashboardSVG(result.sources, result.config.width, result.config.height);
     const contentHash = await sha256Text(svg);
@@ -684,8 +687,10 @@ async function loadApiDashboardSources(job: CaptureJob, env: CaptureEnv, now: nu
     }
   } catch {}
   try {
-    const sources = await loadDashboardSources(config, env.API_STATUS_ALLOWED_HOSTS ?? "", fetch, new Date(now), previousSources);
-    return { config, sources };
+    const loaded = await loadDashboardSources(config, env.API_STATUS_ALLOWED_HOSTS ?? "", fetch, new Date(now), previousSources, {
+      captureIntervalSeconds: job.capture_interval_seconds,
+    });
+    return { config, ...loaded };
   } catch (error) {
     throw new ApiDashboardCaptureError(error instanceof Error ? error.message : "API dashboard source workload is invalid.", false);
   }

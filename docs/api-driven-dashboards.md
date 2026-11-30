@@ -47,6 +47,13 @@ available for bulk edits. A source entry looks like:
 `60`. Kuma definition polling can also be reduced by the worker's 15-minute
 cache when the origin's cache directives allow it.
 
+Exact duplicate provider/hostname/slug entries share one fetch. Distinct
+sources on the same hostname use a shared per-capture request queue: at most
+one request, including response-body reads, is active for that hostname, with
+at least 250 ms between request starts. Different hostnames can still be
+queried concurrently. This also serializes Kuma's status-page and heartbeat
+requests so they do not produce a two-request burst.
+
 Atlassian Statuspage sources use `"provider": "atlassian-statuspage"` and a
 `hostname`; they do not need a slug. See
 [`examples/api-dashboard/config.example.json`](../examples/api-dashboard/config.example.json)
@@ -92,11 +99,21 @@ source host or Kuma slug change invalidates its prior cache. Missing
 validators cause a normal fetch. An unsolicited 304 or a response without
 usable cached content is an unavailable source, never a healthy one.
 
+When a dashboard captures every minute, a source configured for five-minute
+polling is assigned a stable minute slot based on its source key. The five
+slots spread those requests over the five-minute cycle; a poll can therefore
+run up to four minutes after its minimum interval. Five-minute dashboards do
+not need this staggering. Initial requests are paced by the shared per-host
+queue described above.
+
 If an upstream request fails, the dashboard retains the last successful source
 data and marks it stale with the latest error. Transient failures use persisted
-60/180/300-second cooldowns; non-retryable schema errors wait 15 minutes. Poll
-duration is wall-clock time for the source fetch. HTTP 304 responses and worker
-cache hits are counted separately.
+60/180/300-second cooldowns; a larger upstream `Retry-After` value is honored.
+Transient errors also start a host-wide cooldown, so queued sibling sources on
+that hostname are skipped and retain the same retry time rather than adding
+more load. Non-retryable schema errors wait 15 minutes at the source level.
+Poll duration is wall-clock time for the source fetch. HTTP 304 responses and
+worker cache hits are counted separately.
 
 The code and tests cover ETag, Last-Modified, independent Kuma endpoint
 validators, `no-store`, changed source configuration and unsolicited 304s. A
@@ -253,7 +270,9 @@ and endpoint cache validators. Its expanded efficiency view summarizes at most
 100 recent capture jobs in the last 30 days: successes and terminal failures,
 retry attempts, partial/all-source failures, upstream requests and 304s,
 response body bytes, API fetch/render and capture-work wall-time p50/p90,
-render failures, content-hash render skips, and R2 asset reuse. Response body
+render failures, content-hash render skips, R2 asset reuse, and per-host request
+pressure. Per-host summaries report requests, worker-cache hits, peak
+concurrency, queued calls, limiter wait, and cooldown-skipped calls. Response body
 bytes are counted after reading by the Worker; they are not compressed wire
 bytes, and a 304 contributes no body bytes. Job measurements remain in the
 existing capture job history; the summary adds no separate event store. Source
@@ -280,7 +299,9 @@ Migration `0017_api_dashboards.sql` widens the shared capture interval check,
 adds API source/status/content hash fields and API job timing fields. Migration
 `0018_api_dashboard_metrics.sql` adds per-job API counters and the index used
 for recent summaries. Migration `0026_api_dashboard_cache_hits.sql` adds
-per-job worker cache-hit accounting. These migrations preserve prior job data and existing
+per-job worker cache-hit accounting, and migration
+`0027_api_dashboard_host_request_stats.sql` stores bounded per-host request
+measurements. These migrations preserve prior job data and existing
 capture/playlist references. Apply pending migrations through the existing
 management migration command:
 

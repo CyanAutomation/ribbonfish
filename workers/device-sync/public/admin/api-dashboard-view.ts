@@ -13,6 +13,7 @@ import {
   statusBadge,
 } from "./ui-primitives.ts";
 import { createApiDashboardSourceEditor } from "./api-dashboard-editor.ts";
+import { createApiDashboardHostMetrics } from "./api-dashboard-host-metrics.ts";
 import { parseApiDashboardConfig } from "../../src/api-dashboard/config.ts";
 import { createActionGroup, createToolbar } from "./ui-components.ts";
 import { confirmBeforeAction } from "./ui-confirmation.ts";
@@ -109,6 +110,8 @@ function renderApiDashboardMetrics(dashboard: Dashboard): HTMLElement {
   appendRenderMetrics(grid, metrics);
   grid.append(renderCaptureWallTimeMetric(metrics), renderAssetReuseMetric(metrics));
   details.append(grid);
+  const hostMetrics = createApiDashboardHostMetrics(Array.isArray(metrics.host_request_stats) ? metrics.host_request_stats : []);
+  if (hostMetrics) details.append(hostMetrics);
   details.append(node("p", "These are application measurements from the latest 100 jobs within 30 days. Worker CPU and memory, D1 operation counts, and billed R2 operations or storage require Cloudflare Analytics; wall-clock duration is not a cost estimate. API dashboards use zero Browser Run minutes.", "field-hint"));
   return details;
 }

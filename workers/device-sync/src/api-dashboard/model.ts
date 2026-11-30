@@ -29,6 +29,16 @@ export interface ApiSourceRequestStats {
   durationMs: number;
 }
 
+export interface ApiHostRequestStats {
+  host: string;
+  requestCount: number;
+  cacheHitCount: number;
+  queuedRequestCount: number;
+  cooldownSkippedRequestCount: number;
+  queueWaitMs: number;
+  peakConcurrency: number;
+}
+
 export interface KumaHeartbeatSummary {
   heartbeatCount: number;
   oldestAgeMinutes: number | null;

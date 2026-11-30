@@ -233,7 +233,8 @@ hostnames that pass the adapter's syntax checks; a nonempty comma-separated
 list restricts sources to those exact hostnames. The management Worker keeps
 Cloudflare's `global_fetch_strictly_public` compatibility flag enabled for
 public Internet routing. Apply
-`0017_api_dashboards.sql` before deploying dashboard support. Setup, request
+`0017_api_dashboards.sql` and `0027_api_dashboard_host_request_stats.sql`
+before deploying the host-aware request limiter. Setup, request
 volume, source rules, rendering proof and limitations are in
 [`docs/api-driven-dashboards.md`](../../docs/api-driven-dashboards.md).
 
