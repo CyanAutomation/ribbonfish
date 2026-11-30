@@ -813,16 +813,18 @@ test("API dashboard captures bypass Browser Run budgets and reuse the shared pla
     const listed = await dashboardList.json();
     assert.equal(listed[0].capture_id, dashboard.capture_id);
     assert.equal(listed[0].sources[0].freshness, "fresh");
+    assert.equal(listed[0].configuration.sources[0].poll_interval_seconds, 60);
     assert.deepEqual({
       samples: listed[0].recent_metrics.sample_count,
       successes: listed[0].recent_metrics.successes,
       failures: listed[0].recent_metrics.failures,
       requests: listed[0].recent_metrics.upstream_requests,
+      cacheHits: listed[0].recent_metrics.worker_cache_hits,
       contentHashMatches: listed[0].recent_metrics.content_hash_matches,
       renders: listed[0].recent_metrics.render_operations,
-    }, { samples: 2, successes: 2, failures: 0, requests: 2, contentHashMatches: 1, renders: 1 });
-    const successfulJobMetrics = { ...sqlite.prepare("SELECT api_total_ms > 0 AS total_measured, api_request_count, api_response_bytes > 0 AS bytes_measured, api_source_count, api_outcome FROM capture_jobs WHERE capture_id = ? AND status = 'succeeded' ORDER BY created_at DESC LIMIT 1").get(dashboard.capture_id) };
-    assert.deepEqual(successfulJobMetrics, { total_measured: 1, api_request_count: 1, bytes_measured: 1, api_source_count: 1, api_outcome: "complete" });
+    }, { samples: 2, successes: 2, failures: 0, requests: 1, cacheHits: 1, contentHashMatches: 1, renders: 1 });
+    const successfulJobMetrics = { ...sqlite.prepare("SELECT api_total_ms > 0 AS total_measured, api_request_count, api_cache_hit_count, api_response_bytes > 0 AS bytes_measured, api_source_count, api_outcome FROM capture_jobs WHERE capture_id = ? AND status = 'succeeded' ORDER BY created_at DESC LIMIT 1").get(dashboard.capture_id) };
+    assert.deepEqual(successfulJobMetrics, { total_measured: 1, api_request_count: 0, api_cache_hit_count: 1, bytes_measured: 0, api_source_count: 1, api_outcome: "complete" });
     const updated = await handleAdminRequest(await request(`/admin/api/api-dashboards/${dashboard.capture_id}`, {
       method: "PATCH", body: { capture_interval_seconds: 60 },
     }), env);
@@ -841,17 +843,16 @@ test("API dashboard captures bypass Browser Run budgets and reuse the shared pla
     assert.equal(playlist.assets[0].sha256, current.current_sha256);
 
     failApi = true;
-    const failed = await enqueueCapture(dashboard.capture_id, env, { now: captureTime });
+    const failed = await enqueueCapture(dashboard.capture_id, env, { now: captureTime + 60_000 });
     let failureAcked = false;
-    await handleCaptureQueue({ messages: [{ body: { job_id: failed.job_id }, ack() { failureAcked = true; }, retry() { throw new Error("retries are staged in D1"); } }] }, env, captureTime);
+    await handleCaptureQueue({ messages: [{ body: { job_id: failed.job_id }, ack() { failureAcked = true; }, retry() { throw new Error("retries are staged in D1"); } }] }, env, captureTime + 60_000);
     assert.equal(failureAcked, true);
-    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(failed.job_id).status, "queued");
-    assert.equal(sqlite.prepare("SELECT retry_after_at FROM capture_jobs WHERE job_id = ?").get(failed.job_id).retry_after_at, captureTime + 60_000);
-    assert.deepEqual({ ...sqlite.prepare("SELECT api_failed_request_count, api_outcome FROM capture_jobs WHERE job_id = ?").get(failed.job_id) }, { api_failed_request_count: 1, api_outcome: "all_failed" });
-    assert.equal(sqlite.prepare("SELECT current_sha256, last_success_at FROM capture_targets WHERE capture_id = ?").get(dashboard.capture_id).current_sha256, current.current_sha256);
-    assert.equal(JSON.parse(sqlite.prepare("SELECT api_status_json FROM capture_targets WHERE capture_id = ?").get(dashboard.capture_id).api_status_json)[0].freshness, "unavailable");
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(failed.job_id).status, "succeeded");
+    assert.equal(sqlite.prepare("SELECT retry_after_at FROM capture_jobs WHERE job_id = ?").get(failed.job_id).retry_after_at, null);
+    assert.deepEqual({ ...sqlite.prepare("SELECT api_failed_request_count, api_outcome FROM capture_jobs WHERE job_id = ?").get(failed.job_id) }, { api_failed_request_count: 1, api_outcome: "partial" });
+    assert.notEqual(sqlite.prepare("SELECT current_sha256 FROM capture_targets WHERE capture_id = ?").get(dashboard.capture_id).current_sha256, current.current_sha256);
+    assert.equal(JSON.parse(sqlite.prepare("SELECT api_status_json FROM capture_targets WHERE capture_id = ?").get(dashboard.capture_id).api_status_json)[0].freshness, "stale");
 
-    sqlite.prepare("UPDATE capture_jobs SET retry_after_at = NULL WHERE capture_id = ? AND status = 'queued'").run(dashboard.capture_id);
     sqlite.prepare("UPDATE capture_targets SET api_sources_json = ? WHERE capture_id = ?").run(JSON.stringify({
       width: 1920, height: 1080,
       sources: [{ id: "source-one", provider: "atlassian-statuspage", display_name: "Sample services", enabled: true, hostname: "private.internal" }],

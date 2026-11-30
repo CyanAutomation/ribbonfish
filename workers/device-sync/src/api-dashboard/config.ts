@@ -1,4 +1,5 @@
 import type { Provider } from "./model.ts";
+import { DEFAULT_SOURCE_POLL_INTERVAL_SECONDS, SOURCE_POLL_INTERVAL_OPTIONS_SECONDS } from "./poll-policy.ts";
 
 export type SourceConfig = {
   [key: string]: unknown;
@@ -8,10 +9,11 @@ export type SourceConfig = {
   enabled: boolean;
   hostname: string;
   slug?: string;
+  poll_interval_seconds?: number;
 };
 
 export type ApiDashboardConfig = { sources: SourceConfig[]; width: number; height: number };
-export type SourceFieldName = "id" | "provider" | "display_name" | "enabled" | "hostname" | "slug";
+export type SourceFieldName = "id" | "provider" | "display_name" | "enabled" | "hostname" | "slug" | "poll_interval_seconds";
 export type SourceFieldErrors = Partial<Record<SourceFieldName, string>>;
 
 const MAX_API_DASHBOARD_SOURCES = 30;
@@ -29,6 +31,7 @@ export function sourceConfigErrors(value: unknown): SourceFieldErrors {
   }
   if (typeof row.enabled !== "boolean") errors.enabled = "Choose whether this source is enabled.";
   if (row.provider === "uptime-kuma" && (typeof row.slug !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(row.slug))) errors.slug = "Enter the status-page slug using letters, numbers, underscores or hyphens.";
+  if (row.poll_interval_seconds !== undefined && !SOURCE_POLL_INTERVAL_OPTIONS_SECONDS.includes(row.poll_interval_seconds as 60 | 300)) errors.poll_interval_seconds = "Choose a source polling interval of 60 or 300 seconds.";
   return errors;
 }
 
@@ -43,6 +46,7 @@ export function parseApiDashboardConfig(value: unknown): ApiDashboardConfig {
     const row = item as Record<string, unknown>;
     return { ...row, id: row.id as string, provider: row.provider as Provider, display_name: row.display_name as string,
       hostname: row.hostname as string, enabled: row.enabled as boolean,
+      poll_interval_seconds: row.poll_interval_seconds === undefined ? DEFAULT_SOURCE_POLL_INTERVAL_SECONDS : row.poll_interval_seconds as number,
       ...(typeof row.slug === "string" ? { slug: row.slug } : {}) };
   });
   if (new Set(sources.map((source) => source.id)).size !== sources.length) throw new Error("Dashboard source IDs must be unique.");

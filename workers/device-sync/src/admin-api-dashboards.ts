@@ -38,6 +38,7 @@ function summarizeApiDashboardJobs(jobs: Array<Record<string, any>>) {
     all_source_failures: jobs.filter((job) => job.api_outcome === "all_failed").length,
     upstream_requests: jobs.reduce((sum, job) => sum + Number(job.api_request_count ?? 0), 0),
     not_modified_responses: jobs.reduce((sum, job) => sum + Number(job.api_not_modified_count ?? 0), 0),
+    worker_cache_hits: jobs.reduce((sum, job) => sum + Number(job.api_cache_hit_count ?? 0), 0),
     upstream_failed_requests: jobs.reduce((sum, job) => sum + Number(job.api_failed_request_count ?? 0), 0),
     response_bytes: jobs.reduce((sum, job) => sum + Number(job.api_response_bytes ?? 0), 0),
     fetch_p50_ms: percentile(fetchTimes, 0.5),
@@ -51,6 +52,12 @@ function summarizeApiDashboardJobs(jobs: Array<Record<string, any>>) {
     content_hash_matches: succeeded.filter((job) => Number(job.api_content_hash_match) === 1).length,
     asset_reuses: succeeded.filter((job) => Number(job.api_asset_reused) === 1).length,
   };
+}
+
+function normalizedDashboardConfiguration(value: unknown) {
+  const raw = parseMetadata(value);
+  try { return parseApiDashboardConfig(raw); }
+  catch { return raw; }
 }
 
 export async function readApiDashboards(env: WorkerEnvironment) {
@@ -68,12 +75,12 @@ export async function readApiDashboards(env: WorkerEnvironment) {
     "FROM capture_targets t WHERE t.capture_type = 'api-dashboard' ORDER BY t.created_at DESC LIMIT 100",
   ).all(), env.DB.prepare(
     "WITH ranked AS (SELECT j.capture_id, j.status, j.attempts, j.created_at, j.api_fetch_ms, j.api_render_ms, j.api_total_ms, j.api_render_failed, j.api_asset_reused, " +
-    "j.api_request_count, j.api_not_modified_count, j.api_failed_request_count, j.api_response_bytes, j.api_content_hash_match, j.api_outcome, " +
+    "j.api_request_count, j.api_not_modified_count, j.api_cache_hit_count, j.api_failed_request_count, j.api_response_bytes, j.api_content_hash_match, j.api_outcome, " +
     "ROW_NUMBER() OVER (PARTITION BY j.capture_id ORDER BY j.created_at DESC, j.job_id DESC) AS sample_rank " +
     "FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id " +
     "WHERE t.capture_type = 'api-dashboard' AND j.created_at >= ?) " +
     "SELECT capture_id, status, attempts, created_at, api_fetch_ms, api_render_ms, api_total_ms, api_render_failed, api_asset_reused, api_request_count, " +
-    "api_not_modified_count, api_failed_request_count, api_response_bytes, api_content_hash_match, api_outcome " +
+    "api_not_modified_count, api_cache_hit_count, api_failed_request_count, api_response_bytes, api_content_hash_match, api_outcome " +
     "FROM ranked WHERE sample_rank <= 100 ORDER BY capture_id, created_at DESC",
   ).bind(Date.now() - 30 * 24 * 60 * 60 * 1000).all()]);
   const jobsByCapture = new Map<string, Array<Record<string, any>>>();
@@ -87,7 +94,7 @@ export async function readApiDashboards(env: WorkerEnvironment) {
     ...row,
     stale: row.enabled === 1 && Number(row.next_due_at) < now - Number(row.capture_interval_seconds) * 1000,
     current_image: row.current_sha256 ? `/admin/api/assets/${row.current_sha256}` : null,
-    configuration: parseMetadata(row.api_sources_json),
+    configuration: normalizedDashboardConfiguration(row.api_sources_json),
     sources: parseMetadataArray(row.api_status_json),
     recent_metrics: summarizeApiDashboardJobs(jobsByCapture.get(row.capture_id) ?? []),
   }));

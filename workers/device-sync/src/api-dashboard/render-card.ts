@@ -443,7 +443,7 @@ function renderContextMessage(layout: CardLayout): string {
   }
   if (source.freshness === "stale") {
     return svgSourceNotice({ x: left, y: layout.y + scale * 124, width: layout.width - layout.pad * 2, scale,
-      title: "Service data is stale; health unconfirmed", detail: "", color: colors.stale });
+      title: "Service data is stale; health unconfirmed", detail: source.error ?? "", color: colors.stale });
   }
   if (!services.length && !source.error && !hasParentGroups) return `<text x="${left}" y="${contentY}" fill="#aab8ca" font-size="${scale * 17}">No component data available</text>`;
   return "";

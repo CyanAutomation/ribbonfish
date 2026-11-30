@@ -72,7 +72,7 @@ test("Kuma merges bounded, timestamp-deduplicated history and reports sanitized 
   assert.equal(initial.heartbeatSummary?.windowsWithData, 1);
   const next = await fetchSource(kumaConfig, allowed, fetchWith({ heartbeatList: { "101": [
     { status: 1, time: "2026-01-02T03:04:00Z" }, { status: 1, time: "2026-01-02T01:00:00Z" },
-  ] } }) as typeof fetch, new Date("2026-01-02T03:05:00Z"), initial);
+  ] } }) as typeof fetch, new Date("2026-01-02T03:06:00Z"), initial);
   assert.deepEqual(next.components[0].history, [
     { at: "2026-01-02T01:00:00.000Z", status: "operational" },
     { at: "2026-01-02T03:04:00.000Z", status: "operational" },
@@ -179,6 +179,25 @@ test("Statuspage uses ETag validators and reuses cached normalized data on 304",
   assert.equal(second.fetchedAt, "2026-01-02T03:05:00.000Z");
 });
 
+test("a Statuspage 304 clears an earlier stale fetch error and restores the last known summary", async () => {
+  const summary = await fixture("statuspage-summary.json");
+  const config = { id: "status-c", provider: "atlassian-statuspage" as const, display_name: "Sample status", enabled: true, hostname: "status-page.example.net" };
+  const first = await fetchSource(config, allowed, async () => new Response(JSON.stringify(summary), { headers: { "Content-Type": "application/json", ETag: '"sample-v1"' } }), new Date("2026-01-02T03:04:00Z"));
+  const failed = await fetchSource(config, allowed, async () => new Response("unavailable", { status: 503, headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T03:05:00Z"), first);
+  assert.equal(failed.freshness, "stale");
+  assert.equal(failed.status, "stale");
+  assert.equal(failed.error, "Status API returned HTTP 503.");
+  assert.equal(failed.components[0].status, first.components[0].status);
+  const recovered = await fetchSource(config, allowed, async (_input, init) => {
+    assert.equal(new Headers(init?.headers).get("If-None-Match"), '"sample-v1"');
+    return new Response(null, { status: 304, headers: { ETag: '"sample-v1"' } });
+  }, new Date("2026-01-02T03:06:00Z"), failed);
+  assert.equal(recovered.freshness, "fresh");
+  assert.equal(recovered.status, first.status);
+  assert.equal(recovered.error, undefined);
+  assert.equal(recovered.components[0].status, first.components[0].status);
+});
+
 test("Uptime Kuma validators are independent for configuration and heartbeats", async () => {
   const [config, heartbeat] = await Promise.all([fixture("kuma-config.json"), fixture("kuma-heartbeat.json")]);
   const first = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat") ? heartbeat : config), {
@@ -203,6 +222,24 @@ test("Uptime Kuma validators are independent for configuration and heartbeats", 
   assert.deepEqual(second.components[0].history, first.components[0].history, "304 keeps the prior heartbeat history");
   assert.equal(second.freshness, "stale");
   assert.equal(second.fetchedAt, "2026-01-02T03:20:00.000Z");
+  const thirdCalls: string[] = [];
+  await fetchSource(kumaConfig, allowed, async (input) => {
+    thirdCalls.push(String(input));
+    return new Response(JSON.stringify({ heartbeatList: {} }), { headers: { "Content-Type": "application/json" } });
+  }, new Date("2026-01-02T03:21:00Z"), second);
+  assert.equal(thirdCalls.length, 1);
+  assert.match(thirdCalls[0], /heartbeat/);
+});
+
+test("source polling interval accepts only supported API values", async () => {
+  const source = await fetchSource({ ...kumaConfig, poll_interval_seconds: 120 }, allowed, async () => {
+    throw new Error("invalid poll configuration must not issue a request");
+  });
+  assert.equal(source.freshness, "unavailable");
+  assert.match(source.error ?? "", /polling interval of 60 or 300 seconds/i);
+  const valid = await fetchSource({ ...kumaConfig, poll_interval_seconds: 300 }, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: {} } : await fixture("kuma-config.json")), { headers: { "Content-Type": "application/json" } }));
+  assert.equal(valid.freshness, "fresh");
 });
 
 test("Kuma source changes invalidate both endpoint validators", async () => {
@@ -238,6 +275,19 @@ test("Kuma records request counts, response sizes, and independent cache metadat
   assert.equal(source.cache?.statusPage?.cacheControl, "public, max-age=0, must-revalidate");
 });
 
+test("parallel Kuma request timing records elapsed poll time instead of adding overlapping durations", async () => {
+  const config = await fixture("kuma-config.json");
+  const started = performance.now();
+  const source = await fetchSource(kumaConfig, allowed, async (input) => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    return new Response(JSON.stringify(String(input).includes("heartbeat") ? { heartbeatList: {} } : config), { headers: { "Content-Type": "application/json" } });
+  });
+  const elapsed = performance.now() - started;
+  assert.equal(source.requestStats?.requestCount, 2);
+  assert.ok(source.requestStats!.durationMs <= elapsed + 2);
+  assert.ok(source.requestStats!.durationMs < elapsed * 1.5, "overlapping request times must not be summed");
+});
+
 test("Kuma uses Last-Modified independently when ETag is absent", async () => {
   const [config, heartbeat] = await Promise.all([fixture("kuma-config.json"), fixture("kuma-heartbeat.json")]);
   const first = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat") ? heartbeat : config), {
@@ -251,8 +301,9 @@ test("Kuma uses Last-Modified independently when ETag is absent", async () => {
     if (url.includes("heartbeat")) return new Response(null, { status: 304, headers: { ETag: '"beat-v1"' } });
     return new Response(null, { status: 304, headers: { "Last-Modified": "Fri, 02 Jan 2026 03:04:00 GMT" } });
   }, new Date("2026-01-02T03:06:00Z"), first);
-  assert.deepEqual(sent, ["|Fri, 02 Jan 2026 03:04:00 GMT", '"beat-v1"|']);
-  assert.equal(second.requestStats?.notModifiedCount, 2);
+  assert.deepEqual(sent, ['"beat-v1"|']);
+  assert.equal(second.requestStats?.notModifiedCount, 1);
+  assert.equal(second.requestStats?.cacheHitCount, 1);
   assert.equal(second.freshness, "fresh");
 });
 
@@ -265,11 +316,74 @@ test("Kuma does not cache no-store responses or trust unsolicited 304 responses"
   await fetchSource(kumaConfig, allowed, async (_input, init) => {
     sent.push(new Headers(init?.headers).get("If-None-Match") ?? "");
     return new Response(JSON.stringify(config), { headers: { "Content-Type": "application/json" } });
-  }, new Date("2026-01-02T03:06:00Z"), first);
+  }, new Date("2026-01-02T03:20:00Z"), first);
   assert.deepEqual(sent, ["", ""]);
   const unsolicited = await fetchSource(kumaConfig, allowed, async () => new Response(null, { status: 304 }), new Date("2026-01-02T03:07:00Z"));
   assert.equal(unsolicited.freshness, "unavailable");
   assert.match(unsolicited.error ?? "", /304 without cached/);
+});
+
+test("Kuma skips status-page requests until config refresh is due", async () => {
+  const config = await fixture("kuma-config.json");
+  const first = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: { "101": [{ status: 1, time: "2026-01-02T03:04:05Z" }] } } : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T03:05:00Z"));
+  let calls = 0;
+  const second = await fetchSource(kumaConfig, allowed, async (input) => {
+    calls += 1;
+    assert.match(String(input), /heartbeat/);
+    return new Response(JSON.stringify({ heartbeatList: { "101": [{ status: 1, time: "2026-01-02T03:06:00Z" }] } }), { headers: { "Content-Type": "application/json" } });
+  }, new Date("2026-01-02T03:06:00Z"), first);
+  assert.equal(calls, 1);
+  assert.equal(second.requestStats?.requestCount, 1);
+  assert.equal(second.requestStats?.cacheHitCount, 1);
+  assert.equal(second.components[0].sampledAt, "2026-01-02T03:06:00.000Z");
+});
+
+test("no-store directives disable both definition caching and source poll throttling", async () => {
+  const config = await fixture("kuma-config.json");
+  const sourceConfig = { ...kumaConfig, poll_interval_seconds: 300 };
+  const first = await fetchSource(sourceConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: { "101": [{ status: 1, time: "2026-01-02T03:04:05Z" }] } } : config), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } }), new Date("2026-01-02T03:05:00Z"));
+  let calls = 0;
+  await fetchSource(sourceConfig, allowed, async (input) => {
+    calls += 1;
+    return new Response(JSON.stringify(String(input).includes("heartbeat") ? { heartbeatList: {} } : config), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  }, new Date("2026-01-02T03:06:00Z"), first);
+  assert.equal(calls, 2);
+});
+
+test("configured source poll interval skips upstream requests and retains stale data after a failure", async () => {
+  const config = await fixture("kuma-config.json");
+  const sourceConfig = { ...kumaConfig, poll_interval_seconds: 300 };
+  const first = await fetchSource(sourceConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: { "101": [{ status: 1, time: "2026-01-02T03:04:05Z" }] } } : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T03:05:00Z"));
+  let calls = 0;
+  const throttled = await fetchSource(sourceConfig, allowed, async () => { calls += 1; throw new Error("unexpected fetch"); }, new Date("2026-01-02T03:06:00Z"), first);
+  assert.equal(calls, 0);
+  assert.equal(throttled.requestStats?.requestCount, 0);
+  assert.equal(throttled.requestStats?.cacheHitCount, 1);
+  assert.equal(throttled.components.length, first.components.length);
+
+  const failed = await fetchSource(kumaConfig, allowed, async () => { throw new Error("network down"); }, new Date("2026-01-02T03:21:00Z"), first);
+  assert.equal(failed.freshness, "stale");
+  assert.equal(failed.status, "stale");
+  assert.equal(failed.components.length, first.components.length);
+  assert.deepEqual(failed.components.map((component) => component.status), first.components.map((component) => component.status));
+  assert.equal(failed.requestStats?.failedRequestCount, 2);
+  assert.ok(Date.parse(failed.retryAfterAt ?? "") > Date.parse(failed.lastAttemptAt ?? ""));
+});
+
+test("source failure cooldown skips another request until retryAfterAt", async () => {
+  const config = await fixture("kuma-config.json");
+  const first = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: { "101": [{ status: 1, time: "2026-01-02T03:04:05Z" }] } } : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T03:05:00Z"));
+  const failed = await fetchSource(kumaConfig, allowed, async () => { throw new Error("network down"); }, new Date("2026-01-02T03:21:00Z"), first);
+  let calls = 0;
+  const cooled = await fetchSource(kumaConfig, allowed, async () => { calls += 1; throw new Error("unexpected retry"); }, new Date("2026-01-02T03:21:30Z"), failed);
+  assert.equal(calls, 0);
+  assert.equal(cooled.freshness, "stale");
+  assert.equal(cooled.requestStats?.requestCount, 0);
+  assert.equal(cooled.requestStats?.cacheHitCount, 1);
 });
 
 test("old Kuma heartbeat samples are marked stale without becoming operational", async () => {

@@ -390,8 +390,8 @@ test("API dashboard editor adds provider-aware sources and preserves existing ID
         ],
       },
       sources: [
-        { id: "keep-kuma", displayName: "Kuma", freshness: "unavailable", disabled: true, requestStats: { requestCount: 0, notModifiedCount: 0, failedRequestCount: 0, responseBytes: 0, durationMs: 0 } },
-        { id: "keep-status", displayName: "Status", freshness: "fresh", requestStats: { requestCount: 1, notModifiedCount: 1, failedRequestCount: 0, responseBytes: 1200, durationMs: 45 }, cache: { summary: { etag: '"v1"', cacheControl: "public, max-age=0", contentFetchedAt: "2026-11-05T11:00:00Z", revalidatedAt: "2026-11-05T12:00:00Z" } } },
+        { id: "keep-kuma", displayName: "Kuma", freshness: "unavailable", disabled: true, requestStats: { requestCount: 0, notModifiedCount: 0, cacheHitCount: 0, failedRequestCount: 0, responseBytes: 0, durationMs: 0 } },
+        { id: "keep-status", displayName: "Status", freshness: "fresh", requestStats: { requestCount: 1, notModifiedCount: 1, cacheHitCount: 0, failedRequestCount: 0, responseBytes: 1200, durationMs: 45 }, cache: { summary: { etag: '"v1"', cacheControl: "public, max-age=0", contentFetchedAt: "2026-11-05T11:00:00Z", revalidatedAt: "2026-11-05T12:00:00Z" } } },
       ],
       last_success_at: 1_794_000_000_000,
       current_size: 125000,
@@ -400,7 +400,7 @@ test("API dashboard editor adds provider-aware sources and preserves existing ID
       api_render_ms: 0,
       api_total_ms: 300,
       api_asset_reused: 1,
-      recent_metrics: { sample_count: 8, successes: 7, failures: 1, completed_count: 8, retry_attempts: 2, partial_source_failures: 1, all_source_failures: 1, upstream_requests: 12, not_modified_responses: 3, upstream_failed_requests: 1, response_bytes: 24000, fetch_p50_ms: 180, fetch_p90_ms: 560, render_p50_ms: 230, render_p90_ms: 410, total_p50_ms: 300, total_p90_ms: 600, render_operations: 4, render_failures: 1, content_hash_matches: 3, asset_reuses: 6 },
+      recent_metrics: { sample_count: 8, successes: 7, failures: 1, completed_count: 8, retry_attempts: 2, partial_source_failures: 1, all_source_failures: 1, upstream_requests: 12, not_modified_responses: 3, worker_cache_hits: 2, upstream_failed_requests: 1, response_bytes: 24000, fetch_p50_ms: 180, fetch_p90_ms: 560, render_p50_ms: 230, render_p90_ms: 410, total_p50_ms: 300, total_p90_ms: 600, render_operations: 4, render_failures: 1, content_hash_matches: 3, asset_reuses: 6 },
     }]);
   try {
     await settle();
@@ -462,6 +462,9 @@ test("API dashboard editor adds provider-aware sources and preserves existing ID
     assert.deepEqual([...sourceRows].map((row) => row.querySelector("[name=id]").value), ["keep-kuma", "keep-status"]);
     assert.equal(sourceRows[0].querySelector("[name=enabled]").checked, false);
     assert.equal(sourceRows[1].querySelector("[name=slug]").hidden, true);
+    const sourcePollInterval = sourceRows[0].querySelector('[name="poll_interval_seconds"]');
+    assert.ok(sourcePollInterval, "per-source polling interval is editable");
+    sourcePollInterval.value = "300";
     sourceRows[0].querySelector("[data-move-source-down]").click();
     edit.querySelector("[data-save-api-dashboard]").click();
     await settle();
@@ -470,6 +473,7 @@ test("API dashboard editor adds provider-aware sources and preserves existing ID
     const body = JSON.parse(update.options.body);
     assert.deepEqual(body.sources.map((source) => source.id), ["keep-status", "keep-kuma"]);
     assert.equal(body.sources[1].enabled, false);
+    assert.equal(body.sources[1].poll_interval_seconds, 300);
     assert.equal(body.sources[0].optional_note, "preserve");
   } finally {
     dom.window.close();

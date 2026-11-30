@@ -21,6 +21,7 @@ type ApiDashboardOutcome = "complete" | "partial" | "all_failed" | null;
 type ApiDashboardMetrics = {
   requestCount: number;
   notModifiedCount: number;
+  cacheHitCount: number;
   failedRequestCount: number;
   responseBytes: number;
   sourceCount: number;
@@ -63,6 +64,7 @@ function summarizeApiDashboardSources(sources: DashboardSource[]): ApiDashboardM
   return {
     requestCount: sources.reduce((sum, source) => sum + (source.requestStats?.requestCount ?? 0), 0),
     notModifiedCount: sources.reduce((sum, source) => sum + (source.requestStats?.notModifiedCount ?? 0), 0),
+    cacheHitCount: sources.reduce((sum, source) => sum + (source.requestStats?.cacheHitCount ?? 0), 0),
     failedRequestCount: sources.reduce((sum, source) => sum + (source.requestStats?.failedRequestCount ?? 0), 0),
     responseBytes: sources.reduce((sum, source) => sum + (source.requestStats?.responseBytes ?? 0), 0),
     sourceCount: sources.length,
@@ -85,11 +87,11 @@ function updateApiDashboardJobStatement(db: D1Database, jobID: string, {
 }) {
   return db.prepare(
     "UPDATE capture_jobs SET api_fetch_ms = ?, api_render_ms = ?, api_asset_reused = ?, api_total_ms = ?, " +
-    "api_request_count = ?, api_not_modified_count = ?, api_failed_request_count = ?, api_response_bytes = ?, " +
+    "api_request_count = ?, api_not_modified_count = ?, api_cache_hit_count = ?, api_failed_request_count = ?, api_response_bytes = ?, " +
     "api_source_count = ?, api_unavailable_source_count = ?, api_stale_source_count = ?, api_content_hash_match = ?, api_render_failed = ?, api_outcome = ? " +
     "WHERE job_id = ?",
   ).bind(fetchMs, renderMs, assetReused ? 1 : 0, totalMs,
-    metrics?.requestCount ?? 0, metrics?.notModifiedCount ?? 0, metrics?.failedRequestCount ?? 0, metrics?.responseBytes ?? 0,
+    metrics?.requestCount ?? 0, metrics?.notModifiedCount ?? 0, metrics?.cacheHitCount ?? 0, metrics?.failedRequestCount ?? 0, metrics?.responseBytes ?? 0,
     metrics?.sourceCount ?? 0, metrics?.unavailableSourceCount ?? 0, metrics?.staleSourceCount ?? 0, contentHashMatch ? 1 : 0, renderFailed ? 1 : 0,
     metrics?.outcome ?? null, jobID);
 }
