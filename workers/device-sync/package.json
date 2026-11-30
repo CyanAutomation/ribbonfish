@@ -13,7 +13,7 @@
     "check:config": "wrangler deploy --dry-run --config wrangler.toml && wrangler deploy --dry-run --config wrangler.management.toml",
     "dev": "npm run publish:admin:local && wrangler dev --config wrangler.management.toml --local --var \"ADMIN_ENABLED:true\" \"ADMIN_ACCESS_REQUIRED:false\"",
     "deploy:production": "wrangler deploy --config wrangler.toml",
-    "deploy:management": "npm run publish:admin:production && wrangler deploy --config wrangler.management.toml",
+    "deploy:management": "npm run publish:admin:production && wrangler deploy --config wrangler.management.toml --var \"CAPTURE_ANALYSIS_MODE:automatic\"",
     "init:local": "node scripts/bootstrap-database.ts --local --config wrangler.management.toml --database ribbonfish-devices",
     "make:enrollment-code": "node scripts/make-enrollment-code.ts",
     "publish:admin:production": "node scripts/publish-admin-assets.ts --config wrangler.management.toml --bucket ribbonfish-assets --remote",
