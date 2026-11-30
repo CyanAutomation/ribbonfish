@@ -134,7 +134,7 @@ export function createHostRequestScheduler(options: HostRequestSchedulerOptions 
         try {
           const result = await operation();
           const response = retryableResponse(result);
-          if (response && [408, 425, 429].includes(response.status) || response && response.status >= 500) {
+          if (response && ([408, 425, 429].includes(response.status) || response.status >= 500)) {
             applyCooldown(state, response.headers.get("Retry-After"));
           } else if (response && response.status < 400) {
             state.consecutiveFailures = 0;
