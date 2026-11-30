@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { canReuseCachedEndpoint, isSourcePollDue, retryAfter, sourcePollIntervalSeconds } from "./poll-policy.ts";
+import { canReuseCachedEndpoint, isSourcePollDue, parseRetryAfterAt, retryAfter, sourcePollIntervalSeconds, sourcePollPhaseDelaySeconds } from "./poll-policy.ts";
 
 test("source poll intervals use the supported 60 and 300 second choices", () => {
   assert.equal(sourcePollIntervalSeconds(undefined), 60);
@@ -10,12 +10,28 @@ test("source poll intervals use the supported 60 and 300 second choices", () => 
   assert.equal(isSourcePollDue("2026-01-02T03:05:00.000Z", new Date("2026-01-02T03:06:00Z"), 60), true);
 });
 
+test("same-host source poll slots are stable and spread five-minute polling across minute captures", () => {
+  const sources = Array.from({ length: 50 }, (_, index) => `page-${index}`);
+  const slots = sources.map((source) => sourcePollPhaseDelaySeconds(`uptime-kuma|status.example.org|${source}`, 300, 60));
+  assert.deepEqual([...new Set(slots)].sort((a, b) => a - b), [0, 60, 120, 180, 240]);
+  assert.equal(sourcePollPhaseDelaySeconds("uptime-kuma|status.example.org|page-0", 300, 60), slots[0]);
+  assert.equal(sourcePollPhaseDelaySeconds("uptime-kuma|status.example.org|page-a", 300, 300), 0);
+  const lastAttempt = "2026-01-02T03:05:00.000Z";
+  assert.equal(isSourcePollDue(lastAttempt, new Date("2026-01-02T03:10:00Z"), 300, 120), false);
+  assert.equal(isSourcePollDue(lastAttempt, new Date("2026-01-02T03:12:00Z"), 300, 120), true);
+});
+
 test("retry cooldowns back off after repeated transient errors and hold non-retryable schema errors", () => {
   const now = new Date("2026-01-02T03:05:00Z");
   assert.equal(retryAfter(1, now, true), "2026-01-02T03:06:00.000Z");
   assert.equal(retryAfter(2, now, true), "2026-01-02T03:08:00.000Z");
   assert.equal(retryAfter(99, now, true), "2026-01-02T03:10:00.000Z");
   assert.equal(retryAfter(1, now, false), "2026-01-02T03:20:00.000Z");
+  assert.equal(parseRetryAfterAt("120", now), "2026-01-02T03:07:00.000Z");
+  assert.equal(parseRetryAfterAt("Fri, 02 Jan 2026 03:08:00 GMT", now), "2026-01-02T03:08:00.000Z");
+  assert.equal(parseRetryAfterAt("999999999999999999999999", now), "2026-01-03T03:05:00.000Z");
+  assert.equal(parseRetryAfterAt("not a date", now), undefined);
+  assert.equal(retryAfter(1, now, true, "2026-01-02T03:08:00.000Z"), "2026-01-02T03:08:00.000Z");
 });
 
 test("upstream cache directives constrain worker cache reuse", () => {

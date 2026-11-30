@@ -10,6 +10,7 @@ test("API dashboard metrics migration adds bounded per-capture measurements and 
     "api_request_count INTEGER NOT NULL DEFAULT 0 CHECK (api_request_count >= 0),",
     "api_not_modified_count INTEGER NOT NULL DEFAULT 0 CHECK (api_not_modified_count >= 0),",
     "api_cache_hit_count INTEGER NOT NULL DEFAULT 0 CHECK (api_cache_hit_count >= 0),",
+    "api_host_request_stats_json TEXT NOT NULL DEFAULT '[]',",
     "api_failed_request_count INTEGER NOT NULL DEFAULT 0 CHECK (api_failed_request_count >= 0),",
     "api_response_bytes INTEGER NOT NULL DEFAULT 0 CHECK (api_response_bytes >= 0),",
     "api_source_count INTEGER NOT NULL DEFAULT 0 CHECK (api_source_count >= 0),",
@@ -30,12 +31,13 @@ test("API dashboard metrics migration adds bounded per-capture measurements and 
     db.exec("INSERT INTO capture_jobs (job_id, capture_id, status, created_at) VALUES ('job-a', 'capture-a', 'succeeded', 3)");
     db.exec(await readFile(new URL("../migrations/0018_api_dashboard_metrics.sql", import.meta.url), "utf8"));
     db.exec(await readFile(new URL("../migrations/0026_api_dashboard_cache_hits.sql", import.meta.url), "utf8"));
-    assert.deepEqual({ ...db.prepare("SELECT api_total_ms, api_request_count, api_cache_hit_count, api_render_failed, api_outcome FROM capture_jobs WHERE job_id = 'job-a'").get() }, {
-      api_total_ms: 0, api_request_count: 0, api_cache_hit_count: 0, api_render_failed: 0, api_outcome: null,
+    db.exec(await readFile(new URL("../migrations/0027_api_dashboard_host_request_stats.sql", import.meta.url), "utf8"));
+    assert.deepEqual({ ...db.prepare("SELECT api_total_ms, api_request_count, api_cache_hit_count, api_host_request_stats_json, api_render_failed, api_outcome FROM capture_jobs WHERE job_id = 'job-a'").get() }, {
+      api_total_ms: 0, api_request_count: 0, api_cache_hit_count: 0, api_host_request_stats_json: "[]", api_render_failed: 0, api_outcome: null,
     });
-    db.exec("UPDATE capture_jobs SET api_total_ms = 850, api_request_count = 12, api_not_modified_count = 4, api_cache_hit_count = 3, api_response_bytes = 25000, api_source_count = 7, api_unavailable_source_count = 1, api_render_failed = 1, api_outcome = 'partial' WHERE job_id = 'job-a'");
-    assert.deepEqual({ ...db.prepare("SELECT api_total_ms, api_request_count, api_not_modified_count, api_cache_hit_count, api_response_bytes, api_source_count, api_unavailable_source_count, api_render_failed, api_outcome FROM capture_jobs WHERE job_id = 'job-a'").get() }, {
-      api_total_ms: 850, api_request_count: 12, api_not_modified_count: 4, api_cache_hit_count: 3, api_response_bytes: 25000, api_source_count: 7, api_unavailable_source_count: 1, api_render_failed: 1, api_outcome: "partial",
+    db.exec("UPDATE capture_jobs SET api_total_ms = 850, api_request_count = 12, api_not_modified_count = 4, api_cache_hit_count = 3, api_host_request_stats_json = '[{\"host\":\"status.example.org\",\"requestCount\":2}]', api_response_bytes = 25000, api_source_count = 7, api_unavailable_source_count = 1, api_render_failed = 1, api_outcome = 'partial' WHERE job_id = 'job-a'");
+    assert.deepEqual({ ...db.prepare("SELECT api_total_ms, api_request_count, api_not_modified_count, api_cache_hit_count, api_host_request_stats_json, api_response_bytes, api_source_count, api_unavailable_source_count, api_render_failed, api_outcome FROM capture_jobs WHERE job_id = 'job-a'").get() }, {
+      api_total_ms: 850, api_request_count: 12, api_not_modified_count: 4, api_cache_hit_count: 3, api_host_request_stats_json: '[{"host":"status.example.org","requestCount":2}]', api_response_bytes: 25000, api_source_count: 7, api_unavailable_source_count: 1, api_render_failed: 1, api_outcome: "partial",
     });
     assert.throws(() => db.exec("UPDATE capture_jobs SET api_outcome = 'healthy' WHERE job_id = 'job-a'"), /CHECK constraint failed/);
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM capture_jobs").get()?.count, 1);

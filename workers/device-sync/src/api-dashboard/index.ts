@@ -1,14 +1,32 @@
 import { fetchSource, type SourceConfig } from "./adapters.ts";
-import type { DashboardSource } from "./model.ts";
+import type { ApiHostRequestStats, DashboardSource } from "./model.ts";
 import { parseApiDashboardConfig, type ApiDashboardConfig } from "./config.ts";
 import { sourcePollIntervalSeconds } from "./poll-policy.ts";
+import { createHostRequestScheduler, type HostRequestScheduler } from "./host-request-scheduler.ts";
 
 export { parseApiDashboardConfig } from "./config.ts";
 export type { ApiDashboardConfig } from "./config.ts";
 const MAX_API_DASHBOARD_COMPONENTS = 2_000;
 
-export async function loadDashboardSources(config: ApiDashboardConfig, allowedHosts: string, fetcher: typeof fetch = fetch, now = new Date(), previousSources: DashboardSource[] = []): Promise<DashboardSource[]> {
+export interface LoadDashboardSourcesOptions {
+  captureIntervalSeconds?: number;
+  requestScheduler?: HostRequestScheduler;
+}
+
+export async function loadDashboardSources(
+  config: ApiDashboardConfig,
+  allowedHosts: string,
+  fetcher: typeof fetch = fetch,
+  now = new Date(),
+  previousSources: DashboardSource[] = [],
+  options: LoadDashboardSourcesOptions = {},
+): Promise<{ sources: DashboardSource[]; hostRequestStats: ApiHostRequestStats[] }> {
   const enabled = config.sources.filter((source) => source.enabled);
+  const requestScheduler = options.requestScheduler ?? createHostRequestScheduler();
+  for (const source of enabled) requestScheduler.registerHost(source.hostname);
+  for (const source of previousSources) {
+    if (source.hostname && source.retryAfterAt) requestScheduler.restoreCooldown(source.hostname, source.retryAfterAt);
+  }
   const previous = new Map(previousSources.map((source) => [source.id, source]));
   const groups = new Map<string, SourceConfig[]>();
   for (const source of enabled) {
@@ -22,7 +40,9 @@ export async function loadDashboardSources(config: ApiDashboardConfig, allowedHo
       const representative = sources[0];
       const previousCandidates = sources.map((source) => previous.get(source.id)).filter((source): source is DashboardSource => Boolean(source));
       const cached = previousCandidates.toSorted((a, b) => Date.parse(b.fetchedAt) - Date.parse(a.fetchedAt))[0];
-      return { sources, result: await fetchSource(representative, allowedHosts, fetcher, now, cached) };
+      return { sources, result: await fetchSource(representative, allowedHosts, fetcher, now, cached, {
+        requestScheduler, captureIntervalSeconds: options.captureIntervalSeconds,
+      }) };
     }));
     for (const { sources, result } of polled) {
       sources.forEach((source, index) => results.set(source.id, index === 0
@@ -37,5 +57,8 @@ export async function loadDashboardSources(config: ApiDashboardConfig, allowedHo
     return result;
   });
   if (sources.reduce((sum, source) => sum + source.components.length, 0) > MAX_API_DASHBOARD_COMPONENTS) throw new Error("Dashboard exceeds the total component limit.");
-  return sources;
+  for (const source of sources) {
+    if (source.hostname) requestScheduler.recordCacheHits(source.hostname, source.requestStats?.cacheHitCount ?? 0);
+  }
+  return { sources, hostRequestStats: requestScheduler.snapshot() };
 }

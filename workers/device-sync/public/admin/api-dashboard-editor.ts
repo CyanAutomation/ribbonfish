@@ -147,14 +147,14 @@ export function createApiDashboardSourceEditor(container: HTMLElement, initialSo
       const pollInterval = element("select", undefined, "field-control");
       pollInterval.dataset.sourceField = "poll_interval_seconds";
       pollInterval.name = "poll_interval_seconds";
-      for (const [value, label] of [[60, "Every dashboard capture (at least every minute)"], [300, "Every 5 minutes"]] as const) {
+      for (const [value, label] of [[60, "Every dashboard capture (at least every minute)"], [300, "At least every 5 minutes (staggered)"]] as const) {
         const option = element("option", label) as HTMLOptionElement;
         option.value = String(value);
         option.selected = (source.poll_interval_seconds ?? 60) === value;
         pollInterval.append(option);
       }
       const pollIntervalField = createFormField("Source poll interval", pollInterval, {
-        description: "When captures run more often, cached status data is reused until this interval elapses, if the source's cache directives permit it.",
+        description: "Five-minute sources on dashboards that capture every minute are spread across stable minute slots, which can add up to four minutes after the interval. Upstream cache directives can require earlier validation.",
         ownerDocument: document,
       });
       pollIntervalField.element.querySelector<HTMLElement>(".form-field__error")!.dataset.sourceError = "poll_interval_seconds";

@@ -293,7 +293,7 @@ test("Kuma records request counts, response sizes, and independent cache metadat
   assert.equal(source.cache?.statusPage?.cacheControl, "public, max-age=0, must-revalidate");
 });
 
-test("parallel Kuma request timing records elapsed poll time instead of adding overlapping durations", async () => {
+test("Kuma poll duration includes serialized request gaps without double-counting durations", async () => {
   const config = await fixture("kuma-config.json");
   const started = performance.now();
   const source = await fetchSource(kumaConfig, allowed, async (input) => {
@@ -370,7 +370,7 @@ test("no-store directives disable both definition caching and source poll thrott
   assert.equal(calls, 2);
 });
 
-test("configured source poll interval skips upstream requests and retains stale data after a failure", async () => {
+test("configured source poll interval skips requests and a host failure retains stale data without retrying sibling endpoints", async () => {
   const config = await fixture("kuma-config.json");
   const sourceConfig = { ...kumaConfig, poll_interval_seconds: 300 };
   const first = await fetchSource(sourceConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
@@ -387,7 +387,7 @@ test("configured source poll interval skips upstream requests and retains stale 
   assert.equal(failed.status, "stale");
   assert.equal(failed.components.length, first.components.length);
   assert.deepEqual(failed.components.map((component) => component.status), first.components.map((component) => component.status));
-  assert.equal(failed.requestStats?.failedRequestCount, 2);
+  assert.equal(failed.requestStats?.failedRequestCount, 1);
   assert.ok(Date.parse(failed.retryAfterAt ?? "") > Date.parse(failed.lastAttemptAt ?? ""));
 });
 

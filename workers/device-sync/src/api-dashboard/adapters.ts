@@ -1,6 +1,7 @@
 import type { SourceConfig } from "./config.ts";
 import { sourceConfigErrors } from "./config.ts";
-import { canReuseCachedEndpoint, isSourcePollDue, KUMA_STATUS_PAGE_CACHE_TTL_MS, retryAfter, sourcePollIntervalSeconds } from "./poll-policy.ts";
+import { canReuseCachedEndpoint, isSourcePollDue, KUMA_STATUS_PAGE_CACHE_TTL_MS, parseRetryAfterAt, retryAfter, sourcePollIntervalSeconds, sourcePollPhaseDelaySeconds } from "./poll-policy.ts";
+import { createHostRequestScheduler, HostRequestPausedError, type HostRequestScheduler } from "./host-request-scheduler.ts";
 import { kumaHealth, parseTimestamp, statuspageHealth, type ApiSourceRequestStats, type DashboardComponent, type DashboardGroup, type DashboardIncident, type DashboardSource, type EndpointCacheMetadata, type KumaHeartbeatSummary, type Provider } from "./model.ts";
 
 export type { SourceConfig } from "./config.ts";
@@ -16,10 +17,12 @@ type JSONResponse = { value: any; cache: EndpointCacheMetadata | null; notModifi
 
 class StatusApiError extends Error {
   readonly retryable: boolean;
-  constructor(message: string, retryable = false) {
+  readonly retryAfterAt?: string;
+  constructor(message: string, retryable = false, retryAfterAt?: string) {
     super(message);
     this.name = "StatusApiError";
     this.retryable = retryable;
+    this.retryAfterAt = retryAfterAt;
   }
 }
 
@@ -74,11 +77,21 @@ function noteRequest(telemetry: FetchTelemetry, _started: number, status?: numbe
   telemetry.responseBytes += bytes;
 }
 
+function discardResponseBody(response: Response): void {
+  try {
+    const cancelled = response.body?.cancel();
+    if (cancelled) void cancelled.catch(() => undefined);
+  } catch {}
+}
+
 async function requestJSON(url: URL, fetcher: typeof fetch, previousCache: EndpointCacheMetadata | undefined, started: number, telemetry: FetchTelemetry): Promise<Response> {
   telemetry.requestCount += 1;
   try {
     return await fetcher(url, { method: "GET", redirect: "manual", headers: validatorHeaders(previousCache), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-  } catch { noteRequest(telemetry, started, undefined, 0, true); throw new StatusApiError("Status API request failed or timed out.", true); }
+  } catch {
+    noteRequest(telemetry, started, undefined, 0, true);
+    throw new StatusApiError("Status API request failed or timed out.", true);
+  }
 }
 
 function notModifiedJSON(response: Response, previousCache: EndpointCacheMetadata | undefined, now: string, started: number, telemetry: FetchTelemetry): JSONResponse {
@@ -154,17 +167,41 @@ function parseJSONResponse(response: Response, bytes: Uint8Array, now: string, s
   }
 }
 
-async function getJSON(url: URL, fetcher: typeof fetch, previousCache: EndpointCacheMetadata | undefined, now: string, telemetry: FetchTelemetry): Promise<JSONResponse> {
+async function getJSON(url: URL, fetcher: typeof fetch, previousCache: EndpointCacheMetadata | undefined, now: string, telemetry: FetchTelemetry, scheduler: HostRequestScheduler): Promise<JSONResponse> {
   const started = performance.now();
-  const response = await requestJSON(url, fetcher, previousCache, started, telemetry);
-  if (response.status === 304) {
-    return notModifiedJSON(response, previousCache, now, started, telemetry);
+  let scheduled: { schedulerResponse: Response; result?: JSONResponse; bytes?: Uint8Array; failure?: "redirect" | "http" };
+  try {
+    scheduled = await scheduler.run(url, async () => {
+      const response = await requestJSON(url, fetcher, previousCache, started, telemetry);
+      if (response.status === 304) {
+        return { schedulerResponse: response, result: notModifiedJSON(response, previousCache, now, started, telemetry) };
+      }
+      if (response.status >= 300 && response.status < 400) {
+        discardResponseBody(response);
+        return { schedulerResponse: response, failure: "redirect" as const };
+      }
+      if (!response.ok) {
+        discardResponseBody(response);
+        return { schedulerResponse: response, failure: "http" as const };
+      }
+      try { validateJSONResponse(response, started, telemetry); }
+      catch (error) { discardResponseBody(response); throw error; }
+      return { schedulerResponse: response, bytes: await readJSONResponseBody(response, started, telemetry) };
+    });
+  } catch (error) {
+    if (error instanceof HostRequestPausedError) throw new StatusApiError(error.message, true, error.retryAfterAt);
+    throw error;
   }
-  if (response.status >= 300 && response.status < 400) { noteRequest(telemetry, started, response.status, 0, true); throw new StatusApiError("Status API redirects are not followed."); }
-  if (!response.ok) { noteRequest(telemetry, started, response.status); throw new StatusApiError(`Status API returned HTTP ${response.status}.`, response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500); }
-  validateJSONResponse(response, started, telemetry);
-  const bytes = await readJSONResponseBody(response, started, telemetry);
-  return parseJSONResponse(response, bytes, now, started, telemetry);
+  const { schedulerResponse: response } = scheduled;
+  if (scheduled.failure === "redirect") { noteRequest(telemetry, started, response.status, 0, true); throw new StatusApiError("Status API redirects are not followed."); }
+  if (scheduled.failure === "http") {
+    noteRequest(telemetry, started, response.status);
+    const retryable = response.status === 408 || response.status === 425 || response.status === 429 || response.status >= 500;
+    throw new StatusApiError(`Status API returned HTTP ${response.status}.`, retryable,
+      retryable ? parseRetryAfterAt(response.headers.get("Retry-After"), new Date(now)) : undefined);
+  }
+  if (scheduled.result) return scheduled.result;
+  return parseJSONResponse(response, scheduled.bytes ?? new Uint8Array(), now, started, telemetry);
 }
 
 function incidentList(values: unknown): DashboardIncident[] {
@@ -182,10 +219,12 @@ function incidentList(values: unknown): DashboardIncident[] {
 function emptyRequestStats(): FetchTelemetry { return { requestCount: 0, notModifiedCount: 0, cacheHitCount: 0, failedRequestCount: 0, responseBytes: 0, durationMs: 0 }; }
 
 function staleSource(config: SourceConfig, fetchedAt: string, error: unknown, requestStats: FetchTelemetry): DashboardSource {
+  const retryable = error instanceof StatusApiError && error.retryable;
   return { id: config.id, provider: config.provider, displayName: config.display_name.slice(0, 100), fetchedAt,
+    hostname: config.hostname, lastAttemptAt: fetchedAt,
+    ...(retryable ? { consecutiveFailures: 1, retryAfterAt: retryAfter(1, new Date(fetchedAt), true, error.retryAfterAt), retryableError: true } : {}),
     freshness: "unavailable", status: "stale", statusDescription: "Status source unavailable", components: [], incidents: [], maintenance: [],
     sourceKey: sourceKey(config), requestStats,
-    ...(error instanceof StatusApiError && error.retryable ? { retryableError: true } : {}),
     error: error instanceof Error ? error.message.slice(0, 180) : "Status source unavailable." };
 }
 
@@ -206,7 +245,7 @@ function retainedSource(config: SourceConfig, attemptedAt: string, error: unknow
     lastKnownStatusDescription: previous.lastKnownStatusDescription ?? previous.statusDescription,
     lastAttemptAt: attemptedAt,
     consecutiveFailures,
-    retryAfterAt: retryAfter(consecutiveFailures, new Date(attemptedAt), retryable),
+    retryAfterAt: retryAfter(consecutiveFailures, new Date(attemptedAt), retryable, error instanceof StatusApiError ? error.retryAfterAt : undefined),
     requestStats,
     ...(retryable ? { retryableError: true } : { retryableError: undefined }),
     error: error instanceof Error ? error.message.slice(0, 180) : "Status source unavailable.",
@@ -236,6 +275,7 @@ type SourceFetchContext = {
   requestStats: FetchTelemetry;
   fetcher: typeof fetch;
   now: Date;
+  requestScheduler: HostRequestScheduler;
   previous?: DashboardSource;
   sameSource: boolean;
 };
@@ -430,10 +470,10 @@ async function fetchKumaResponses(context: SourceFetchContext): Promise<{ status
     hasCachedSource(previous, cachedPage));
   const statusPromise = canReuseStatusPage
     ? Promise.resolve<JSONResponse>((requestStats.cacheHitCount += 1, { value: null, notModified: true, status: 200, cache: cachedPage ?? null }))
-    : getJSON(new URL(`/api/status-page/${slug}`, base), fetcher, cachedPage, fetchedAt, requestStats);
+    : getJSON(new URL(`/api/status-page/${slug}`, base), fetcher, cachedPage, fetchedAt, requestStats, context.requestScheduler);
   const [statusResponse, heartbeatResponse] = await Promise.all([
     statusPromise,
-    getJSON(new URL(`/api/status-page/heartbeat/${slug}`, base), fetcher, cachedHeartbeat, fetchedAt, requestStats),
+    getJSON(new URL(`/api/status-page/heartbeat/${slug}`, base), fetcher, cachedHeartbeat, fetchedAt, requestStats, context.requestScheduler),
   ]);
   if (statusResponse.notModified && (!statusResponse.cache || !hasCachedSource(previous, cachedPage))) {
     throw new Error("Uptime Kuma status-page endpoint returned 304 without cached configuration.");
@@ -503,7 +543,7 @@ function previousStatuspageCache(context: SourceFetchContext): EndpointCacheMeta
 
 async function fetchStatuspageSource(context: SourceFetchContext): Promise<DashboardSource> {
   const previousCache = previousStatuspageCache(context);
-  const response = await getJSON(new URL("/api/v2/summary.json", context.base), context.fetcher, previousCache, context.fetchedAt, context.requestStats);
+  const response = await getJSON(new URL("/api/v2/summary.json", context.base), context.fetcher, previousCache, context.fetchedAt, context.requestStats, context.requestScheduler);
   if (response.notModified) {
     if (!context.previous || !context.sameSource || !response.cache || !previousCache?.contentFetchedAt || !Array.isArray(context.previous.components)) {
       throw new Error("Status API returned 304 without a cached source.");
@@ -532,7 +572,12 @@ async function fetchStatuspageSource(context: SourceFetchContext): Promise<Dashb
   });
 }
 
-export async function fetchSource(config: SourceConfig, allowlist: string, fetcher: typeof fetch = fetch, now = new Date(), previous?: DashboardSource): Promise<DashboardSource> {
+export interface FetchSourceOptions {
+  requestScheduler?: HostRequestScheduler;
+  captureIntervalSeconds?: number;
+}
+
+export async function fetchSource(config: SourceConfig, allowlist: string, fetcher: typeof fetch = fetch, now = new Date(), previous?: DashboardSource, options: FetchSourceOptions = {}): Promise<DashboardSource> {
   const fetchedAt = now.toISOString();
   if (!config.enabled) return { id: config.id, provider: config.provider, displayName: config.display_name, fetchedAt, freshness: "unavailable", disabled: true, status: "unknown", statusDescription: "Source disabled", components: [], incidents: [], maintenance: [], requestStats: emptyRequestStats() };
   const requestStats = emptyRequestStats();
@@ -542,6 +587,9 @@ export async function fetchSource(config: SourceConfig, allowlist: string, fetch
   try {
     const base = allowedURL(config, allowlist);
     const key = sourceKey(config);
+    const captureIntervalSeconds = options.captureIntervalSeconds === 300 ? 300 : 60;
+    const intervalSeconds = sourcePollIntervalSeconds(config.poll_interval_seconds);
+    const phaseDelaySeconds = sourcePollPhaseDelaySeconds(key, intervalSeconds, captureIntervalSeconds);
     const sameSource = previous?.provider === config.provider && previous.hostname?.toLowerCase() === config.hostname.toLowerCase() &&
       (previous.sourceKey ? previous.sourceKey === key : config.provider === "atlassian-statuspage");
     canRetainPrevious = sameSource;
@@ -549,15 +597,18 @@ export async function fetchSource(config: SourceConfig, allowlist: string, fetch
       result = cachedSource(config, previous, requestStats, now);
       return result;
     }
-    const intervalSeconds = sourcePollIntervalSeconds(config.poll_interval_seconds);
     const requiresRevalidation = [previous?.cache?.summary, previous?.cache?.statusPage, previous?.cache?.heartbeat]
       .some((cache) => cache && !canReuseCachedEndpoint(cache.cacheControl,
         now.getTime() - Date.parse(cache.revalidatedAt ?? cache.contentFetchedAt), intervalSeconds * 1000));
-    if (sameSource && previous && !requiresRevalidation && !isSourcePollDue(previous.lastAttemptAt ?? previous.fetchedAt, now, intervalSeconds)) {
+    if (sameSource && previous && !requiresRevalidation && !isSourcePollDue(previous.lastAttemptAt ?? previous.fetchedAt, now, intervalSeconds, phaseDelaySeconds, captureIntervalSeconds)) {
       result = cachedSource(config, previous, requestStats, now);
       return result;
     }
-    const context: SourceFetchContext = { config, base, key, fetchedAt, requestStats, fetcher, now, previous, sameSource };
+    const context: SourceFetchContext = {
+      config, base, key, fetchedAt, requestStats, fetcher, now,
+      requestScheduler: options.requestScheduler ?? createHostRequestScheduler(),
+      previous, sameSource,
+    };
     result = await (config.provider === "uptime-kuma" ? fetchKumaSource(context) : fetchStatuspageSource(context));
     result.lastAttemptAt = fetchedAt;
     result.consecutiveFailures = 0;
