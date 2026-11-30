@@ -3,8 +3,6 @@ import {
   svgEventPanel,
   svgFreshnessBadge,
   svgGroupSummary,
-  svgHistoryLegend,
-  historyLegendMetrics,
   svgPanel,
   svgProviderIdentity,
   svgServiceRow,
@@ -35,8 +33,6 @@ type CardLayout = CardProps & {
   health: Health;
   compact: boolean;
   showIndividualHistory: boolean;
-  showHistoryLegend: boolean;
-  historyLegendHeight: number;
   pad: number;
   left: number;
   services: DashboardSource["components"];
@@ -198,6 +194,14 @@ function buildServiceRows(source: DashboardSource, showIndividualHistory: boolea
   return rows;
 }
 
+/** Whether a fresh Uptime Kuma source renders any strip that needs the shared history key. */
+export function sourceHasHistoryStrip(source: DashboardSource): boolean {
+  if (source.disabled || source.freshness !== "fresh" || source.provider !== "uptime-kuma") return false;
+  const services = source.components.filter((component) => !component.isGroup);
+  return services.some((component) => component.history?.length)
+    || buildServiceRows(source, false).some((row) => row.kind === "summary" && row.history.length > 0);
+}
+
 function buildCardEvents(source: DashboardSource): SvgDashboardEvent[] {
   return [
     ...source.incidents.map((item) => ({ kind: "Incident" as const, name: item.name, status: item.status, impact: item.impact,
@@ -222,16 +226,12 @@ function buildCardLayout(props: CardProps): CardLayout {
   const hasParentGroups = Boolean(source.groups?.length || source.components.some((component) => component.isGroup));
   const showIndividualHistory = source.provider === "uptime-kuma" && source.freshness === "fresh" && width >= scale * 720;
   const serviceRows = buildServiceRows(source, showIndividualHistory);
-  const hasHistoryStrip = services.some((component) => component.history?.length)
-    || serviceRows.some((row) => row.kind === "summary" && row.history.length > 0);
-  const showHistoryLegend = source.provider === "uptime-kuma" && source.freshness === "fresh" && hasHistoryStrip;
-  const historyLegendHeight = showHistoryLegend ? historyLegendMetrics(width - pad * 2, scale).height : 0;
   const events = buildCardEvents(source);
   const visibleEvents = events.slice(0, 3);
   const eventAreaHeight = visibleEvents.length ? s(18 + visibleEvents.length * 54) : 0;
   const hasDetails = serviceRows.some((row) => row.kind === "service" || row.kind === "empty" || row.kind === "summary");
   const baseContentOffset = compact ? 60 : source.freshness === "unavailable" ? (lastSuccessfulUpdate(source) ? 230 : 210) : source.freshness === "stale" ? 196 : width < s(520) ? 140 : 120;
-  const contentOffset = baseContentOffset + historyLegendHeight;
+  const contentOffset = baseContentOffset;
   const availableContentHeight = height - s(contentOffset) - eventAreaHeight - s(hasDetails ? 20 : 8);
   const contentAreaHeight = Math.max(0, availableContentHeight);
   const lineHeight = Math.min(s(compact ? 30 : 62), Math.max(s(compact ? 18 : 20), contentAreaHeight / Math.max(1, serviceRows.length)));
@@ -250,7 +250,7 @@ function buildCardLayout(props: CardProps): CardLayout {
     ? Math.max(8, Math.floor((statusDotX - left - s(14)) / s(10)))
     : Math.max(8, Math.floor((width - pad * 2 - s(16)) / s(17)));
   return { ...props, health, compact, pad, left, services, hasParentGroups, serviceRows, events, visibleEvents,
-    eventAreaHeight, hasDetails, contentY, lineHeight, visibleRows: rows, hiddenServices, hiddenGroups, showIndividualHistory, showHistoryLegend, historyLegendHeight,
+    eventAreaHeight, hasDetails, contentY, lineHeight, visibleRows: rows, hiddenServices, hiddenGroups, showIndividualHistory,
     sourceStatusLabel, statusTextX, statusDotX, titleMaxChars };
 }
 
@@ -429,10 +429,7 @@ function serviceDisplayStatus({ conciseUnconfirmed, lastKnownLabel, conciseAge, 
 }
 
 function renderCardRows(layout: CardLayout): string {
-  const legend = layout.showHistoryLegend
-    ? svgHistoryLegend({ x: layout.left, y: layout.contentY - layout.historyLegendHeight - layout.scale * 9, scale: layout.scale, width: layout.width - layout.pad * 2 })
-    : "";
-  return legend + layout.visibleRows.map((row, index) => renderServiceDisplayRow(row, layout, layout.contentY + index * layout.lineHeight)).join("");
+  return layout.visibleRows.map((row, index) => renderServiceDisplayRow(row, layout, layout.contentY + index * layout.lineHeight)).join("");
 }
 
 function renderContextMessage(layout: CardLayout): string {

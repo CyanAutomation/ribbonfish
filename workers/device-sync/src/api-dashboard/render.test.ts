@@ -126,7 +126,7 @@ test("small source sets use full-height cards and identify the Kuma instance and
     fetchedAt: "2026-01-01T12:34:00.000Z",
   };
   const svg = dashboardSVG([kuma, { ...kuma, id: "source-2", displayName: "Operations status", hostname: "monitor-east.example.org" }]);
-  const cards = [...svg.matchAll(/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="[\d.]+" fill="#142238" stroke="#344a66"/g)];
+  const cards = [...svg.matchAll(/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="[\d.]+" fill="#142238" stroke="#627d9e"/g)];
   assert.equal(cards.length, 2);
   assert.ok(Number(cards[0][3]) > 800, "two sources should use wide cards on a 1920px canvas");
   assert.ok(Number(cards[0][4]) > 700, "source cards should use the available vertical screen space");
@@ -138,7 +138,7 @@ test("small source sets use full-height cards and identify the Kuma instance and
 test("dense 720p layouts keep cards readable and center the final partial row", () => {
   const sources = Array.from({ length: 7 }, (_, index) => ({ ...sample, id: `source-${index}`, displayName: `Operations source ${index + 1}` }));
   const svg = dashboardSVG(sources, 1280, 720);
-  const cards = [...svg.matchAll(/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="[\d.]+" fill="#142238" stroke="#344a66"/g)];
+  const cards = [...svg.matchAll(/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="[\d.]+" fill="#142238" stroke="#627d9e"/g)];
   assert.equal(cards.length, 7);
   assert.ok(Number(cards[0][4]) > 170, "three-card rows should receive enough height for readable service details");
   assert.notEqual(cards[0][1], cards[1][1]);
@@ -177,7 +177,7 @@ test("narrow source cards put freshness on its own line so hostnames remain read
 test("shared SVG primitives escape text and render status panels, dots, and badges", () => {
   assert.equal(svgText("<service & 'status'>"), "&lt;service &amp; &apos;status&apos;&gt;");
   assert.equal(truncateText("long-name", 6), "lon...");
-  assert.match(svgPanel(1, 2, 30, 40, 1, "#20c997"), /stroke="#344a66"/);
+  assert.match(svgPanel(1, 2, 30, 40, 1, "#20c997"), /stroke="#627d9e"/);
   assert.match(svgSourceNotice({ x: 0, y: 0, width: 320, scale: 1, title: "Feed unavailable", detail: "HTTP 403 & blocked", color: "#ff647c", unavailable: true }), /HTTP 403 &amp; blocked/);
   assert.match(svgStatusDot(4, 5, 6, "#ff647c"), /<circle cx="4" cy="5" r="6" fill="#ff647c"\/>/);
   assert.match(svgStatusBadge(0, 0, 200, 50, 1, "Down", "#ff647c"), />Down<\/text>/);
@@ -194,6 +194,14 @@ test("shared SVG primitives escape text and render status panels, dots, and badg
   assert.doesNotMatch(svgServiceRow({ x: 10, y: 30, right: 600, scale: 1, name: "API", status: "Operational", color: "#20c997" }), /120 ms/);
 });
 
+test("source card outlines meet the minimum non-text contrast against the dashboard background", () => {
+  const panel = svgPanel(1, 2, 30, 40, 1, "#20c997");
+  const border = panel.match(/stroke="(#[0-9a-f]{6})"/)?.[1];
+  assert.ok(border, "the source panel has a visible outline");
+  assert.ok(contrastRatio(border!, "#0b1422") >= 3, "the outline meets 3:1 contrast against the page background");
+  assert.ok(contrastRatio(border!, "#142238") >= 3, "the outline meets 3:1 contrast against the card surface");
+});
+
 test("healthy slide dashboards keep the overall takeaway and show labelled per-monitor history", () => {
   const historical: DashboardSource = {
     ...sample,
@@ -208,6 +216,24 @@ test("healthy slide dashboards keep the overall takeaway and show labelled per-m
   assert.match(svg, />24h<\/text>/);
   assert.match(svg, /24-hour history for A very long component name/);
   assert.match(svg, /History key/);
+  assert.equal((svg.match(/aria-label="History key"/g) ?? []).length, 1, "the history key is shared once across the dashboard");
+  assert.ok(svg.indexOf('aria-label="History key"') < svg.indexOf('stroke="#627d9e"'), "the history key is placed in the page header before the cards");
+  assert.match(svg, /aria-label="History key"[\s\S]*?font-size="14"/);
+  const compactSvg = dashboardSVG([historical], 1280, 720);
+  assert.match(compactSvg, /aria-label="History key"[\s\S]*?font-size="12"/);
+});
+
+test("dashboard history key covers synthesized group windows as well as recorded checks", () => {
+  const synthesizedHistory: DashboardSource = {
+    ...sample,
+    components: [
+      { ...sample.components[0], status: "degraded", history: undefined },
+      { ...sample.components[1], status: "operational", history: undefined },
+    ],
+  };
+  const svg = dashboardSVG([synthesizedHistory]);
+  assert.match(svg, /Limited history/);
+  assert.equal((svg.match(/aria-label="History key"/g) ?? []).length, 1);
 });
 
 test("large healthy Uptime Kuma groups list representative monitors and summarize the remainder without latency", () => {
@@ -614,13 +640,13 @@ test("the service cards reclaim the agenda space when no maintenance is active",
     provider: "atlassian-statuspage",
     maintenance: [{ id: "maintenance", name: "Platform update", status: "scheduled", impact: "maintenance", updatedAt: null, scheduledFor: "2026-01-02T05:00:00.000Z" }],
   };
-  const cardY = (svg: string) => Number(svg.match(/<rect x="[\d.]+" y="([\d.]+)" width="[\d.]+" height="[\d.]+" rx="[\d.]+" fill="#142238" stroke="#344a66"/)?.[1]);
+  const cardY = (svg: string) => Number(svg.match(/<rect x="[\d.]+" y="([\d.]+)" width="[\d.]+" height="[\d.]+" rx="[\d.]+" fill="#142238" stroke="#627d9e"/)?.[1]);
   const withoutMaintenance = dashboardSVG([{ ...source, maintenance: [] }], 1280, 720);
   const withMaintenance = dashboardSVG([source], 1280, 720);
 
   assert.doesNotMatch(withoutMaintenance, /Scheduled maintenance/);
   assert.equal(cardY(withMaintenance), cardY(withoutMaintenance), "source cards remain anchored below the dashboard summary");
-  const cardHeight = (svg: string) => Number(svg.match(/<rect x="[\d.]+" y="[\d.]+" width="[\d.]+" height="([\d.]+)" rx="[\d.]+" fill="#142238" stroke="#344a66"/)?.[1]);
+  const cardHeight = (svg: string) => Number(svg.match(/<rect x="[\d.]+" y="[\d.]+" width="[\d.]+" height="([\d.]+)" rx="[\d.]+" fill="#142238" stroke="#627d9e"/)?.[1]);
   assert.ok(cardHeight(withMaintenance) < cardHeight(withoutMaintenance), "only active maintenance reduces source-card height");
   assert.match(withMaintenance, /Platform update/);
   const agendaY = Number(withMaintenance.match(/data-maintenance-card="0" data-row="0" data-column="0"><rect x="[\d.]+" y="([\d.]+)"/)?.[1]);

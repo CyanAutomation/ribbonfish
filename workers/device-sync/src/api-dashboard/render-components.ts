@@ -51,7 +51,7 @@ export function svgHealthOverview(x: number, y: number, width: number, scale: nu
 }
 
 export function svgPanel(x: number, y: number, width: number, height: number, scale: number, accentColor: string): string {
-  return `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="#142238" stroke="#344a66" stroke-width="${2 * scale}"/><rect x="${x}" y="${y}" width="${7 * scale}" height="${height}" rx="${4 * scale}" fill="${svgText(accentColor)}"/>`;
+  return `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="#142238" stroke="#627d9e" stroke-width="${2 * scale}"/><rect x="${x}" y="${y}" width="${7 * scale}" height="${height}" rx="${4 * scale}" fill="${svgText(accentColor)}"/>`;
 }
 
 export function svgStatusBadge(x: number, y: number, width: number, height: number, scale: number, label: string, color: string): string {
@@ -100,37 +100,43 @@ const historyLegendItems = [
   ];
 
 export function historyLegendMetrics(width: number, scale: number) {
-  const fontSize = Math.max(9, scale * 10);
-  const markerSize = Math.max(6, scale * 7);
-  const markerTextGap = Math.max(3, scale * 4);
-  const itemGap = Math.max(6, scale * 8);
+  const fontSize = Math.max(12, scale * 14);
+  const markerSize = Math.max(8, scale * 9);
+  const markerTextGap = Math.max(5, scale * 6);
+  const itemGap = Math.max(10, scale * 12);
   const itemWidth = (label: string) => markerSize + markerTextGap + label.length * fontSize * 0.58 + itemGap;
-  const estimatedWidth = historyLegendItems.reduce((sum, item) => sum + itemWidth(item.label), 0);
-  const wraps = width > 0 && estimatedWidth > width;
-  const lineHeight = Math.max(14, fontSize * 1.35);
-  return { fontSize, markerSize, markerTextGap, itemGap, itemWidth, wraps, rows: wraps ? 2 : 1, lineHeight, height: wraps ? lineHeight * 2 : 18 };
+  const positions: Array<{ row: number; offset: number }> = [];
+  let row = 0;
+  let offset = 0;
+  historyLegendItems.forEach((item) => {
+    const nextWidth = itemWidth(item.label);
+    if (width > 0 && offset > 0 && offset + nextWidth > width) {
+      row += 1;
+      offset = 0;
+    }
+    positions.push({ row, offset });
+    offset += nextWidth;
+  });
+  const rows = row + 1;
+  const lineHeight = Math.max(18, fontSize * 1.4);
+  return { fontSize, markerSize, markerTextGap, itemGap, itemWidth, positions, wraps: rows > 1, rows, lineHeight, height: rows * lineHeight };
 }
 
 /** Visible, responsive key shared by Uptime Kuma history strips. */
 export function svgHistoryLegend(input: { x: number; y: number; scale: number; width?: number }): string {
   const { x, y, scale, width = 0 } = input;
   const metrics = historyLegendMetrics(width, scale);
-  let cursor = x;
-  let row = 0;
   let result = `<g role="group" aria-label="History key" data-rows="${metrics.rows}">`;
   historyLegendItems.forEach((item, index) => {
-    if (metrics.wraps && index === 3) {
-      row = 1;
-      cursor = x;
-    }
-    const rowY = y + row * metrics.lineHeight;
+    const placement = metrics.positions[index];
+    const cursor = x + placement.offset;
+    const rowY = y + placement.row * metrics.lineHeight;
     const markerY = rowY - metrics.markerSize + 2;
     result += item.shape === "circle"
       ? `<circle cx="${cursor + metrics.markerSize / 2}" cy="${markerY + metrics.markerSize / 2}" r="${metrics.markerSize / 2}" fill="${item.color}"/>`
       : `<rect x="${cursor}" y="${markerY}" width="${metrics.markerSize}" height="${metrics.markerSize}" rx="${scale * 1.5}" fill="${item.color}"/>`;
     const textX = cursor + metrics.markerSize + metrics.markerTextGap;
     result += `<text x="${textX}" y="${rowY}" fill="#c0cede" font-size="${metrics.fontSize}">${item.label}</text>`;
-    cursor = textX + item.label.length * metrics.fontSize * 0.58 + metrics.itemGap;
   });
   return `${result}</g>`;
 }
