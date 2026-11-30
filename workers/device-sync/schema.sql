@@ -77,6 +77,19 @@ CREATE TABLE IF NOT EXISTS playlists (
   PRIMARY KEY (playlist_id, revision)
 );
 
+CREATE TABLE IF NOT EXISTS playlist_readiness_assessments (
+  assessment_id TEXT PRIMARY KEY,
+  playlist_id TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  assessed_at INTEGER NOT NULL,
+  deterministic_status TEXT NOT NULL CHECK (deterministic_status IN ('ready', 'review', 'blocked')),
+  decision_json TEXT NOT NULL,
+  model TEXT,
+  FOREIGN KEY (playlist_id, revision) REFERENCES playlists(playlist_id, revision) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS playlist_readiness_assessments_latest_idx
+  ON playlist_readiness_assessments(playlist_id, revision, assessed_at DESC);
+
 CREATE TABLE IF NOT EXISTS playlist_assets (
   playlist_id TEXT NOT NULL,
   revision TEXT NOT NULL,
@@ -216,6 +229,7 @@ CREATE TABLE IF NOT EXISTS capture_quality_reviews (
   quality TEXT NOT NULL CHECK (quality IN ('complete', 'incomplete', 'uncertain')),
   reviewer TEXT NOT NULL,
   reviewed_at INTEGER NOT NULL,
+  reason TEXT CHECK (reason IN ('loading', 'missing_content', 'authentication', 'layout', 'other')),
   PRIMARY KEY (capture_id, job_id),
   FOREIGN KEY (capture_id, job_id) REFERENCES capture_history(capture_id, job_id) ON DELETE CASCADE
 );
@@ -234,6 +248,8 @@ CREATE TABLE IF NOT EXISTS capture_duration_samples (
   outcome TEXT NOT NULL CHECK (outcome IN ('succeeded', 'failed')),
   readiness_mode TEXT NOT NULL CHECK (readiness_mode IN ('domcontentloaded', 'selector')),
   readiness_selector TEXT CHECK (readiness_selector IS NULL OR length(readiness_selector) <= 256),
+  browser_ms_header_status TEXT NOT NULL DEFAULT 'legacy_unknown'
+    CHECK (browser_ms_header_status IN ('present', 'missing', 'invalid', 'unavailable', 'legacy_unknown')),
   UNIQUE (job_id, attempt),
   FOREIGN KEY (capture_id) REFERENCES capture_targets(capture_id),
   FOREIGN KEY (job_id) REFERENCES capture_jobs(job_id)
@@ -541,7 +557,14 @@ CREATE TABLE IF NOT EXISTS capture_decisions (
   observed_at INTEGER,
   observed_result TEXT CHECK (observed_result IN ('changed', 'unchanged', 'validator_unchanged', 'failed', 'budget_deferred')),
   observed_delay_ms INTEGER CHECK (observed_delay_ms IS NULL OR observed_delay_ms >= 0),
+  policy_version TEXT NOT NULL DEFAULT 'legacy',
+  execution_status TEXT NOT NULL DEFAULT 'not_applicable'
+    CHECK (execution_status IN ('not_applicable', 'pending', 'applied', 'cancelled')),
+  action_next_due_at INTEGER,
+  executed_at INTEGER,
+  execution_reason TEXT,
   PRIMARY KEY (capture_id, due_at),
   FOREIGN KEY (capture_id) REFERENCES capture_targets(capture_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS capture_decisions_age_idx ON capture_decisions(assessed_at);
+CREATE INDEX IF NOT EXISTS capture_decisions_execution_status_idx ON capture_decisions(execution_status, executed_at);

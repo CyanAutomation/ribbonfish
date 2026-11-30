@@ -1,0 +1,67 @@
+# Generic example only. Replace every resource placeholder for the target
+# environment in protected deployment configuration before using Wrangler.
+name = "management-service-example"
+main = "src/index.ts"
+compatibility_date = "2026-10-26"
+compatibility_flags = ["global_fetch_strictly_public"]
+workers_dev = false
+
+[vars]
+ADMIN_ENABLED = "true"
+ADMIN_ACCESS_REQUIRED = "true"
+DAILY_BROWSER_BUDGET_MS = "600000"
+CAPTURE_BUDGET_RESERVE_MS = "60000"
+CAPTURE_MIN_REQUEST_GAP_MS = "10000"
+CAPTURE_MAX_PENDING = "100"
+ASSET_RECONCILIATION_INTERVAL_SECONDS = "900"
+CAPTURE_ALLOWED_HOSTS = ""
+API_STATUS_ALLOWED_HOSTS = ""
+CAPTURE_ANALYSIS_MODE = "automatic"
+
+[observability]
+enabled = true
+
+[[r2_buckets]]
+binding = "ASSETS"
+bucket_name = "replace-with-private-assets-bucket"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "replace-with-database-name"
+database_id = "replace-with-database-id"
+migrations_dir = "migrations"
+
+[[ratelimits]]
+name = "ENROLLMENT_RATE_LIMITER"
+namespace_id = 0
+simple = { limit = 30, period = 60 }
+
+[browser]
+binding = "BROWSER"
+remote = true
+
+[[queues.producers]]
+binding = "CAPTURE_QUEUE"
+queue = "replace-with-capture-queue"
+
+[[queues.consumers]]
+queue = "replace-with-capture-queue"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 2
+dead_letter_queue = "replace-with-dead-letter-queue"
+max_concurrency = 1
+retry_delay = 60
+
+# Recovery consumers record bounded state; the scheduled dispatcher
+# republishes eligible jobs and does not execute captures.
+[[queues.consumers]]
+queue = "replace-with-dead-letter-queue"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 3
+max_concurrency = 1
+retry_delay = 60
+
+[triggers]
+crons = ["* * * * *"]

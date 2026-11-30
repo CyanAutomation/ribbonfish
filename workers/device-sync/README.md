@@ -1,51 +1,38 @@
-# Ribbonfish device sync and management Workers
+# Device synchronization and capture management
 
-The Worker serves one globally active playlist to enrolled devices. D1 stores
-versioned playlists, the active-playlist pointer, legacy credential hashes,
-approved device public keys, pending enrollment requests, last-poll timestamps,
-management audit events, and scheduled webpage capture state. R2 stores private
-content-addressed PNG assets shared by uploads, Browser Run screenshots and
-API rendered dashboards.
-Devices keep their own private key; the Worker stores only its public key.
+The service delivers a globally active playlist to enrolled devices. A
+database stores versioned playlists, enrollment state, audit events and
+scheduled capture state. Private object storage holds content-addressed images
+from uploads, browser captures and API-rendered dashboards. Devices keep their
+private keys; the service stores only their public keys.
 
-## Workers and environments
+## Services and environment configuration
 
-`wrangler.toml` defines the production device-sync Worker at
-`ribbonfish.scheimann.workers.dev`. It sets `ADMIN_ENABLED = "false"`, so
-`/admin/` and `/admin/api/*` return 404. Device sync and `/healthz` remain
-available.
+`wrangler.toml` configures the device synchronization surface with management
+routes disabled by default. The separate management surface enables them only
+with the required identity controls. Deployment names, hostnames, account and
+resource identifiers are environment-specific and are not listed in this guide.
 
-`wrangler.management.toml` defines the production management Worker named
-`ribbonfish-mgmt`. It uses the live `ribbonfish-devices` D1 database and
-`ribbonfish-assets` R2 bucket, with `ADMIN_ENABLED = "true"` and
-`ADMIN_ACCESS_REQUIRED = "true"`. Cloudflare Access protects the Worker, and
-the admin routes fail closed unless the Worker receives an Access identity
-whose email is present in the `ADMIN_ALLOWED_EMAILS` Worker secret. The secret
-is a comma-separated list of exact email addresses, matched without case
-sensitivity; a missing or empty value denies all management access. Keep the
-Cloudflare Access policy restricted to the same administrator group. Management
-audit events record the authenticated email as the actor.
+The generic `wrangler.management.example.toml` file uses placeholders and is
+not deployable as-is. Replace resource bindings in protected deployment
+configuration; the template contains no live host or resource identifiers.
 
-Set the allowlist on the management Worker before enabling admin access:
+`wrangler.management.toml` configures a separate management surface with
+database and object-storage bindings. Management requests require an identity
+from the configured access provider and an authorized administrator allowlist.
+Missing identity or allowlist configuration denies access. Keep the provider
+policy and application allowlist aligned; audit events record the authenticated
+identity.
 
-```sh
-npx wrangler secret put ADMIN_ALLOWED_EMAILS --config wrangler.management.toml
-```
+Capture host allowlists are configured per environment and checked again
+before a browser capture starts. Browser navigation may follow redirects and
+load subresources, so the browser network must also block private and metadata
+addresses across those requests before capture is enabled.
 
-`CAPTURE_ALLOWED_HOSTS` in `wrangler.management.toml` is empty by default, allowing
-any hostname that passes the public HTTPS URL checks. Set it to a comma-separated
-list of exact hostnames (no wildcards) to restrict capture targets. The hostname
-is revalidated immediately before Browser Run starts. Browser navigation can also
-follow redirects and load subresources; this Worker code cannot constrain those
-later browser requests, so captured sites still need to be safe for the configured
-Browser Run network. Confirm that the deployed Browser Run environment blocks
-private and metadata addresses across redirects and subresources before
-enabling capture.
-
-There is no deployed development Worker. Local console development uses
-Wrangler's `--local` mode with the management config, which keeps D1 and R2 data
-in the local Wrangler state directory. The local command overrides Access checks
-for localhost only.
+Local development uses Wrangler's `--local` mode and local database and object
+storage state. The local command bypasses external identity checks only for
+localhost. A remote browser binding can still consume the configured account's
+usage.
 
 ## Local development
 
@@ -97,10 +84,15 @@ next due time, screenshot age, up to ten recent change markers, measured and
 reserve-estimated Browser Run p50/p90, failures, retries, the latest scheduled
 JEV suggestion, risk, reason, and observed result. The workbench uses a separate
 fixed A2UI template and allowlisted `Button` actions: assess current signals or
-confirm an eligible one-time skip. A manual assessment is advisory and does
-not alter the schedule. Skip confirmation uses the server's current eligibility
-and due-time checks, requires operator confirmation, is audited, and leaves the
-following capture scheduled. JEV cannot change capture settings or scheduling.
+confirm an eligible one-time skip. Manual on-demand assessments remain
+advisory; an operator must confirm those skips. Scheduled background assessment
+can apply one due-time skip automatically when both JEV confidences are at
+least 0.8, risk is at most 0.5, recent screenshot hashes are stable, the image
+is fresh and present, and no failure or active capture job exists. The scheduler
+rechecks these conditions at the due time, audits the decision, and cancels the
+skip if any safeguard changes. Applying it advances the next due time by one
+configured interval; persistent intervals, reserves, selectors, and playlist
+activation remain operator-controlled.
 
 JEV receives bounded, sanitized operational summaries through a separate
 server-side adapter. It does not receive screenshot pixels, device identifiers,
@@ -140,22 +132,26 @@ JEV. The key is read only by the Worker. Requests use the pinned
 question schemas. The fleet A2UI renderer is bundled with esbuild and keeps its
 navigation targets fixed in application code.
 
-Background capture assessment runs in shadow mode when `CAPTURE_ANALYSIS_MODE` is
-`shadow` on the scheduled management Worker. It assesses up to three active
+Background capture assessment runs in `automatic` mode on the scheduled
+management Worker; setting `CAPTURE_ANALYSIS_MODE=shadow` disables schedule
+actions while retaining decision collection as a rollback mode. It assesses up to three active
 playlist targets per tick during the five minutes before they are due and
 stores one decision per target and due time for 30 days. Its bounded state
 includes up to 500 duration attempts from the trailing 30-day review window,
 split by measured, reserve-estimated, and unknown source, with measured p50/p90,
 failure and retry counts, and readiness mode. The duration API includes the exact
 admin-configured selector for each attempt; JEV receives only whether a selector
-was configured. Decisions do not alter the capture
-schedule or settings; errors leave the normal capture in place. The latest
+was configured. In automatic mode, only a gated `defer_once` recommendation can
+advance one due opportunity; other decisions and errors leave the normal
+capture in place. The latest
 assessment appears in each target's schedule details. The stored record
 contains the bounded input summary, provider response and model for evaluation;
-no screenshot pixels are sent. Apply migrations `0010_capture_decisions.sql`
-and `0015_capture_duration_samples.sql` before deploying this code. Shadow
-suggestions are not validated incident detection, and should not be used to
-suppress captures until representative, labelled histories have been evaluated.
+no screenshot pixels are sent. Apply migrations `0010_capture_decisions.sql`,
+`0015_capture_duration_samples.sql`, `0024_capture_intelligence_evaluation.sql`,
+and `0025_capture_automatic_schedule_actions.sql` before deploying this code.
+Current high-confidence gates remain strict; the
+production evidence is still too sparse to reduce them or to enable persistent
+interval changes.
 
 Background recommendations also require both JEV answer confidences to be at
 least 0.8 in addition to the existing freshness, hash-stability, asset, and
@@ -163,7 +159,8 @@ error checks. Each scheduled job records its due time so a completed screenshot
 can label the matching shadow suggestion as followed by changed or unchanged
 content. Validator shortcuts, failures, and budget deferrals are reported
 separately because they do not verify screenshot content. This feedback remains
-advisory and never changes the next capture time. The management panel has a
+automated one-time skip only after deterministic due-time checks pass. Persistent
+interval and reserve changes remain disabled. The management panel has a
 separate Capture efficiency and Browser Run usage module that reports these
 outcomes alongside daily accounted Browser Run time and total durations
 across retries, separated between `X-Browser-Ms-Used` and the reserve estimate.
@@ -216,6 +213,17 @@ labels for retained browser screenshots and removes a label when its screenshot
 history row is pruned. Apply it with `npm run migrate:management` before
 deploying the screenshot review control or the quality-label summary.
 
+Migration `0024_capture_intelligence_evaluation.sql` adds capture-policy
+versions, Browser Run usage-header status per attempt, and structured reasons
+for incomplete screenshot reviews. Capture Efficiency uses these fields to
+report JEV advice separately from gated actions, observed and mature-unobserved
+outcomes, review reasons, and readiness failures. The daily forecast keeps its
+existing total and adds separate measured, reserve-estimated, and unclassified
+projections. Apply it with `npm run migrate:management` before deploying the
+updated management Worker or admin assets. Existing timing rows are preserved
+with `legacy_unknown` header status and are not retroactively treated as
+measured.
+
 API driven dashboards use the shared capture queue, target/history records, R2
 asset store and playlist delivery flow. Uptime Kuma and Atlassian Statuspage
 sources normalize into a common model and render to PNG with resvg WebAssembly
@@ -229,50 +237,20 @@ public Internet routing. Apply
 volume, source rules, rendering proof and limitations are in
 [`docs/api-driven-dashboards.md`](../../docs/api-driven-dashboards.md).
 
-The management config uses a remote Browser binding so screenshot Quick Actions
-can run during local development. Queue messages and D1/R2 state remain local,
-but Browser Run requests consume the configured Cloudflare account's usage.
-The capture placeholder image is included when management assets are published.
+The local management config uses a remote browser binding so screenshot Quick
+Actions can run during development. Queue messages and database/object storage
+state remain local, while remote browser requests consume the configured
+account's usage. The capture placeholder image is included with management assets.
 
-The **Cloudflare Worker validation** GitHub workflow builds the console, runs
-tests, and dry-runs both production Worker configurations. When Worker code,
-management assets, Wrangler settings, or deployment build inputs are merged
-into `main`, the **Deploy Ribbonfish Workers** GitHub workflow runs
-automatically. It validates the production build, then deploys both Workers and
-publishes the management panel to R2. It uses the repository secrets
-`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; the deploy job only runs
-from the protected default branch. You can also deploy explicitly from a
-trusted local checkout with `npm run deploy:production` and
-`npm run deploy:management`.
+Continuous integration runs build, test and configuration checks. Deployment
+credentials and environment-specific resources are managed outside this guide.
+Apply each database migration through the approved process before deploying
+code that depends on it. Keep environment identifiers and access credentials
+in protected deployment configuration, and enable captures only after the
+browser binding, queues, host policy and usage limits are ready.
 
-`npm run deploy:management` publishes the management panel to the production R2
-bucket and deploys `wrangler.management.toml`. GitHub Actions does not apply D1
-migrations. The deployment checks the production migration ledger and fails if repository migrations are pending or the ledger cannot be read. The Cloudflare token therefore needs D1 query access. The push to protected `main` deploys the Workers automatically, so
-apply `npm run migrate:management` before merging code that depends on a new
-migration. The Access policy is configured on the Worker in Cloudflare and must
-stay enabled; `ADMIN_ACCESS_REQUIRED` also blocks `/admin/` and
-`/admin/api/*` if an Access identity is missing.
-
-Before the first capture deployment, create both production queues in the
-Cloudflare account:
-
-```sh
-npx wrangler queues create ribbonfish-captures --config wrangler.management.toml
-npx wrangler queues create ribbonfish-capture-dead-letter --config wrangler.management.toml
-```
-
-Then apply migrations `0005_webpage_capture.sql`, `0006_asset_reconciliation.sql`,
-`0007_capture_validators.sql`, `0011_interval_defaults.sql`, and
-`0016_capture_intervals.sql`, `0017_api_dashboards.sql`,
-`0018_api_dashboard_metrics.sql`, `0019_capture_queue_recovery.sql`, and
-`0020_capture_queue_outbox.sql`, `0021_playlist_readiness_assessments.sql`, and
-`0022_capture_quality_reviews.sql` with `npm run migrate:management` before
-deploying code that depends on them. For a new environment, enable captures
-only after the Browser Run binding, queues, host allowlist, and account quotas
-are ready.
-
-Capture jobs are written to a D1 outbox before they are sent to
-`ribbonfish-captures`. The once-per-minute dispatcher retries failed queue
+Capture jobs are written to a database outbox before they are sent to the
+capture queue. The once-per-minute dispatcher retries failed queue
 publishes with a capped backoff and republishes queued jobs that have not been
 claimed within five minutes initially, increasing to a thirty-minute cap for
 later resends. Republishes keep the same job ID, so duplicate deliveries are
@@ -285,12 +263,10 @@ after two missed intervals and shows pending recovery attempts.
 
 ## Management API
 
-All management routes require `ADMIN_ENABLED = "true"`. The production
-management Worker additionally requires a Cloudflare Access identity for every
-`/admin/` and `/admin/api/*` request, and the identity email must appear in
-`ADMIN_ALLOWED_EMAILS`. Restrict the external Access policy to the intended
-administrators as well. The local Worker disables that check only while running
-in Wrangler's local mode.
+All management routes require the management surface to be enabled and an
+authorized identity from the configured access provider. Restrict that policy
+to intended administrators. Local development bypasses the external identity
+check only in Wrangler's local mode.
 
 | Method and path | Behavior |
 | --- | --- |
@@ -516,10 +492,11 @@ The panel can stage and activate playlist revisions. A trusted Wrangler script
 is also available for scripted releases:
 
 ```sh
+```sh
 node scripts/publish-playlist.ts defaults/default-playlist.json --activate \
-  --config wrangler.management.toml \
-  --database ribbonfish-devices \
-  --bucket ribbonfish-assets
+  --config "$SERVICE_CONFIG" \
+  --database "$DATABASE_BINDING" \
+  --bucket "$ASSET_BUCKET_BINDING"
 ```
 
 The script calculates SHA-256 hashes and sizes, uploads immutable objects under
@@ -527,21 +504,13 @@ The script calculates SHA-256 hashes and sizes, uploads immutable objects under
 pointer. Objects stay available while any revision references them. The
 scheduled asset sweep removes an object after its final D1 reference is removed.
 
-## Existing fleet provisioning
+## Existing environment provisioning
 
-For the existing fleet environment, apply the current migration after the
-previous migrations have been recorded:
+Apply pending database migrations through the environment's approved
+deployment process before deploying code that depends on them. The device
+synchronization surface keeps management routes disabled; the management
+surface requires the configured identity controls.
 
-```sh
-npx wrangler --config wrangler.management.toml d1 migrations apply ribbonfish-devices --remote
-```
-
-Migration `0004_pending_device_enrollment.sql` adds public-key device auth and
-the pending-request table while preserving existing token-authenticated
-devices. Apply it before deploying the code. The sync Worker keeps management
-routes disabled; the production management Worker enables them behind
-Cloudflare Access.
-
-To issue or revoke a device manually, use the production management panel. Keep
-the D1 database private and do not paste enrollment codes or device tokens into
-logs, issues, or chat.
+Use the authorized management interface to issue or revoke device credentials.
+Keep databases private and do not place enrollment credentials in logs, issues,
+or chat.

@@ -34,6 +34,10 @@ class FakeDatabase {
     this.playlistReadinessPlaylistReads = 0;
     this.captureHistory = [];
     this.captureQualityReviews = [];
+    this.captureQualityReasonRows = [];
+    this.captureDecisionEvidenceRows = [];
+    this.captureReadinessOutcomeRows = [];
+    this.playlistReadinessAssessmentRows = [];
     this.mutationCalls = 0;
   }
 
@@ -71,6 +75,10 @@ class FakeDatabase {
       },
       async all() {
         if (sql.includes("FROM capture_decisions d")) return { results: database.captureDecisions ?? [] };
+        if (sql.includes("FROM capture_decisions WHERE assessed_at")) return { results: database.captureDecisionEvidenceRows };
+        if (sql.includes("FROM capture_quality_reviews WHERE reviewed_at") && sql.includes("GROUP BY quality, reason")) return { results: database.captureQualityReasonRows };
+        if (sql.includes("FROM capture_duration_samples") && sql.includes("GROUP BY browser_ms_source")) return { results: database.captureReadinessOutcomeRows };
+        if (sql.includes("FROM playlist_readiness_assessments") && sql.includes("GROUP BY deterministic_status, model")) return { results: database.playlistReadinessAssessmentRows };
         if (sql.includes("FROM playlist_capture_items p LEFT JOIN capture_targets")) return { results: database.playlistReadinessCaptures };
         if (sql.includes("SELECT d.device_id, d.enabled, h.applied_playlist_id")) return { results: database.readinessDevices };
         if (sql.includes("WITH measured_ranked AS")) return { results: database.captureDurationAggregates ?? [] };
@@ -147,13 +155,13 @@ class FakeDatabase {
       const [assessment_id, playlist_id, revision, assessed_at, deterministic_status, decision_json, model] = values;
       this.playlistReadinessAssessments.push({ assessment_id, playlist_id, revision, assessed_at, deterministic_status, decision_json, model });
     } else if (sql.startsWith("INSERT INTO capture_quality_reviews")) {
-      const [capture_id, job_id, quality, reviewer, reviewed_at, guarded_capture_id, guarded_job_id] = values;
+      const [capture_id, job_id, quality, reviewer, reviewed_at, reason, guarded_capture_id, guarded_job_id] = values;
       const exists = this.captureHistory.some((row) => row.capture_id === guarded_capture_id && row.job_id === guarded_job_id) &&
         this.captureTarget?.capture_id === guarded_capture_id && this.captureTarget?.capture_type === "browser-screenshot";
       if (!exists) return 0;
       const existing = this.captureQualityReviews.find((row) => row.capture_id === capture_id && row.job_id === job_id);
-      if (existing) Object.assign(existing, { quality, reviewer, reviewed_at });
-      else this.captureQualityReviews.push({ capture_id, job_id, quality, reviewer, reviewed_at });
+      if (existing) Object.assign(existing, { quality, reviewer, reviewed_at, reason });
+      else this.captureQualityReviews.push({ capture_id, job_id, quality, reviewer, reviewed_at, reason });
       return 1;
     } else if (sql.startsWith("INSERT INTO playlists")) {
       const [playlist_id, revision, rotation_interval, created_at] = values;
@@ -291,12 +299,31 @@ test("screenshot quality reviews are tied to an existing capture and audited", a
 
   assert.equal(response.status, 200);
   const result = await response.json();
-  assert.deepEqual(result, { capture_id: captureID, job_id: jobID, quality: "complete", reviewed_at: result.reviewed_at });
+  assert.deepEqual(result, { capture_id: captureID, job_id: jobID, quality: "complete", reason: null, reviewed_at: result.reviewed_at });
   assert.equal(Number.isSafeInteger(result.reviewed_at), true);
-  assert.deepEqual(env.DB.captureQualityReviews.map(({ capture_id, job_id, quality, reviewer }) => ({ capture_id, job_id, quality, reviewer })), [
-    { capture_id: captureID, job_id: jobID, quality: "complete", reviewer: "anonymous" },
+  assert.deepEqual(env.DB.captureQualityReviews.map(({ capture_id, job_id, quality, reviewer, reason }) => ({ capture_id, job_id, quality, reviewer, reason })), [
+    { capture_id: captureID, job_id: jobID, quality: "complete", reviewer: "anonymous", reason: null },
   ]);
   assert.equal(env.DB.auditEvents.at(-1)?.event_type, "capture.quality_reviewed");
+});
+
+test("screenshot quality reviews save a controlled incomplete reason and reject reasons for other labels", async () => {
+  const env = testEnvironment();
+  const jobID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  env.DB.captureTarget = { capture_id: captureID, capture_type: "browser-screenshot" };
+  env.DB.captureHistory.push({ capture_id: captureID, job_id: jobID });
+
+  const saved = await handleAdminRequest(request(`/admin/api/captures/${captureID}/quality-review`, {
+    method: "POST", body: { job_id: jobID, quality: "incomplete", reason: "loading" },
+  }), env);
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).reason, "loading");
+  assert.equal(env.DB.captureQualityReviews[0]?.reason, "loading");
+
+  const invalid = await handleAdminRequest(request(`/admin/api/captures/${captureID}/quality-review`, {
+    method: "POST", body: { job_id: jobID, quality: "complete", reason: "loading" },
+  }), env);
+  assert.equal(invalid.status, 400);
 });
 
 test("screenshot quality review rejects invalid labels and screenshots outside stored history", async () => {
@@ -692,7 +719,8 @@ test("overview returns active site runtime samples and both daily usage limits",
     job_status: null,
     active_in_playlist: 1,
   }];
-  env.DB.captureRuntimeAverages = [{ capture_id: captureID, average_browser_ms: 2100, sample_count: 4 }];
+  env.DB.captureRuntimeAverages = [{ capture_id: captureID, average_browser_ms: 2100, sample_count: 4,
+    response_header_browser_ms_total: 8400, reserve_browser_ms_total: 0, unknown_browser_ms_total: 0 }];
   env.DB.captureDurationAggregates = [{
     capture_id: captureID,
     total_samples: 25,
@@ -761,7 +789,7 @@ test("overview exposes bounded screenshot change history and a deterministic scr
     assert.equal(response.status, 200);
     assert.equal(body.capture_targets[0].screenshot_age_seconds, 10);
     assert.deepEqual(body.capture_targets[0].recent_history, [
-      { captured_at: 10_000, changed: true, job_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", quality_review: "complete" },
+      { captured_at: 10_000, changed: true, job_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", quality_review: "complete", quality_review_reason: null },
       { captured_at: 9_000, changed: false },
       { captured_at: 8_000, changed: null },
     ]);
@@ -773,6 +801,83 @@ test("overview exposes bounded screenshot change history and a deterministic scr
   } finally { Date.now = originalNow; }
 });
 
+test("overview exposes versioned JEV evidence, mature observation gaps, header status, and review reasons", async () => {
+  const env = testEnvironment();
+  const now = 20_000_000_000;
+  env.DB.captureDecisionEvidenceRows = [
+    { action: "capture", execution_status: "pending", policy_version: "capture-policy-v3-auto-skip", model: "jev-2", assessed_at: now - 60_000,
+      observed_result: "unchanged", decision_json: JSON.stringify({ answers: {
+        recommendation: { choice: "skip_once", confidence: 0.95 }, risk: { confidence: 0.9, score: 0.2 },
+      } }) },
+    { action: "capture", execution_status: "applied", policy_version: "legacy", model: "jev-1", assessed_at: now - 49 * 60 * 60 * 1000,
+      observed_result: null, decision_json: JSON.stringify({ answers: {
+        recommendation: { choice: "skip_once", confidence: 0.64 }, risk: { confidence: 0.49, score: 0.33 },
+      } }) },
+  ];
+  env.DB.captureQualityReasonRows = [
+    { quality: "incomplete", reason: "loading", count: 2 },
+    { quality: "incomplete", reason: null, count: 1 },
+  ];
+  env.DB.captureReadinessOutcomeRows = [
+    { browser_ms_source: "reserve", browser_ms_header_status: "missing", readiness_mode: "selector", outcome: "failed", count: 3 },
+    { browser_ms_source: "response_header", browser_ms_header_status: "present", readiness_mode: "domcontentloaded", outcome: "succeeded", count: 2 },
+  ];
+  env.DB.playlistReadinessAssessmentRows = [
+    { deterministic_status: "ready", model: "jev-2", count: 2 },
+    { deterministic_status: "review", model: "jev-2", count: 1 },
+  ];
+  const originalNow = Date.now;
+  Date.now = () => now;
+  try {
+    const response = await handleAdminRequest(request("/admin/api/overview"), env);
+    const body = await response.json();
+    const evidence = body.capture_efficiency.last_30_days.capture_intelligence;
+    assert.deepEqual(evidence.decisions, {
+      assessment_count: 2,
+      observed_count: 1,
+      unobserved_count: 1,
+      mature_unobserved_count: 1,
+      automatic_schedule_actions: { pending: 1, applied: 1, cancelled: 0 },
+      policy_versions: [
+        { version: "capture-policy-v3-auto-skip", assessments: 1 },
+        { version: "legacy", assessments: 1 },
+      ],
+      model_versions: [
+        { model: "jev-1", assessments: 1 },
+        { model: "jev-2", assessments: 1 },
+      ],
+      skip_suggestions: {
+        total: 2,
+        confidence_qualified: 1,
+        recorded_defer_actions: 0,
+        observed_count: 1,
+        changed: 0,
+        unchanged: 1,
+        failed: 0,
+        validator_unchanged: 0,
+        budget_deferred: 0,
+        unobserved: 1,
+        screenshot_outcome_count: 1,
+        unchanged_screenshot_rate: 1,
+      },
+    });
+    assert.deepEqual(evidence.quality_reasons, {
+      incomplete: { loading: 2, missing_content: 0, authentication: 0, layout: 0, other: 0, unspecified: 1 },
+      incomplete_total: 3,
+    });
+    assert.equal(evidence.runtime_sources.measured_samples, 2);
+    assert.equal(evidence.runtime_sources.reserve_estimated_samples, 3);
+    assert.equal(evidence.runtime_sources.browser_ms_header_status.missing, 3);
+    assert.equal(evidence.readiness_outcomes.selector.failure_rate, 1);
+    assert.deepEqual(evidence.playlist_readiness_assessments, {
+      assessment_count: 3,
+      deterministic_status: { ready: 2, review: 1, blocked: 0 },
+      model_versions: [{ model: "jev-2", assessments: 3 }],
+    });
+    assert.doesNotMatch(JSON.stringify(evidence), /decision_json|capture_id|https?:/);
+  } finally { Date.now = originalNow; }
+});
+
 test("latest capture decisions expose only validated JEV suggestion and risk fields", async () => {
   const env = testEnvironment();
   env.DB.captureDecisions = [{
@@ -780,6 +885,7 @@ test("latest capture decisions expose only validated JEV suggestion and risk fie
     due_at: 2_000,
     assessed_at: 1_900,
     action: "capture",
+    policy_version: "capture-policy-v2",
     reason: "Keep the schedule when evidence is insufficient.",
     observed_at: 2_200,
     observed_result: "changed",
@@ -796,6 +902,7 @@ test("latest capture decisions expose only validated JEV suggestion and risk fie
   const [decision] = await response.json();
   assert.equal(response.status, 200);
   assert.equal(decision.suggestion, "skip_once");
+  assert.equal(decision.policy_version, "capture-policy-v2");
   assert.deepEqual(decision.risk, { score: 0, label: "Low", confidence: 0.89 });
   assert.equal(decision.observed_result, "changed");
   assert.equal(decision.duration_review, "review_overestimate");
@@ -818,7 +925,8 @@ test("capture forecast API returns a queryable daily projection and account-wide
   };
   env.DB.captureTarget = scheduledTarget;
   env.DB.captureTargets = [scheduledTarget];
-  env.DB.captureRuntimeAverages = [{ capture_id: captureID, average_browser_ms: 2100, sample_count: 4 }];
+  env.DB.captureRuntimeAverages = [{ capture_id: captureID, average_browser_ms: 2100, sample_count: 4,
+    response_header_browser_ms_total: 8400, reserve_browser_ms_total: 0, unknown_browser_ms_total: 0 }];
 
   const response = await handleAdminRequest(request("/admin/api/capture-forecast"), env);
   const body = await response.json();
@@ -838,6 +946,12 @@ test("capture forecast API returns a queryable daily projection and account-wide
   assert.equal(body.forecast.sites[0].capture_id, captureID);
   assert.equal(body.forecast.sites[0].estimated_browser_ms_per_day, 50_400);
   assert.equal(body.forecast.sites[0].runtime_source, "site-history");
+  assert.deepEqual(body.forecast.sites[0].estimated_browser_ms_per_day_by_source, {
+    response_header: 50_400, reserve: 0, unknown: 0,
+  });
+  assert.deepEqual(body.forecast.estimated_browser_ms_per_day_by_source, {
+    response_header: 50_400, reserve: 0, unknown: 0,
+  });
 
   const scheduleResponse = await handleAdminRequest(request(`/admin/api/captures/${captureID}`, {
     method: "PATCH",

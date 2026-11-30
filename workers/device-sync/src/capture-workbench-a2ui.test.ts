@@ -53,6 +53,21 @@ test("capture workbench uses a fixed A2UI template and includes advisory history
   assert.doesNotMatch(JSON.stringify(message), /sha256|screenshot bytes|last_error/);
 });
 
+test("capture workbench describes a completed automatic skip and its bounded schedule effect", () => {
+  const message = createCaptureWorkbenchA2uiMessage(target, {
+    action: "defer_once",
+    execution_status: "applied",
+    action_next_due_at: 3_000,
+    executed_at: 2_000,
+    execution_reason: "One due screenshot opportunity was skipped; the configured interval is unchanged.",
+    suggestion: "skip_once",
+    risk: { score: 0.2, label: "Low" },
+  });
+
+  assert.match(String(message.createSurface.dataModel.decision.suggestion), /automatically skipped.*once/i);
+  assert.match(String(message.createSurface.dataModel.decision.reason), /configured interval is unchanged/i);
+});
+
 test("capture workbench renders safe text and dispatches only the declared assessment event", async () => {
   const dom = new JSDOM("<div id='workbench'></div>");
   const container = dom.window.document.querySelector<HTMLElement>("#workbench");

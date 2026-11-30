@@ -22,6 +22,7 @@ interface CaptureTargetSummary {
   schedule_reviewed?: boolean;
   average_browser_ms?: number | null;
   browser_ms_samples?: number;
+  browser_ms_source_totals?: { response_header?: number; reserve?: number; unknown?: number };
   duration_summary?: CaptureDurationSummary;
 }
 
@@ -46,6 +47,7 @@ function buildForecastTargets(targets: CaptureTargetSummary[]): CaptureForecastT
     schedule_reviewed: target.schedule_reviewed === true,
     average_browser_ms: typeof target.average_browser_ms === "number" ? target.average_browser_ms : null,
     browser_ms_samples: count(target.browser_ms_samples),
+    browser_ms_source_totals: target.browser_ms_source_totals,
   }));
 }
 
@@ -150,12 +152,18 @@ function scheduleRows(sites: CaptureSiteForecast[]): string[][] {
     const dailyEstimate = site.estimated_browser_ms_per_day === null
       ? "Unavailable until a runtime sample is recorded"
       : `${formatRunTime(site.estimated_browser_ms_per_day)} per day`;
+    const sourceEstimate = (value: number | null) => value === null
+      ? "Unavailable until a runtime sample is recorded"
+      : `${formatRunTime(value)} per day`;
     return [
       site.display_label,
       site.interval_seconds === null ? "Unavailable" : formatCaptureInterval(site.interval_seconds),
       site.captures_per_day?.toFixed(1) ?? "Unavailable",
       runtime,
       dailyEstimate,
+      sourceEstimate(site.estimated_browser_ms_per_day_by_source.response_header),
+      sourceEstimate(site.estimated_browser_ms_per_day_by_source.reserve),
+      sourceEstimate(site.estimated_browser_ms_per_day_by_source.unknown),
     ];
   });
 }
@@ -164,7 +172,17 @@ function recentOutcomeRows(efficiency: CaptureEfficiencySummary): string[][] {
   const recent = efficiency.last_30_days ?? {};
   const runTime = recent.browser_run_ms ?? {};
   const jevQuality = recent.jev_candidate_quality_reviews ?? {};
-  const labelCount = (value: unknown, singular: string, plural = `${singular}s`) => {
+  const intelligence = recent.capture_intelligence ?? {};
+  const decisions = intelligence.decisions ?? {};
+  const automaticActions = decisions.automatic_schedule_actions ?? {};
+  const skip = decisions.skip_suggestions ?? {};
+  const runtime = intelligence.runtime_sources ?? {};
+  const headerStatus = runtime.browser_ms_header_status ?? {};
+  const readiness = intelligence.readiness_outcomes ?? {};
+  const playlistReadiness = intelligence.playlist_readiness_assessments ?? {};
+  const playlistReadinessStatus = playlistReadiness.deterministic_status ?? {};
+  const qualityReasons = intelligence.quality_reasons?.incomplete ?? {};
+  const labelCount = (value: unknown, singular: string, plural = singular.endsWith("s") ? singular : `${singular}s`) => {
     const amount = count(value);
     return `${amount} ${amount === 1 ? singular : plural}`;
   };
@@ -175,8 +193,24 @@ function recentOutcomeRows(efficiency: CaptureEfficiencySummary): string[][] {
     ["Browser Run time measured from response headers", formatRunTime(runTime.response_header)],
     ["Browser Run time estimated using the configured reserve", formatRunTime(runTime.reserve)],
     ["Older Browser Run jobs not classified", labelCount(runTime.unclassified_jobs, "job")],
-    ["JEV advisory assessments", labelCount(recent.jev_shadow_assessments, "assessment")],
-    ["JEV defer suggestions", labelCount(recent.jev_candidate_deferrals, "suggestion")],
+    ["Scheduled JEV assessments", labelCount(recent.jev_shadow_assessments, "assessment")],
+    ["JEV model skip suggestions", labelCount(skip.total, "suggestion")],
+    ["JEV skip suggestions passing the confidence gate", labelCount(skip.confidence_qualified, "suggestion")],
+    ["JEV skip suggestions with observed screenshots", labelCount(skip.screenshot_outcome_count, "screenshot")],
+    ["JEV skip suggestions followed by unchanged screenshots", labelCount(skip.unchanged, "screenshot")],
+    ["JEV skip suggestions followed by changed screenshots", labelCount(skip.changed, "screenshot")],
+    ["JEV skip suggestions still unobserved", labelCount(skip.unobserved, "suggestion")],
+    ["Mature assessments without an observed outcome", labelCount(decisions.mature_unobserved_count, "assessment")],
+    ["Assessments by capture policy", (decisions.policy_versions ?? []).map((item: any) => `${item.version}: ${labelCount(item.assessments, "assessment")}`).join(" · ") || "No versioned assessments"],
+    ["Measured Browser Run header coverage", `${Math.round((runtime.measured_header_coverage ?? 0) * 100)}% (${labelCount(runtime.measured_samples, "attempt")} of ${labelCount(runtime.total_samples, "attempts")})`],
+    ["Browser Run usage headers missing", labelCount(headerStatus.missing, "attempt")],
+    ["Browser Run usage headers invalid", labelCount(headerStatus.invalid, "attempt")],
+    ["Browser Run usage unavailable before response", labelCount(headerStatus.unavailable, "attempt")],
+    ["Older attempts with no header status", labelCount(headerStatus.legacy_unknown, "attempt")],
+    ["Selector wait failures", `${labelCount(readiness.selector?.failed, "failure")} of ${labelCount(readiness.selector?.attempts, "attempts")}`],
+    ["Default readiness wait failures", `${labelCount(readiness.domcontentloaded?.failed, "failure")} of ${labelCount(readiness.domcontentloaded?.attempts, "attempts")}`],
+    ["JEV playlist-readiness assessments", `${labelCount(playlistReadiness.assessment_count, "assessment")} · ${labelCount(playlistReadinessStatus.ready, "ready result")} · ${labelCount(playlistReadinessStatus.review, "review result")} · ${labelCount(playlistReadinessStatus.blocked, "blocked result")}`],
+    ["JEV deterministic defer actions recorded", labelCount(recent.jev_candidate_deferrals, "action")],
     ["JEV suggestions with changed screenshots", labelCount(recent.jev_candidate_changed, "screenshot")],
     ["JEV suggestions with unchanged screenshots", labelCount(recent.jev_candidate_unchanged, "screenshot")],
     ["JEV validator-only results", labelCount(recent.jev_candidate_validator_unchanged, "result")],
@@ -186,10 +220,17 @@ function recentOutcomeRows(efficiency: CaptureEfficiencySummary): string[][] {
     ["Human-reviewed screenshots marked complete", labelCount(recent.screenshot_quality_reviews?.complete, "screenshot")],
     ["Human-reviewed screenshots marked incomplete", labelCount(recent.screenshot_quality_reviews?.incomplete, "screenshot")],
     ["Human-reviewed screenshots marked uncertain", labelCount(recent.screenshot_quality_reviews?.uncertain, "screenshot")],
+    ["Incomplete reviews: page still loading", labelCount(qualityReasons.loading, "screenshot")],
+    ["Incomplete reviews: important content missing", labelCount(qualityReasons.missing_content, "screenshot")],
+    ["Incomplete reviews: login or access screen", labelCount(qualityReasons.authentication, "screenshot")],
+    ["Incomplete reviews: layout or clipping", labelCount(qualityReasons.layout, "screenshot")],
+    ["Incomplete reviews: other / unspecified", labelCount((qualityReasons.other ?? 0) + (qualityReasons.unspecified ?? 0), "screenshot")],
     ["JEV suggestions with reviewed screenshots marked complete", labelCount(jevQuality.complete, "screenshot")],
     ["JEV suggestions with reviewed screenshots marked incomplete", labelCount(jevQuality.incomplete, "screenshot")],
     ["JEV suggestions with reviewed screenshots marked uncertain", labelCount(jevQuality.uncertain, "screenshot")],
-    ["Schedule changes made by JEV", "None; suggestions are advisory"],
+    ["Automatic one-time skips applied by JEV", labelCount(automaticActions.applied, "skip")],
+    ["Automatic one-time skips awaiting due-time checks", labelCount(automaticActions.pending, "skip")],
+    ["Automatic one-time skips cancelled by safeguards", labelCount(automaticActions.cancelled, "skip")],
   ];
 }
 
@@ -203,7 +244,7 @@ function renderAdvancedDetails(
   details.append(node("summary", "Advanced details", undefined, ownerDocument));
   details.append(node(
     "p",
-    "Measured runtime comes from Browser Run response headers. Reserve-estimated runtime uses the configured fallback reserve when a response header is missing. p50 is the median; p90 is a duration that 90% of measured captures finish within. An HTTP validator (ETag or Last-Modified) is a change marker; a match can skip Browser Run without checking screenshot pixels. JEV (screenshot skip advice) is an advisory model and never changes schedules.",
+    "Measured runtime comes from the X-Browser-Ms-Used response header documented for Browser Run Quick Actions. Reserve-estimated runtime uses the configured fallback reserve when a response header is missing; elapsed request time is not substituted for provider usage. The schedule projection separates measured, reserve-estimated, and unclassified time using each source's share of recent successful history; unknown historical runtime stays unclassified. p50 is the median; p90 is a duration that 90% of measured captures finish within. An HTTP validator (ETag or Last-Modified) is a change marker; a match can skip Browser Run without checking screenshot pixels. High-confidence JEV advice can now skip one due screenshot after the deterministic safeguards pass; persistent intervals and reserves remain operator-controlled. Mature unobserved assessments are older than 48 hours.",
     "capture-efficiency-advanced__explanation",
     ownerDocument,
   ));
@@ -213,6 +254,7 @@ function renderAdvancedDetails(
   ], durationRows(targets)));
   details.append(table(ownerDocument, "Current schedule estimates by site", "schedule-estimates", [
     "Site", "Interval", "Captures per day", "Runtime per capture", "Estimated Browser Run time",
+    "Measured Browser Run time", "Reserve-estimated time", "Unclassified time",
   ], scheduleRows(forecast.sites)));
   details.append(table(ownerDocument, "Capture outcomes over the last 30 days", "capture-outcomes", [
     "Measure", "Count or time",

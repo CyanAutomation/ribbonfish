@@ -21,6 +21,39 @@ const efficiency = {
     jev_candidate_unobserved: 0,
     jev_candidate_quality_reviews: { complete: 1, incomplete: 1, uncertain: 0, total: 2 },
     screenshot_quality_reviews: { complete: 4, incomplete: 2, uncertain: 1 },
+    capture_intelligence: {
+      mode: "automatic" as const,
+      decisions: {
+        assessment_count: 8,
+        observed_count: 6,
+        unobserved_count: 2,
+        mature_unobserved_count: 1,
+        policy_versions: [{ version: "capture-policy-v3-auto-skip", assessments: 8 }],
+        model_versions: [{ model: "jev-2", assessments: 8 }],
+        automatic_schedule_actions: { pending: 1, applied: 2, cancelled: 3 },
+        skip_suggestions: {
+          total: 3, confidence_qualified: 1, recorded_defer_actions: 0, observed_count: 2,
+          changed: 1, unchanged: 1, failed: 0, validator_unchanged: 0, budget_deferred: 0,
+          unobserved: 1, screenshot_outcome_count: 2, unchanged_screenshot_rate: 0.5,
+        },
+      },
+      quality_reasons: { incomplete: { loading: 1, missing_content: 1, authentication: 0, layout: 0, other: 0, unspecified: 0 }, incomplete_total: 2 },
+      runtime_sources: {
+        total_samples: 10, measured_samples: 4, reserve_estimated_samples: 5, unknown_samples: 1,
+        measured_header_coverage: 0.4,
+        browser_ms_header_status: { present: 4, missing: 4, invalid: 0, unavailable: 1, legacy_unknown: 1 },
+        readiness_modes: { domcontentloaded: { attempts: 8, failed: 0 }, selector: { attempts: 2, failed: 1 } },
+      },
+      readiness_outcomes: {
+        domcontentloaded: { attempts: 8, failed: 0, failure_rate: 0 },
+        selector: { attempts: 2, failed: 1, failure_rate: 0.5 },
+      },
+      playlist_readiness_assessments: {
+        assessment_count: 2,
+        deterministic_status: { ready: 1, review: 1, blocked: 0 },
+        model_versions: [{ model: "jev-2", assessments: 2 }],
+      },
+    },
   },
 };
 
@@ -48,12 +81,12 @@ test("Capture Efficiency summarizes usage, JEV outcomes, reviewed candidate qual
     {
       label: "Browser Run time sources",
       value: "Measured 2m 0s · reserve-estimated 1m 0s",
-      detail: "Last 30 days. Measured and reserve-estimated time are reported separately.",
+      detail: "Last 30 days: 4 of 10 attempts include measured usage (40% header coverage). Header missing 4 · invalid 0 · unavailable 1 · older unclassified 1. Reserve estimates are not treated as measurements.",
     },
     {
       label: "JEV capture advice",
-      value: "8 assessments · 3 skip suggestions",
-      detail: "Changed 1 · unchanged 1 · validator-only 1 · failed 0 · budget-deferred 0 · unobserved 0. Schedule changes: none.",
+      value: "8 assessments · 3 skip suggestions · 1 pass the confidence gate",
+      detail: "Scheduled mode: automatic. Skip suggestions: 1 unchanged · 1 changed · 0 failed · 0 budget-deferred · 0 validator-only · 1 unobserved. Automatic one-time skips: 2 applied · 1 pending · 3 cancelled. Persistent intervals and reserves remain operator-controlled. Overall 2 outcomes pending; 1 older than 48 hours. Policies: capture-policy-v3-auto-skip: 8.",
     },
     {
       label: "Reviewed JEV suggestions",
@@ -63,15 +96,20 @@ test("Capture Efficiency summarizes usage, JEV outcomes, reviewed candidate qual
     {
       label: "Screenshot quality reviews",
       value: "Complete 4 · incomplete 2 · uncertain 1",
-      detail: "Human reviews recorded in the last 30 days.",
+      detail: "Human reviews in the last 30 days. Incomplete reasons: 1 loading · 1 missing content · 0 access screen · 0 layout · 0 other · 0 unspecified.",
     },
     {
       label: "Reserve review cues",
       value: "1 possible overestimate · 1 possible underestimate",
-      detail: "1 site needs more measured data; 0 sites are not flagged. Cues do not change settings.",
+      detail: "1 site needs more measured data; 0 sites are not flagged. Selector waits failed 1/2 vs 0/8 default waits. Cues do not change settings.",
+    },
+    {
+      label: "JEV playlist readiness",
+      value: "2 assessments",
+      detail: "Deterministic status at assessment: 1 ready · 1 review · 0 blocked. Models: jev-2: 2. Advice is revision-bound and does not change activation checks.",
     },
   ]);
-  assert.equal(message.createSurface.components.filter((component) => component.component === "Card").length, 5);
+  assert.equal(message.createSurface.components.filter((component) => component.component === "Card").length, 6);
 });
 
 test("Capture Efficiency honors an explicit zero reviewed total and falls back only when total is absent", () => {
@@ -100,6 +138,7 @@ test("Capture Efficiency A2UI renders as safe, read-only text and keeps an empty
   assert.match(container.textContent ?? "", /<img src=x onerror=alert\(1\)>/);
   assert.equal(container.querySelectorAll("button").length, 0);
   assert.match(container.textContent ?? "", /No reviewed screenshots from JEV skip suggestions yet/);
+  assert.match(container.textContent ?? "", /No JEV playlist-readiness assessments in the last 30 days/);
   assert.match(container.querySelector(".capture-efficiency-a2ui")?.getAttribute("aria-label") ?? "", /capture efficiency/i);
   dom.window.close();
 });
