@@ -91,10 +91,59 @@ export function svgServiceRow(input: { x: number; y: number; right: number; scal
   return row;
 }
 
+const historyLegendItems = [
+    { label: "Operational", color: "#20c997", shape: "square" },
+    { label: "Degraded", color: "#f6c453", shape: "square" },
+    { label: "Down", color: "#ff647c", shape: "square" },
+    { label: "Unknown", color: "#94a3b8", shape: "square" },
+    { label: "No data", color: "#cbd5e1", shape: "circle" },
+  ];
+
+export function historyLegendMetrics(width: number, scale: number) {
+  const fontSize = Math.max(9, scale * 10);
+  const markerSize = Math.max(6, scale * 7);
+  const markerTextGap = Math.max(3, scale * 4);
+  const itemGap = Math.max(6, scale * 8);
+  const itemWidth = (label: string) => markerSize + markerTextGap + label.length * fontSize * 0.58 + itemGap;
+  const estimatedWidth = historyLegendItems.reduce((sum, item) => sum + itemWidth(item.label), 0);
+  const wraps = width > 0 && estimatedWidth > width;
+  const lineHeight = Math.max(14, fontSize * 1.35);
+  return { fontSize, markerSize, markerTextGap, itemGap, itemWidth, wraps, rows: wraps ? 2 : 1, lineHeight, height: wraps ? lineHeight * 2 : 18 };
+}
+
+/** Visible, responsive key shared by Uptime Kuma history strips. */
+export function svgHistoryLegend(input: { x: number; y: number; scale: number; width?: number }): string {
+  const { x, y, scale, width = 0 } = input;
+  const metrics = historyLegendMetrics(width, scale);
+  let cursor = x;
+  let row = 0;
+  let result = `<g role="group" aria-label="History key" data-rows="${metrics.rows}">`;
+  historyLegendItems.forEach((item, index) => {
+    if (metrics.wraps && index === 3) {
+      row = 1;
+      cursor = x;
+    }
+    const rowY = y + row * metrics.lineHeight;
+    const markerY = rowY - metrics.markerSize + 2;
+    result += item.shape === "circle"
+      ? `<circle cx="${cursor + metrics.markerSize / 2}" cy="${markerY + metrics.markerSize / 2}" r="${metrics.markerSize / 2}" fill="${item.color}"/>`
+      : `<rect x="${cursor}" y="${markerY}" width="${metrics.markerSize}" height="${metrics.markerSize}" rx="${scale * 1.5}" fill="${item.color}"/>`;
+    const textX = cursor + metrics.markerSize + metrics.markerTextGap;
+    result += `<text x="${textX}" y="${rowY}" fill="#c0cede" font-size="${metrics.fontSize}">${item.label}</text>`;
+    cursor = textX + item.label.length * metrics.fontSize * 0.58 + metrics.itemGap;
+  });
+  return `${result}</g>`;
+}
+
 export function svgGroupSummary(input: { x: number; y: number; right: number; scale: number; label: string; count: number; history?: Array<string | null> }): string {
   const { x, y, right, scale, label, count, history = [] } = input;
   const plural = count === 1 ? "service" : "services";
-  let result = `<text x="${x}" y="${y}" fill="#d0dbea" font-size="${scale * 17}" font-weight="700">${svgText(`${count} ${plural} ${label}`)}</text>`;
+  const summaryLabel = `${count} ${plural} ${label}`;
+  const maxLabelChars = history.length ? Math.max(6, Math.floor((right - x - scale * 220) / (scale * 10))) : summaryLabel.length;
+  const shownSummary = summaryLabel.length > maxLabelChars
+    ? `${summaryLabel.slice(0, Math.max(0, maxLabelChars - 3)).trimEnd()}...`
+    : summaryLabel;
+  let result = `<text x="${x}" y="${y}" fill="#d0dbea" font-size="${scale * 17}" font-weight="700">${svgText(shownSummary)}</text>`;
   if (history.length) {
     result += `<text x="${right - scale * 178}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${scale * 14}">24h</text>`;
     result += svgCheckHistory({ x: right - scale * 166, y: y - scale * 10, width: scale * 136, height: scale * 10, states: history, scale });
@@ -128,6 +177,25 @@ export interface SvgMaintenanceAgendaEvent {
   updatedAt?: string | null;
   sources: string[];
   affected: string[];
+}
+
+/** Shared sizing rules used by both dashboard layout and agenda rendering. */
+export function maintenanceAgendaMetrics(width: number, scale: number, eventCount: number, hiddenCount = 0) {
+  const s = (value: number) => value * scale;
+  const innerWidth = Math.max(0, width - s(24));
+  const columnGap = s(16);
+  const minimumCardWidth = Math.max(320, s(520));
+  const columns = eventCount > 1 && innerWidth >= minimumCardWidth * 2 + columnGap ? 2 : 1;
+  const rows = Math.ceil(eventCount / columns);
+  const cardHeight = s(138);
+  const rowGap = s(12);
+  const headerHeight = s(42);
+  const overflowHeight = hiddenCount ? s(25) : 0;
+  const paddingBottom = s(12);
+  const height = eventCount
+    ? headerHeight + rows * cardHeight + Math.max(0, rows - 1) * rowGap + overflowHeight + paddingBottom
+    : 0;
+  return { columns, rows, cardHeight, rowGap, columnGap, headerHeight, height, innerWidth, minimumCardWidth };
 }
 
 function eventClock(value: string | null | undefined, includeDate = false): string | undefined {
@@ -169,16 +237,20 @@ export function svgMaintenanceAgenda(input: { x: number; y: number; width: numbe
   const totalCount = events.length + hiddenCount;
   const headerBaseline = y + s(31);
   const title = `Scheduled maintenance · ${totalCount} ${totalCount === 1 ? "event" : "events"}`;
-  let result = `<g role="group" aria-label="${svgText(title)}"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${s(14)}" fill="#18263b" stroke="#7659a8" stroke-width="${s(2)}"/><rect x="${x}" y="${y}" width="${s(7)}" height="${height}" rx="${s(4)}" fill="#a78bfa"/><text x="${x + s(20)}" y="${headerBaseline}" fill="#e3d8ff" font-size="${s(24)}" font-weight="700">${svgText(title)}</text>`;
+  const metrics = maintenanceAgendaMetrics(width, scale, events.length, hiddenCount);
+  const innerX = x + s(12);
+  const cardWidth = (metrics.innerWidth - (metrics.columns - 1) * metrics.columnGap) / metrics.columns;
+  let result = `<g role="group" aria-label="${svgText(title)}" data-columns="${metrics.columns}"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${s(14)}" fill="#18263b" stroke="#7659a8" stroke-width="${s(2)}"/><rect x="${x}" y="${y}" width="${s(7)}" height="${height}" rx="${s(4)}" fill="#a78bfa"/><text x="${x + s(20)}" y="${headerBaseline}" fill="#e3d8ff" font-size="${s(24)}" font-weight="700">${svgText(title)}</text>`;
   events.forEach((event, index) => {
-    const rowTop = y + s(42 + index * 144);
-    const innerX = x + s(12);
-    const innerWidth = width - s(24);
-    const textX = innerX + s(18);
-    const contentWidth = innerWidth - s(36);
+    const column = index % metrics.columns;
+    const row = Math.floor(index / metrics.columns);
+    const cardX = innerX + column * (cardWidth + metrics.columnGap);
+    const rowTop = y + metrics.headerHeight + row * (metrics.cardHeight + metrics.rowGap);
+    const textX = cardX + s(18);
+    const contentWidth = cardWidth - s(36);
     const maxChars = (fontSize: number) => Math.max(8, Math.floor(contentWidth / (fontSize * s(0.54))));
-    result += `<rect x="${innerX}" y="${rowTop}" width="${innerWidth}" height="${s(138)}" rx="${s(10)}" fill="#202d40" stroke="#3c4d66" stroke-width="${s(1)}"/>`;
-    result += `<rect x="${innerX}" y="${rowTop}" width="${s(5)}" height="${s(138)}" rx="${s(2)}" fill="${svgText(event.color)}"/>`;
+    result += `<g role="group" aria-label="Maintenance event ${index + 1}" data-maintenance-card="${index}" data-row="${row}" data-column="${column}"><rect x="${cardX}" y="${rowTop}" width="${cardWidth}" height="${metrics.cardHeight}" rx="${s(10)}" fill="#202d40" stroke="#3c4d66" stroke-width="${s(1)}"/>`;
+    result += `<rect x="${cardX}" y="${rowTop}" width="${s(5)}" height="${metrics.cardHeight}" rx="${s(2)}" fill="${svgText(event.color)}"/>`;
     result += `<text x="${textX}" y="${rowTop + s(26)}" fill="#f4f7fb" font-size="${s(26)}" font-weight="700">${svgText(truncateText(event.name, maxChars(26)))}</text>`;
     const alreadyStarted = /active|in.?progress|ongoing|started/i.test(event.status);
     const startsInFuture = Date.parse(event.scheduledFor ?? "") > Date.parse(event.referenceAt ?? "");
@@ -190,9 +262,10 @@ export function svgMaintenanceAgenda(input: { x: number; y: number; width: numbe
     const scope = `${formatEventScope("Sources", event.sources)} · ${formatEventScope("Affected", event.affected)}`;
     result += `<text x="${textX}" y="${rowTop + s(101)}" fill="#d0dbea" font-size="${s(19)}">${svgText(truncateText(scope, maxChars(19)))}</text>`;
     if (event.updatedAt) result += `<text x="${textX}" y="${rowTop + s(126)}" fill="#9eacc0" font-size="${s(17)}">${svgText(`Updated ${eventClock(event.updatedAt) ?? "time unavailable"}`)}</text>`;
+    result += `</g>`;
   });
   if (hiddenCount) {
-    const hiddenY = y + s(42 + events.length * 144 - 5);
+    const hiddenY = y + metrics.headerHeight + metrics.rows * (metrics.cardHeight + metrics.rowGap) - metrics.rowGap + s(18);
     result += `<text x="${x + s(20)}" y="${hiddenY}" fill="#d0dbea" font-size="${s(17)}">+ ${hiddenCount} more maintenance ${hiddenCount === 1 ? "event" : "events"}</text>`;
   }
   return `${result}</g>`;
@@ -226,7 +299,7 @@ export function svgEventPanel(input: { x: number; y: number; width: number; heig
 /** Accessible, compact 24-hour status history shared by source group summaries. */
 export function svgCheckHistory(input: { x: number; y: number; width: number; height: number; states: Array<string | null>; scale?: number; subject?: string }): string {
   const { x, y, width, height, states, scale = 1, subject } = input;
-  const palette: Record<string, string> = { operational: "#20c997", degraded: "#f6c453", down: "#ff647c", maintenance: "#a78bfa", pending: "#60a5fa", unknown: "#64748b", stale: "#fb923c" };
+  const palette: Record<string, string> = { operational: "#20c997", degraded: "#f6c453", down: "#ff647c", maintenance: "#a78bfa", pending: "#60a5fa", unknown: "#94a3b8", stale: "#fb923c" };
   if (!states.length) return "";
   const gap = scale * 2;
   const cellWidth = (width - gap * (states.length - 1)) / states.length;
@@ -239,6 +312,9 @@ export function svgCheckHistory(input: { x: number; y: number; width: number; he
   const historyDescription = `24-hour history${subject ? ` for ${subject}` : ""} in 12 two-hour windows, oldest to newest: ${states.map(describe).join("; ")}`;
   return `<g role="img" aria-label="${svgText(historyDescription)}"><title>${svgText(historyDescription)}</title>${states.map((state, index) => {
     const title = describe(state, index);
-    return `<rect x="${x + index * (cellWidth + gap)}" y="${y}" width="${cellWidth}" height="${height}" rx="${scale * 2}" fill="${state === null ? palette.unknown : palette[state] ?? palette.unknown}"><title>${svgText(title)}</title></rect>`;
+    const cellX = x + index * (cellWidth + gap);
+    return state === null
+      ? `<circle cx="${cellX + cellWidth / 2}" cy="${y + height / 2}" r="${Math.min(cellWidth, height) / 2}" data-state="no-data" fill="#cbd5e1"><title>${svgText(title)}</title></circle>`
+      : `<rect x="${cellX}" y="${y}" width="${cellWidth}" height="${height}" rx="${scale * 2}" data-state="${svgText(state)}" fill="${palette[state] ?? palette.unknown}"><title>${svgText(title)}</title></rect>`;
   }).join("")}</g>`;
 }

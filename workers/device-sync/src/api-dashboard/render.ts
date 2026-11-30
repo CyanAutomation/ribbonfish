@@ -1,6 +1,6 @@
 import { Resvg, initWasm } from "@resvg/resvg-wasm";
 import { healthLabel, overallHealth, type DashboardSource, type Health } from "./model.ts";
-import { svgHealthOverview, svgMaintenanceAgenda, svgStatusBadge, svgText, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
+import { maintenanceAgendaMetrics, svgHealthOverview, svgMaintenanceAgenda, svgStatusBadge, svgText, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
 import { renderCard } from "./render-card.ts";
 import { dashboardColors, healthOrder, sourceHealth } from "./render-health.ts";
 
@@ -151,8 +151,9 @@ function buildDashboardLayout(sources: DashboardSource[], width: number, height:
   const maxVisibleMaintenanceEvents = rows === 1 && height >= 540 ? 2 : 1;
   const visibleMaintenanceEvents = maintenanceEvents.slice(0, maxVisibleMaintenanceEvents);
   const hiddenMaintenanceEvents = maintenanceEvents.length - visibleMaintenanceEvents.length;
+  const agendaWidth = cardWidth * columns + gap * (columns - 1);
   const agendaHeight = maintenanceEvents.length
-    ? (42 + visibleMaintenanceEvents.length * 144 + (hiddenMaintenanceEvents ? 25 : 0) + 12) * scale
+    ? maintenanceAgendaMetrics(agendaWidth, scale, visibleMaintenanceEvents.length, hiddenMaintenanceEvents).height
     : 0;
   const cardTop = headerHeight;
   const agendaTop = height - pad - agendaHeight;

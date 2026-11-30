@@ -2,13 +2,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dashboardSVG, renderDashboardPNG } from "./render.ts";
-import { svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusDot, svgText, truncateText } from "./render-components.ts";
+import { svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusDot, svgText, truncateText } from "./render-components.ts";
 import type { DashboardSource } from "./model.ts";
 
 const sample: DashboardSource = { id: "source-1", provider: "uptime-kuma", displayName: "<SCRIPT>alert('x')</SCRIPT>", fetchedAt: "2026-01-01T00:00:00.000Z", freshness: "fresh", status: "operational", statusDescription: "All systems operational", incidents: [], maintenance: [], components: [
   { id: "1", name: "A very long component name that cannot fit in a compact dashboard and must be shortened safely", status: "operational", latencyMs: 87, sampledAt: null, groupId: "g", groupName: "Primary group" },
   { id: "2", name: "Unknown service", status: "unknown", sampledAt: null, groupId: "g", groupName: "Primary group" },
 ] };
+
+function relativeLuminance(hex: string): number {
+  const channels = hex.slice(1).match(/../g)!.map((channel) => Number.parseInt(channel, 16) / 255);
+  const linear = channels.map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+  return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+}
+
+function contrastRatio(first: string, second: string): number {
+  const luminances = [relativeLuminance(first), relativeLuminance(second)].sort((a, b) => b - a);
+  return (luminances[0] + 0.05) / (luminances[1] + 0.05);
+}
 
 test("SVG text is escaped and dashboard output is deterministic", () => {
   const first = dashboardSVG([sample]);
@@ -196,7 +207,7 @@ test("healthy slide dashboards keep the overall takeaway and show labelled per-m
   assert.match(svg, />1\/1 Operational</);
   assert.match(svg, />24h<\/text>/);
   assert.match(svg, /24-hour history for A very long component name/);
-  assert.doesNotMatch(svg, /Status key/);
+  assert.match(svg, /History key/);
 });
 
 test("large healthy Uptime Kuma groups list representative monitors and summarize the remainder without latency", () => {
@@ -210,6 +221,7 @@ test("large healthy Uptime Kuma groups list representative monitors and summariz
   assert.match(svg, /Service 0/);
   assert.match(svg, /Service 15/);
   assert.match(svg, /16 services operational/);
+  assert.match(svg, /History key/, "the key also explains an empty group history strip");
   assert.doesNotMatch(svg, /Service 16|99 ms/);
   assert.match(svg, /<tspan fill="#f5f8fc" font-weight="700">Uptime Kuma<\/tspan><tspan> \|/);
 });
@@ -273,7 +285,14 @@ test("history bars distinguish no data, report sparse coverage, and name each tw
   assert.match(svg, /22–24 hours ago: Down/);
   assert.match(svg, /0–2 hours ago: Operational/);
   assert.match(svg, /2–4 hours ago: No data/);
-  assert.match(svg, /fill="#64748b"/);
+  assert.match(svg, /data-state="no-data" fill="#cbd5e1"/);
+  assert.match(svg, /No data/);
+  const strip = svgCheckHistory({ x: 0, y: 0, width: 100, height: 12, states: ["unknown", null] });
+  assert.match(strip, /data-state="unknown" fill="#94a3b8"/);
+  assert.match(strip, /<circle[^>]*data-state="no-data" fill="#cbd5e1"/);
+  assert.ok(contrastRatio("#cbd5e1", "#18263b") >= 3, "no-data markers meet 3:1 non-text contrast against the card");
+  const compactSummary = svgGroupSummary({ x: 10, y: 30, right: 360, scale: 1, label: "operational", count: 1, history: Array(12).fill(null) });
+  assert.match(compactSummary, /1 service\.\.\./);
 });
 
 test("full coverage and mixed-monitor group history use the worst observed status per window", () => {
@@ -306,7 +325,7 @@ test("service rows can display their own accessible 24-hour history", () => {
   assert.match(row, />24h<\/text>/);
   assert.match(row, /24-hour history for API/);
   assert.match(row, /22–24 hours ago: Down/);
-  assert.match(row, /fill="#64748b"/);
+  assert.match(row, /<circle[^>]*data-state="no-data" fill="#cbd5e1"/);
 });
 
 test("fresh Kuma monitor rows render their own history without mixing sibling monitors", () => {
@@ -585,7 +604,7 @@ test("an unscheduled event stays separate when the same name has multiple schedu
   const svg = dashboardSVG([source]);
 
   assert.match(svg, /Scheduled maintenance · 3 events/);
-  assert.equal((svg.match(/Platform update/g) ?? []).length, 2, "two cards render and one is summarized in the overflow count");
+  assert.equal((svg.match(/Platform update/g) ?? []).length, 2, "two cards render and the third event is summarized in the overflow count");
   assert.match(svg, /\+ 1 more maintenance event/);
 });
 
@@ -604,7 +623,8 @@ test("the service cards reclaim the agenda space when no maintenance is active",
   const cardHeight = (svg: string) => Number(svg.match(/<rect x="[\d.]+" y="[\d.]+" width="[\d.]+" height="([\d.]+)" rx="[\d.]+" fill="#142238" stroke="#344a66"/)?.[1]);
   assert.ok(cardHeight(withMaintenance) < cardHeight(withoutMaintenance), "only active maintenance reduces source-card height");
   assert.match(withMaintenance, /Platform update/);
-  assert.ok(Number(withMaintenance.match(/Scheduled maintenance[^<]*<\/text><rect x="[\d.]+" y="([\d.]+)"/)?.[1]) > cardY(withMaintenance));
+  const agendaY = Number(withMaintenance.match(/data-maintenance-card="0" data-row="0" data-column="0"><rect x="[\d.]+" y="([\d.]+)"/)?.[1]);
+  assert.ok(agendaY > cardY(withMaintenance));
   assert.doesNotMatch(withMaintenance, /MAINTENANCE · Platform update/);
 });
 
@@ -747,6 +767,36 @@ test("maintenance agenda is a reusable, escaped UI component with a visible over
   assert.match(agenda, /Affected: API/);
   assert.match(agenda, /2 more maintenance events/);
   assert.doesNotMatch(agenda, /<core>/);
+});
+
+test("history key is a reusable visual primitive that explains known states and missing checks", () => {
+  const legend = svgHistoryLegend({ x: 10, y: 20, scale: 1 });
+  assert.match(legend, /History key/);
+  assert.match(legend, /Operational/);
+  assert.match(legend, /Degraded/);
+  assert.match(legend, /Down/);
+  assert.match(legend, /Unknown/);
+  assert.match(legend, /No data/);
+  assert.match(legend, /fill="#cbd5e1"/);
+  assert.match(legend, /<circle/);
+  assert.doesNotMatch(legend, /stroke-dasharray/);
+  assert.match(svgHistoryLegend({ x: 10, y: 20, scale: 1, width: 250 }), /data-rows="2"/);
+});
+
+test("maintenance agenda lays event cards in a row when they fit and stacks them on narrow canvases", () => {
+  const events = [
+    { name: "Platform update", status: "scheduled", color: "#a78bfa", sources: ["West"], affected: ["Flight app"] },
+    { name: "Database maintenance", status: "scheduled", color: "#a78bfa", sources: ["North"], affected: ["Reporting"] },
+  ];
+  const wide = svgMaintenanceAgenda({ x: 10, y: 20, width: 1200, height: 250, scale: 1, events });
+  assert.match(wide, /data-columns="2"/);
+  const wideCardYs = [...wide.matchAll(/data-maintenance-card="[^"]+" data-row="(\d+)"/g)].map((match) => match[1]);
+  assert.deepEqual(wideCardYs, ["0", "0"]);
+
+  const narrow = svgMaintenanceAgenda({ x: 10, y: 20, width: 640, height: 450, scale: 1, events });
+  assert.match(narrow, /data-columns="1"/);
+  const narrowCardYs = [...narrow.matchAll(/data-maintenance-card="[^"]+" data-row="(\d+)"/g)].map((match) => match[1]);
+  assert.deepEqual(narrowCardYs, ["0", "1"]);
 });
 
 test("freshness badge is a reusable, labelled SVG primitive for every feed state", () => {
