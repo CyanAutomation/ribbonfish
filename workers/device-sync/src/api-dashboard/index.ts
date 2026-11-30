@@ -16,7 +16,7 @@ export async function loadDashboardSources(config: ApiDashboardConfig, allowedHo
     groups.set(key, [...(groups.get(key) ?? []), source]);
   }
   const uniqueSources = [...groups.values()].map((sources) => [...sources].sort((a, b) => sourcePollIntervalSeconds(a.poll_interval_seconds) - sourcePollIntervalSeconds(b.poll_interval_seconds)));
-  const results = new Map<SourceConfig, DashboardSource>();
+  const results = new Map<string, DashboardSource>();
   for (let offset = 0; offset < uniqueSources.length; offset += 4) {
     const polled = await Promise.all(uniqueSources.slice(offset, offset + 4).map(async (sources) => {
       const representative = sources[0];
@@ -25,13 +25,17 @@ export async function loadDashboardSources(config: ApiDashboardConfig, allowedHo
       return { sources, result: await fetchSource(representative, allowedHosts, fetcher, now, cached) };
     }));
     for (const { sources, result } of polled) {
-      sources.forEach((source, index) => results.set(source, index === 0
+      sources.forEach((source, index) => results.set(source.id, index === 0
         ? { ...result, id: source.id, displayName: source.display_name }
         : { ...result, id: source.id, displayName: source.display_name,
           requestStats: { requestCount: 0, notModifiedCount: 0, cacheHitCount: 1, failedRequestCount: 0, responseBytes: 0, durationMs: 0 } }));
     }
   }
-  const sources = enabled.map((source) => results.get(source)!);
+  const sources = enabled.map((source) => {
+    const result = results.get(source.id);
+    if (!result) throw new Error(`Dashboard source result is missing for ${source.id}.`);
+    return result;
+  });
   if (sources.reduce((sum, source) => sum + source.components.length, 0) > MAX_API_DASHBOARD_COMPONENTS) throw new Error("Dashboard exceeds the total component limit.");
   return sources;
 }

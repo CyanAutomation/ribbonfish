@@ -508,14 +508,19 @@ async function fetchStatuspageSource(context: SourceFetchContext): Promise<Dashb
     if (!context.previous || !context.sameSource || !response.cache || !previousCache?.contentFetchedAt || !Array.isArray(context.previous.components)) {
       throw new Error("Status API returned 304 without a cached source.");
     }
+    const lastKnownStatus = context.previous.lastKnownStatus;
+    const hasLastKnownHealth = lastKnownStatus !== undefined && lastKnownStatus !== "stale";
+    const hasCurrentHealth = context.previous.status !== "stale";
     return {
       ...context.previous,
       displayName: context.config.display_name,
       sourceKey: context.key,
       fetchedAt: context.fetchedAt,
       freshness: "fresh",
-      status: context.previous.lastKnownStatus ?? context.previous.status,
-      statusDescription: context.previous.lastKnownStatusDescription ?? context.previous.statusDescription,
+      status: hasLastKnownHealth ? lastKnownStatus : hasCurrentHealth ? context.previous.status : "unknown",
+      statusDescription: hasLastKnownHealth
+        ? context.previous.lastKnownStatusDescription ?? context.previous.statusDescription
+        : hasCurrentHealth ? context.previous.statusDescription : "Status API summary",
       requestStats: context.requestStats,
       cache: { summary: response.cache },
       etag: response.cache.etag ?? context.previous.etag,

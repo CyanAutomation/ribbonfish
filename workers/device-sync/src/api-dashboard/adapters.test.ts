@@ -198,6 +198,24 @@ test("a Statuspage 304 clears an earlier stale fetch error and restores the last
   assert.equal(recovered.components[0].status, first.components[0].status);
 });
 
+test("a Statuspage 304 does not restore the local stale sentinel as provider health", async () => {
+  const summary = await fixture("statuspage-summary.json");
+  const config = { id: "status-c", provider: "atlassian-statuspage" as const, display_name: "Sample status", enabled: true, hostname: "status-page.example.net" };
+  const first = await fetchSource(config, allowed, async () => new Response(JSON.stringify(summary), { headers: { "Content-Type": "application/json", ETag: '"sample-v1"' } }), new Date("2026-01-02T03:04:00Z"));
+  const legacyStale = {
+    ...first,
+    freshness: "stale" as const,
+    status: "stale" as const,
+    statusDescription: "Cached status data is older than 15 minutes",
+    lastKnownStatus: "stale" as const,
+    lastKnownStatusDescription: "Showing last successful status data",
+  };
+  const recovered = await fetchSource(config, allowed, async () => new Response(null, { status: 304, headers: { ETag: '"sample-v1"' } }), new Date("2026-01-02T03:06:00Z"), legacyStale);
+  assert.equal(recovered.freshness, "fresh");
+  assert.equal(recovered.status, "unknown");
+  assert.equal(recovered.statusDescription, "Status API summary");
+});
+
 test("Uptime Kuma validators are independent for configuration and heartbeats", async () => {
   const [config, heartbeat] = await Promise.all([fixture("kuma-config.json"), fixture("kuma-heartbeat.json")]);
   const first = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat") ? heartbeat : config), {
