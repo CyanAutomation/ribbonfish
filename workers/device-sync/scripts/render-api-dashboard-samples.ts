@@ -45,6 +45,10 @@ function visualScenarios(base: { width: number; height: number; sources: any[] }
   const officeWithoutMaintenance = structuredClone(officeDisplay);
   for (const source of officeWithoutMaintenance.sources) source.maintenance = [];
   scenarios.push({ name: "office-statuspage-no-maintenance", value: officeWithoutMaintenance });
+  const maintenanceAgendaRow = structuredClone(officeDisplay);
+  maintenanceAgendaRow.sources[0].maintenance[0].scheduledFor = "2026-11-06T02:00:00.000Z";
+  maintenanceAgendaRow.sources[1].maintenance[0].scheduledFor = "2026-11-07T02:00:00.000Z";
+  scenarios.push({ name: "maintenance-agenda-row", value: maintenanceAgendaRow });
   const degraded = clone();
   degraded.sources[0].components[0].status = "degraded";
   degraded.sources[0].status = "degraded";

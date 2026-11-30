@@ -1,7 +1,7 @@
 import { Resvg, initWasm } from "@resvg/resvg-wasm";
 import { healthLabel, overallHealth, type DashboardSource, type Health } from "./model.ts";
-import { svgHealthOverview, svgMaintenanceAgenda, svgStatusBadge, svgText, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
-import { renderCard } from "./render-card.ts";
+import { maintenanceAgendaMetrics, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgStatusBadge, svgText, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
+import { renderCard, sourceHasHistoryStrip } from "./render-card.ts";
 import { dashboardColors, healthOrder, sourceHealth } from "./render-health.ts";
 
 const MAX_PIXELS = 3840 * 2160;
@@ -13,6 +13,7 @@ type DashboardLayout = {
   pad: number;
   gap: number;
   headerHeight: number;
+  showHistoryLegend: boolean;
   agendaHeight: number;
   agendaTop: number;
   cardTop: number;
@@ -142,7 +143,8 @@ function buildDashboardLayout(sources: DashboardSource[], width: number, height:
   const scale = Math.min(width / 1920, height / 1080);
   const pad = 48 * scale;
   const gap = 20 * scale;
-  const headerHeight = 166 * scale;
+  const showHistoryLegend = sources.some(sourceHasHistoryStrip);
+  const headerHeight = (showHistoryLegend ? 198 : 166) * scale;
   const minimumCardWidth = Math.max(360, 430 * scale);
   const columns = Math.min(sources.length || 1, 4, Math.max(1, Math.floor((width - 2 * pad + gap) / minimumCardWidth)));
   const rows = Math.ceil(sources.length / columns);
@@ -151,8 +153,9 @@ function buildDashboardLayout(sources: DashboardSource[], width: number, height:
   const maxVisibleMaintenanceEvents = rows === 1 && height >= 540 ? 2 : 1;
   const visibleMaintenanceEvents = maintenanceEvents.slice(0, maxVisibleMaintenanceEvents);
   const hiddenMaintenanceEvents = maintenanceEvents.length - visibleMaintenanceEvents.length;
+  const agendaWidth = cardWidth * columns + gap * (columns - 1);
   const agendaHeight = maintenanceEvents.length
-    ? (42 + visibleMaintenanceEvents.length * 144 + (hiddenMaintenanceEvents ? 25 : 0) + 12) * scale
+    ? maintenanceAgendaMetrics(agendaWidth, scale, visibleMaintenanceEvents.length, hiddenMaintenanceEvents).height
     : 0;
   const cardTop = headerHeight;
   const agendaTop = height - pad - agendaHeight;
@@ -163,6 +166,7 @@ function buildDashboardLayout(sources: DashboardSource[], width: number, height:
     pad,
     gap,
     headerHeight,
+    showHistoryLegend,
     agendaHeight,
     agendaTop,
     cardTop,
@@ -266,6 +270,9 @@ export function dashboardSVG(sources: DashboardSource[], width = 1920, height = 
   const overall = overallHealth(sources);
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="#0b1422"/>`;
   svg += renderDashboardSummary(sources, width, layout.scale, layout.pad, overall, layout.maintenanceEvents.length);
+  if (layout.showHistoryLegend) {
+    svg += svgHistoryLegend({ x: layout.pad, y: layout.headerHeight - 12 * layout.scale, scale: layout.scale, width: width - 2 * layout.pad });
+  }
   if (!sources.length) svg += `<text x="${layout.pad}" y="${layout.headerHeight + 45 * layout.scale}" fill="#c0cede" font-family="Ribbon Sans" font-size="${20 * layout.scale}">No status sources are configured.</text>`;
   svg += renderMaintenanceAgenda(layout);
   svg += renderDashboardCards(layout);

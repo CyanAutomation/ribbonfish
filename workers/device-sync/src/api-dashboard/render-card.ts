@@ -194,6 +194,14 @@ function buildServiceRows(source: DashboardSource, showIndividualHistory: boolea
   return rows;
 }
 
+/** Whether a fresh Uptime Kuma source renders any strip that needs the shared history key. */
+export function sourceHasHistoryStrip(source: DashboardSource): boolean {
+  if (source.disabled || source.freshness !== "fresh" || source.provider !== "uptime-kuma") return false;
+  const services = source.components.filter((component) => !component.isGroup);
+  return services.some((component) => component.history?.length)
+    || buildServiceRows(source, false).some((row) => row.kind === "summary" && row.history.length > 0);
+}
+
 function buildCardEvents(source: DashboardSource): SvgDashboardEvent[] {
   return [
     ...source.incidents.map((item) => ({ kind: "Incident" as const, name: item.name, status: item.status, impact: item.impact,
@@ -222,7 +230,8 @@ function buildCardLayout(props: CardProps): CardLayout {
   const visibleEvents = events.slice(0, 3);
   const eventAreaHeight = visibleEvents.length ? s(18 + visibleEvents.length * 54) : 0;
   const hasDetails = serviceRows.some((row) => row.kind === "service" || row.kind === "empty" || row.kind === "summary");
-  const contentOffset = compact ? 60 : source.freshness === "unavailable" ? (lastSuccessfulUpdate(source) ? 230 : 210) : source.freshness === "stale" ? 196 : width < s(520) ? 140 : 120;
+  const baseContentOffset = compact ? 60 : source.freshness === "unavailable" ? (lastSuccessfulUpdate(source) ? 230 : 210) : source.freshness === "stale" ? 196 : width < s(520) ? 140 : 120;
+  const contentOffset = baseContentOffset;
   const availableContentHeight = height - s(contentOffset) - eventAreaHeight - s(hasDetails ? 20 : 8);
   const contentAreaHeight = Math.max(0, availableContentHeight);
   const lineHeight = Math.min(s(compact ? 30 : 62), Math.max(s(compact ? 18 : 20), contentAreaHeight / Math.max(1, serviceRows.length)));
