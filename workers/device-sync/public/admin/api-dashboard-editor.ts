@@ -15,7 +15,7 @@ function newSource(existing: SourceConfig[]): SourceConfig {
   let id: string;
   do { id = `source-${Date.now().toString(36)}-${(++generatedID).toString(36)}`; }
   while (existing.some((source) => source.id === id));
-  return { id, provider: "uptime-kuma", display_name: "", enabled: true, hostname: "" };
+  return { id, provider: "uptime-kuma", display_name: "", enabled: true, hostname: "", poll_interval_seconds: 60 };
 }
 
 function setFieldError(row: HTMLElement, field: SourceFieldName, message?: string): void {
@@ -58,6 +58,7 @@ export function createApiDashboardSourceEditor(container: HTMLElement, initialSo
       };
       const slug = value("slug").value;
       if (slug || sources.some((existing) => existing.id === source.id && Object.hasOwn(existing, "slug"))) source.slug = slug;
+      source.poll_interval_seconds = Number(value("poll_interval_seconds").value);
       return source;
     });
   }
@@ -143,6 +144,23 @@ export function createApiDashboardSourceEditor(container: HTMLElement, initialSo
       formFields.set(slug, slugField);
       row.append(slugField.element);
 
+      const pollInterval = element("select", undefined, "field-control");
+      pollInterval.dataset.sourceField = "poll_interval_seconds";
+      pollInterval.name = "poll_interval_seconds";
+      for (const [value, label] of [[60, "Every dashboard capture (at least every minute)"], [300, "Every 5 minutes"]] as const) {
+        const option = element("option", label) as HTMLOptionElement;
+        option.value = String(value);
+        option.selected = (source.poll_interval_seconds ?? 60) === value;
+        pollInterval.append(option);
+      }
+      const pollIntervalField = createFormField("Source poll interval", pollInterval, {
+        description: "When captures run more often, cached status data is reused until this interval elapses, if the source's cache directives permit it.",
+        ownerDocument: document,
+      });
+      pollIntervalField.element.querySelector<HTMLElement>(".form-field__error")!.dataset.sourceError = "poll_interval_seconds";
+      formFields.set(pollInterval, pollIntervalField);
+      row.append(pollIntervalField.element);
+
       const enabled = element("input");
       enabled.type = "checkbox";
       enabled.checked = source.enabled;
@@ -200,7 +218,7 @@ export function createApiDashboardSourceEditor(container: HTMLElement, initialSo
       const fieldErrors = sourceConfigErrors(source);
       if (seen.has(source.id)) fieldErrors.id = "Source IDs must be unique.";
       seen.add(source.id);
-      for (const field of ["id", "provider", "display_name", "enabled", "hostname", "slug"] as SourceFieldName[]) {
+      for (const field of ["id", "provider", "display_name", "enabled", "hostname", "slug", "poll_interval_seconds"] as SourceFieldName[]) {
         setFieldError(row, field, fieldErrors[field]);
         if (fieldErrors[field]) valid = false;
       }

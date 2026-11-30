@@ -468,6 +468,7 @@ test("stale service data is described separately from service outages and includ
     fetchedAt: "2026-01-01T10:40:00.000Z",
     freshness: "stale",
     status: "stale",
+    error: "Status API request failed or timed out.",
     components: [{ ...sample.components[0], status: "stale", sampledAt: "2026-01-01T03:13:00.000Z" }],
   };
   const svg = dashboardSVG([stale]);
@@ -476,6 +477,7 @@ test("stale service data is described separately from service outages and includ
   assert.match(svg, /1 stale feed/);
   assert.match(svg, /Stale · Last check 03:13 UTC · 7h 27m old/);
   assert.match(svg, /Service data is stale; health unconfirmed/);
+  assert.match(svg, /Status API request failed or timed out\./);
   assert.doesNotMatch(svg, /1 down/);
   const narrow = dashboardSVG(Array.from({ length: 4 }, (_, index) => ({
     ...stale,

@@ -21,12 +21,13 @@ export interface SvgHealthCount {
 /** Reusable status notice for stale readings and unavailable monitoring feeds. */
 export function svgSourceNotice(input: { x: number; y: number; width: number; scale: number; title: string; detail: string; color: string; unavailable?: boolean }): string {
   const { x, y, width, scale, title, detail, color, unavailable = false } = input;
-  const height = unavailable ? 84 + (detail.split(" · ").length > 2 ? 19 : 0) : 48;
-  const titleY = y + scale * (unavailable ? 25 : 29);
+  const showDetail = unavailable || Boolean(detail);
+  const height = unavailable ? 84 + (detail.split(" · ").length > 2 ? 19 : 0) : showDetail ? 66 : 48;
+  const titleY = y + scale * (unavailable || showDetail ? 22 : 29);
   const detailParts = detail.split(" · ");
-  const detailY = y + scale * 50;
+  const detailY = y + scale * (unavailable ? 50 : 43);
   const titleText = truncateText(title, Math.max(8, Math.floor((width - scale * 34) / (scale * 8.5))));
-  const detailSvg = unavailable ? detailParts.slice(0, 3).map((part, index) => `<text x="${x + scale * 14}" y="${detailY + index * scale * 19}" fill="#d0dbea" font-size="${scale * 13}">${svgText(truncateText(part, Math.max(8, Math.floor((width - scale * 34) / (scale * 8.5)))))}</text>`).join("") : "";
+  const detailSvg = showDetail ? detailParts.slice(0, unavailable ? 3 : 1).map((part, index) => `<text x="${x + scale * 14}" y="${detailY + index * scale * 19}" fill="#d0dbea" font-size="${scale * 13}">${svgText(truncateText(part, Math.max(8, Math.floor((width - scale * 34) / (scale * 8.5)))))}</text>`).join("") : "";
   return `<g role="group" aria-label="${svgText(title)}"><rect x="${x}" y="${y}" width="${width}" height="${scale * height}" rx="${scale * 9}" fill="#202d40" stroke="${svgText(color)}" stroke-width="${scale}"/><rect x="${x}" y="${y}" width="${scale * 4}" height="${scale * height}" rx="${scale * 2}" fill="${svgText(color)}"/><text x="${x + scale * 14}" y="${titleY}" fill="${svgText(color)}" font-size="${scale * 15}" font-weight="700">${svgText(titleText)}</text>${detailSvg}</g>`;
 }
 

@@ -38,9 +38,14 @@ available for bulk edits. A source entry looks like:
   "display_name": "Production region A",
   "enabled": true,
   "hostname": "monitor.example.org",
-  "slug": "production-a"
+  "slug": "production-a",
+  "poll_interval_seconds": 300
 }
 ```
+
+`poll_interval_seconds` is optional, accepts `60` or `300`, and defaults to
+`60`. Kuma definition polling can also be reduced by the worker's 15-minute
+cache when the origin's cache directives allow it.
 
 Atlassian Statuspage sources use `"provider": "atlassian-statuspage"` and a
 `hostname`; they do not need a slug. See
@@ -74,11 +79,24 @@ validators. A valid 304 reuses the matching cached data. Kuma keeps separate
 metadata for status-page configuration and heartbeat data; a 304 heartbeat
 keeps its original sample times, so revalidation cannot make an old heartbeat
 look current. `Cache-Control: no-store` disables validator reuse for that
-endpoint. A validator is an optimization only: each endpoint is still
-requested on every poll, even when its max-age has not elapsed. A source host or
-Kuma slug change invalidates its prior cache. Missing validators cause a normal
-fetch. An unsolicited 304 or a response without usable cached content is an
-unavailable source, never a healthy one.
+endpoint. Kuma's status-page definitions are reused for up to 15 minutes;
+heartbeat data continues to refresh according to the configured source polling
+interval. Sources accept `poll_interval_seconds` values of 60 or 300, defaulting
+to 60. When a dashboard capture happens before the next source poll, the worker
+reuses cached normalized status data when the origin's cache directives permit
+it; `no-store` and `no-cache` always force revalidation. `max-age` and
+`s-maxage` bound the reuse period, with `s-maxage` taking precedence;
+`must-revalidate` and `proxy-revalidate` prevent reuse when the response has no
+explicit freshness lifetime. Data older than 15 minutes is marked stale. A
+source host or Kuma slug change invalidates its prior cache. Missing
+validators cause a normal fetch. An unsolicited 304 or a response without
+usable cached content is an unavailable source, never a healthy one.
+
+If an upstream request fails, the dashboard retains the last successful source
+data and marks it stale with the latest error. Transient failures use persisted
+60/180/300-second cooldowns; non-retryable schema errors wait 15 minutes. Poll
+duration is wall-clock time for the source fetch. HTTP 304 responses and worker
+cache hits are counted separately.
 
 The code and tests cover ETag, Last-Modified, independent Kuma endpoint
 validators, `no-store`, changed source configuration and unsolicited 304s. A
@@ -189,17 +207,21 @@ samples, or contribute to Browser Run usage and forecasts. API fetch and render
 milliseconds, last successful source fetch, last changed image time, source
 freshness, and asset reuse are recorded separately and shown in management.
 
-The seven source example contains five Kuma pages (two GETs each) and two
-Statuspage pages (one GET each): 12 upstream requests per poll before retries.
-Conditional requests reduce transfer bytes only when a source supports them;
-they do not reduce the request count. A dashboard must be in the active playlist
+The seven source example contains five Kuma pages and two Statuspage pages. If
+the Kuma origins permit the worker's 15-minute definition cache, a one-minute
+capture cadence averages about 7.3 requests per poll rather than 12. At a
+five-minute capture cadence, the average is about 8.7 requests per poll because
+definitions are refreshed every third capture. Both estimates are before
+retries. A longer source poll interval further reduces requests when captures
+run more often and the origin's cache directives permit reuse. Conditional
+requests reduce transfer bytes when a source supports them. A dashboard must be in the active playlist
 to receive recurring captures. The table is per active dashboard and assumes
 no retries.
 
 | Refresh interval | Upstream requests / day | Upstream requests / 30 days | Queue capture deliveries / day | Queue capture deliveries / 30 days |
 | --- | ---: | ---: | ---: | ---: |
-| 1 minute | 17,280 | 518,400 | 1,440 | 43,200 |
-| 5 minutes | 3,456 | 103,680 | 288 | 8,640 |
+| 1 minute | about 10,560 | about 316,800 | 1,440 | 43,200 |
+| 5 minutes | about 2,496 | about 74,880 | 288 | 8,640 |
 
 The management Worker already runs a shared one-minute Cron for scheduling; the
 queue-delivery counts above are the additional per-dashboard capture jobs. At
@@ -257,7 +279,8 @@ Run and continue contributing zero Browser Run minutes.
 Migration `0017_api_dashboards.sql` widens the shared capture interval check,
 adds API source/status/content hash fields and API job timing fields. Migration
 `0018_api_dashboard_metrics.sql` adds per-job API counters and the index used
-for recent summaries. Both preserve prior job data and existing
+for recent summaries. Migration `0026_api_dashboard_cache_hits.sql` adds
+per-job worker cache-hit accounting. These migrations preserve prior job data and existing
 capture/playlist references. Apply pending migrations through the existing
 management migration command:
 

@@ -23,6 +23,7 @@ export interface EndpointCacheMetadata {
 export interface ApiSourceRequestStats {
   requestCount: number;
   notModifiedCount: number;
+  cacheHitCount: number;
   failedRequestCount: number;
   responseBytes: number;
   durationMs: number;
@@ -62,6 +63,11 @@ export interface DashboardSource {
   hostname?: string;
   sourceKey?: string;
   fetchedAt: string;
+  lastAttemptAt?: string;
+  retryAfterAt?: string;
+  consecutiveFailures?: number;
+  lastKnownStatus?: Health;
+  lastKnownStatusDescription?: string;
   freshness: "fresh" | "stale" | "unavailable";
   disabled?: boolean;
   status: Health;

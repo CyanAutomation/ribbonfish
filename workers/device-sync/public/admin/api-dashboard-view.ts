@@ -130,7 +130,7 @@ function renderSourceOutcomeMetric(sources: Dashboard["sources"], metrics: Dashb
 
 function renderUpstreamTrafficMetric(metrics: Dashboard): HTMLElement {
   const requests = `${metrics.upstream_requests ?? 0} requests`;
-  const description = `${metrics.not_modified_responses ?? 0} HTTP 304 · ${metrics.upstream_failed_requests ?? 0} failed · ${formatBytes(metrics.response_bytes ?? 0)} response body bytes`;
+  const description = `${metrics.not_modified_responses ?? 0} HTTP 304 · ${metrics.worker_cache_hits ?? 0} worker cache hits · ${metrics.upstream_failed_requests ?? 0} failed · ${formatBytes(metrics.response_bytes ?? 0)} response body bytes`;
   return metricCard("Upstream traffic", requests, description);
 }
 
