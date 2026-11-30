@@ -264,3 +264,92 @@ test("device health timestamp migration removes the poll-only last-seen column a
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(result.stdout, /Resource location: local/);
 });
+
+test("capture intelligence evaluation migration versions decisions and adds structured incomplete reasons", async (t) => {
+  const persistTo = await mkdtemp(join(tmpdir(), "ribbonfish-local-d1-"));
+  t.after(() => rm(persistTo, { recursive: true, force: true }));
+  const migration = await readFile(join(packageRoot, "migrations/0024_capture_intelligence_evaluation.sql"), "utf8");
+  const fixture = join(persistTo, "capture-intelligence-evaluation.sql");
+  await writeFile(fixture, `
+    CREATE TABLE capture_decisions (capture_id TEXT NOT NULL, due_at INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+      PRIMARY KEY (capture_id, due_at));
+    INSERT INTO capture_decisions VALUES ('capture-1', 1, 'capture', 'keep schedule');
+    CREATE TABLE capture_quality_reviews (capture_id TEXT NOT NULL, job_id TEXT NOT NULL, quality TEXT NOT NULL,
+      reviewer TEXT NOT NULL, reviewed_at INTEGER NOT NULL, PRIMARY KEY (capture_id, job_id));
+    INSERT INTO capture_quality_reviews VALUES ('capture-1', 'job-1', 'incomplete', 'operator', 1);
+    CREATE TABLE capture_duration_samples (sample_id TEXT PRIMARY KEY, browser_ms_source TEXT NOT NULL);
+    INSERT INTO capture_duration_samples VALUES ('sample-1', 'reserve');
+    ${migration}
+    INSERT INTO capture_quality_reviews (capture_id, job_id, quality, reviewer, reviewed_at, reason)
+      VALUES ('capture-1', 'job-2', 'incomplete', 'operator', 2, 'loading');
+    INSERT INTO capture_decisions (capture_id, due_at, action, reason, policy_version)
+      VALUES ('capture-1', 2, 'capture', 'keep schedule', 'capture-policy-v2');
+    CREATE TABLE capture_intelligence_migration_assertions (passed INTEGER NOT NULL CHECK (passed = 1));
+    INSERT INTO capture_intelligence_migration_assertions
+    SELECT CASE WHEN
+      (SELECT policy_version FROM capture_decisions WHERE due_at = 1) = 'legacy' AND
+      (SELECT policy_version FROM capture_decisions WHERE due_at = 2) = 'capture-policy-v2' AND
+      (SELECT reason FROM capture_quality_reviews WHERE job_id = 'job-1') IS NULL AND
+      (SELECT reason FROM capture_quality_reviews WHERE job_id = 'job-2') = 'loading' AND
+      (SELECT browser_ms_header_status FROM capture_duration_samples WHERE sample_id = 'sample-1') = 'legacy_unknown'
+    THEN 1 ELSE 0 END;
+  `);
+
+  const result = spawnSync(process.execPath, [
+    wrangler, "d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+    "--config", "wrangler.management.toml", "--file", fixture,
+  ], {
+    cwd: packageRoot,
+    env: { ...process.env, CI: "1" },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /Resource location: local/);
+});
+
+test("automatic schedule action migration gives old decisions a safe default and stores execution state", async (t) => {
+  const persistTo = await mkdtemp(join(tmpdir(), "ribbonfish-local-d1-"));
+  t.after(() => rm(persistTo, { recursive: true, force: true }));
+  const migration = await readFile(join(packageRoot, "migrations/0025_capture_automatic_schedule_actions.sql"), "utf8");
+  const fixture = join(persistTo, "automatic-schedule-actions.sql");
+  await writeFile(fixture, `
+    CREATE TABLE capture_decisions (
+      capture_id TEXT NOT NULL, due_at INTEGER NOT NULL, assessed_at INTEGER NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+      PRIMARY KEY (capture_id, due_at)
+    );
+    INSERT INTO capture_decisions VALUES ('capture-1', 100, 90, 'capture', 'legacy assessment');
+    ${migration}
+    UPDATE capture_decisions SET execution_status = 'pending', action_next_due_at = 200 WHERE capture_id = 'capture-1';
+    UPDATE capture_decisions SET execution_status = 'applied', executed_at = 150,
+      execution_reason = 'One due opportunity skipped.' WHERE capture_id = 'capture-1';
+    INSERT INTO capture_decisions (capture_id, due_at, assessed_at, action, reason)
+      VALUES ('capture-2', 100, 90, 'capture', 'legacy assessment');
+    CREATE TABLE automatic_schedule_migration_assertions (passed INTEGER NOT NULL CHECK (passed = 1));
+    INSERT INTO automatic_schedule_migration_assertions
+    SELECT CASE WHEN
+      (SELECT execution_status FROM capture_decisions WHERE due_at = 100) = 'applied' AND
+      (SELECT action_next_due_at FROM capture_decisions WHERE due_at = 100) = 200 AND
+      (SELECT executed_at FROM capture_decisions WHERE due_at = 100) = 150 AND
+      (SELECT execution_reason FROM capture_decisions WHERE due_at = 100) = 'One due opportunity skipped.' AND
+      (SELECT execution_status FROM capture_decisions WHERE capture_id = 'capture-2') = 'not_applicable' AND
+      (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'capture_decisions_execution_status_idx') = 1
+    THEN 1 ELSE 0 END;
+  `);
+
+  const result = spawnSync(process.execPath, [
+    wrangler, "d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+    "--config", "wrangler.management.toml", "--file", fixture,
+  ], {
+    cwd: packageRoot,
+    env: { ...process.env, CI: "1" },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /Resource location: local/);
+});

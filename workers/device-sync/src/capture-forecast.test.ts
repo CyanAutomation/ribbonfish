@@ -90,6 +90,53 @@ test("new sites use the active-site measured average and identify that estimate"
   assert.equal(forecast.is_complete, true);
 });
 
+test("daily forecast separates response-header, reserve, and unclassified runtime", () => {
+  const forecast = calculateDailyCaptureForecast([
+    target({
+      average_browser_ms: 1000,
+      browser_ms_samples: 2,
+      browser_ms_source_totals: { response_header: 1000, reserve: 1000, unknown: 0 },
+    }),
+    target({
+      capture_id: "new-site",
+      capture_interval_seconds: 6 * 60 * 60,
+      average_browser_ms: null,
+      browser_ms_samples: 0,
+    }),
+  ]);
+
+  assert.deepEqual(forecast.sites[0].estimated_browser_ms_per_day_by_source, {
+    response_header: 12_000,
+    reserve: 12_000,
+    unknown: 0,
+  });
+  assert.deepEqual(forecast.sites[1].estimated_browser_ms_per_day_by_source, {
+    response_header: 2000,
+    reserve: 2000,
+    unknown: 0,
+  });
+  assert.deepEqual(forecast.estimated_browser_ms_per_day_by_source, {
+    response_header: 14_000,
+    reserve: 14_000,
+    unknown: 0,
+  });
+  assert.equal(forecast.total_estimated_ms, 28_000);
+});
+
+test("legacy forecast inputs are explicitly assigned to the unclassified source", () => {
+  const forecast = calculateDailyCaptureForecast([target()]);
+  assert.deepEqual(forecast.sites[0].estimated_browser_ms_per_day_by_source, {
+    response_header: 0,
+    reserve: 0,
+    unknown: 48_000,
+  });
+  assert.deepEqual(forecast.estimated_browser_ms_per_day_by_source, {
+    response_header: 0,
+    reserve: 0,
+    unknown: 48_000,
+  });
+});
+
 test("forecast remains explicitly incomplete until any browser runtime has been observed", () => {
   const forecast = calculateDailyCaptureForecast([
     target({ average_browser_ms: null, browser_ms_samples: 0 }),

@@ -454,11 +454,12 @@ function createScreenshotQualityReviewDisclosure(target: any, options: CaptureTa
   preview.addEventListener("error", () => { preview.hidden = true; }, { once: true });
   const quality = createScreenshotQualityReview({
     value: latest.quality_review,
-    onSave: async (label) => {
+    reason: latest.quality_review_reason,
+    onSave: async (label, reason) => {
       await api(`/admin/api/captures/${encodeURIComponent(target.capture_id)}/quality-review`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ job_id: latest.job_id, quality: label }),
+        body: JSON.stringify({ job_id: latest.job_id, quality: label, reason }),
       });
       options.showMessage("Screenshot completeness review saved. Click Refresh data to view the updated review.", false, "sites");
     },
@@ -546,14 +547,24 @@ function createCaptureWorkbenchDisclosure(target: any, decision: any, options: C
 
 function formatBackgroundAssessment(decision: any) {
   if (!decision) return "";
-  const suggestion = decision.action === "defer_once" ? "A later capture could be suitable"
-    : decision.action === "error" ? "Assessment unavailable" : "Keep the scheduled capture";
+  const suggestion = decision.execution_status === "applied" ? "JEV automatically skipped this due screenshot once"
+    : decision.execution_status === "pending" ? "JEV approved a one-time skip; due-time safeguards are pending"
+      : decision.execution_status === "cancelled" ? "The automatic JEV skip was cancelled; the normal capture remains scheduled"
+        : decision.action === "defer_once" ? "JEV suggested a one-time skip; no automatic action was applied"
+          : decision.action === "error" ? "Assessment unavailable" : "Keep the scheduled capture";
   const durationSuggestion = decision.duration_review === "review_overestimate"
     ? " JEV recommends an operator review for a possible reserve overestimate; no settings were changed."
     : decision.duration_review === "review_underestimate"
       ? " JEV recommends an operator review for a possible reserve underestimate; no settings were changed."
       : "";
-  return `Background assessment ${formatTimestamp(decision.assessed_at)} for ${formatTimestamp(decision.due_at)}: ${suggestion}. ${decision.reason} ${formatCaptureObservation(decision)}${durationSuggestion} The schedule was unchanged.`;
+  const scheduleState = decision.execution_status === "applied"
+    ? `The next capture moved to ${formatTimestamp(decision.action_next_due_at)} for this one-time skip; the configured interval is unchanged.`
+    : decision.execution_status === "pending"
+      ? "The current due time is unchanged while safeguards wait to recheck this action."
+      : decision.execution_status === "cancelled"
+        ? `The normal capture remains scheduled for ${formatTimestamp(decision.due_at)}.`
+        : "The schedule was unchanged.";
+  return `Background assessment ${formatTimestamp(decision.assessed_at)} for ${formatTimestamp(decision.due_at)}: ${suggestion}. ${decision.execution_reason || decision.reason} ${formatCaptureObservation(decision)}${durationSuggestion} ${scheduleState}`;
 }
 
 function confirmSiteRemoval(target: any, options: CaptureTargetRendererOptions, description: string) {

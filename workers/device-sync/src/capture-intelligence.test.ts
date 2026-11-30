@@ -59,3 +59,13 @@ test('the documented confidence and risk boundaries are inclusive', () => {
     risk: { ...boundaryDecision.answers.risk, score: 0.5001 },
   } }, now).action, 'capture');
 });
+
+test('automatic skip policy rejects out-of-range confidence and risk values', () => {
+  for (const answers of [
+    { recommendation: { ...decision.answers.recommendation, confidence: 1.01 }, risk: decision.answers.risk },
+    { recommendation: decision.answers.recommendation, risk: { ...decision.answers.risk, confidence: 1.01 } },
+    { recommendation: decision.answers.recommendation, risk: { ...decision.answers.risk, score: -0.01 } },
+  ]) {
+    assert.equal(decideCapturePolicy(target, { answers }, now).action, 'capture');
+  }
+});

@@ -1107,12 +1107,13 @@ test("scheduled capture updates the playlist slot to a content-addressed screens
     assert.ok(objects.has(`assets/${expected}`));
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history").get().count, 1);
     const durationSample = sqlite.prepare(
-      "SELECT attempt, browser_ms, browser_ms_source, reserve_ms, browser_run_elapsed_ms, capture_elapsed_ms, outcome, readiness_mode, readiness_selector " +
+      "SELECT attempt, browser_ms, browser_ms_source, browser_ms_header_status, reserve_ms, browser_run_elapsed_ms, capture_elapsed_ms, outcome, readiness_mode, readiness_selector " +
       "FROM capture_duration_samples WHERE capture_id = ?",
     ).get(created.body.captures[0].capture_id);
     assert.equal(durationSample.attempt, 1);
     assert.equal(durationSample.browser_ms, 1234);
     assert.equal(durationSample.browser_ms_source, "response_header");
+    assert.equal(durationSample.browser_ms_header_status, "present");
     assert.equal(durationSample.reserve_ms, 60_000);
     assert.ok(durationSample.browser_run_elapsed_ms >= 0);
     assert.ok(durationSample.capture_elapsed_ms >= durationSample.browser_run_elapsed_ms);
@@ -1154,6 +1155,7 @@ test("reserve-based Browser Run accounting is explicitly distinguishable from me
     await queueHandler({ messages: [message] }, env);
     assert.equal(sqlite.prepare("SELECT browser_ms, browser_ms_source FROM capture_history").get().browser_ms, 60_000);
     assert.equal(sqlite.prepare("SELECT browser_ms_source FROM capture_history").get().browser_ms_source, "reserve");
+    assert.equal(sqlite.prepare("SELECT browser_ms_header_status FROM capture_duration_samples").get().browser_ms_header_status, "missing");
     assert.equal(sqlite.prepare("SELECT browser_ms FROM capture_usage WHERE singleton = 1").get().browser_ms, 60_000);
     assert.deepEqual({ ...sqlite.prepare("SELECT browser_ms_total, browser_ms_response_header, browser_ms_reserve FROM capture_jobs").get() }, {
       browser_ms_total: 60_000, browser_ms_response_header: 0, browser_ms_reserve: 60_000,
@@ -1534,13 +1536,13 @@ test("Browser Run failures use bounded delayed retries and leave the holding ima
       browser_ms_total: 3 * 60_000, browser_ms_response_header: 0, browser_ms_reserve: 3 * 60_000,
     }, "the per-job audit includes every retry, not only the last attempt");
     const failedSamples = sqlite.prepare(
-      "SELECT attempt, browser_ms, browser_ms_source, outcome, readiness_mode, readiness_selector FROM capture_duration_samples WHERE job_id = ? ORDER BY attempt",
+      "SELECT attempt, browser_ms, browser_ms_source, browser_ms_header_status, outcome, readiness_mode, readiness_selector FROM capture_duration_samples WHERE job_id = ? ORDER BY attempt",
     ).all(jobID);
-    assert.deepEqual(failedSamples.map(({ attempt, browser_ms, browser_ms_source, outcome, readiness_mode, readiness_selector }) =>
-      ({ attempt, browser_ms, browser_ms_source, outcome, readiness_mode, readiness_selector })), [
-      { attempt: 1, browser_ms: 60_000, browser_ms_source: "reserve", outcome: "failed", readiness_mode: "domcontentloaded", readiness_selector: null },
-      { attempt: 2, browser_ms: 60_000, browser_ms_source: "reserve", outcome: "failed", readiness_mode: "domcontentloaded", readiness_selector: null },
-      { attempt: 3, browser_ms: 60_000, browser_ms_source: "reserve", outcome: "failed", readiness_mode: "domcontentloaded", readiness_selector: null },
+    assert.deepEqual(failedSamples.map(({ attempt, browser_ms, browser_ms_source, browser_ms_header_status, outcome, readiness_mode, readiness_selector }) =>
+      ({ attempt, browser_ms, browser_ms_source, browser_ms_header_status, outcome, readiness_mode, readiness_selector })), [
+      { attempt: 1, browser_ms: 60_000, browser_ms_source: "reserve", browser_ms_header_status: "missing", outcome: "failed", readiness_mode: "domcontentloaded", readiness_selector: null },
+      { attempt: 2, browser_ms: 60_000, browser_ms_source: "reserve", browser_ms_header_status: "missing", outcome: "failed", readiness_mode: "domcontentloaded", readiness_selector: null },
+      { attempt: 3, browser_ms: 60_000, browser_ms_source: "reserve", browser_ms_header_status: "missing", outcome: "failed", readiness_mode: "domcontentloaded", readiness_selector: null },
     ]);
   } finally {
     sqlite.close();
@@ -1793,6 +1795,169 @@ test('shadow deferral suggestions are evaluated against the scheduled screenshot
   } finally { sqlite.close(); }
 });
 
+test('automatic assessment replaces a stale approval before staging the new due-time skip', async () => {
+  const { assessUpcomingCaptures } = await import('./capture-intelligence.ts');
+  const sqlite = await freshDatabase();
+  try {
+    sqlite.exec(await readFile(new URL('../migrations/0010_capture_decisions.sql', import.meta.url), 'utf8'));
+    const { env, messages } = environment(sqlite);
+    env.CAPTURE_ANALYSIS_MODE = 'automatic';
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    sqlite.prepare("UPDATE capture_jobs SET status = 'succeeded' WHERE job_id = ?").run(messages.shift().job_id);
+    const now = Date.now();
+    const dueAt = now + 1_000;
+    const interval = sqlite.prepare("SELECT capture_interval_seconds FROM capture_targets WHERE capture_id = ?")
+      .get(captureID).capture_interval_seconds;
+    const hash = 'c'.repeat(64);
+    sqlite.prepare("UPDATE capture_targets SET current_sha256 = ?, current_size = 1, last_success_at = ?, next_due_at = ?, failure_count = 0, last_error = NULL WHERE capture_id = ?")
+      .run(hash, now - 1_000, dueAt, captureID);
+    await env.ASSETS.put(`assets/${hash}`, new Uint8Array([1]));
+    for (let index = 0; index < 3; index++) {
+      const jobID = crypto.randomUUID();
+      sqlite.prepare("INSERT INTO capture_jobs (job_id, capture_id, status, attempts, created_at) VALUES (?, ?, 'succeeded', 0, ?)")
+        .run(jobID, captureID, now - index - 1);
+      sqlite.prepare("INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at) VALUES (?, ?, ?, 1, ?)")
+        .run(captureID, jobID, hash, now - index - 1);
+    }
+    sqlite.prepare("INSERT INTO active_playlist (singleton, playlist_id, revision) VALUES (1, 'operations', ?)")
+      .run(created.body.revision);
+    sqlite.prepare("INSERT INTO capture_skip_approvals (capture_id, due_at, expires_at, actor_id, created_at) VALUES (?, ?, ?, 'jev-automation', ?)")
+      .run(captureID, dueAt - interval * 1000, now - 1, now - 2);
+
+    await assessUpcomingCaptures(env, now, async () => ({ answers: {
+      recommendation: { choice: 'skip_once', confidence: 0.95 },
+      risk: { score: 0.2, confidence: 0.95 },
+    } }));
+
+    const decision = sqlite.prepare("SELECT action, execution_status FROM capture_decisions WHERE capture_id = ? AND due_at = ?")
+      .get(captureID, dueAt);
+    assert.equal(decision.action, 'defer_once');
+    assert.equal(decision.execution_status, 'pending');
+    const approval = sqlite.prepare("SELECT due_at, actor_id FROM capture_skip_approvals WHERE capture_id = ?")
+      .get(captureID);
+    assert.equal(approval.due_at, dueAt);
+    assert.equal(approval.actor_id, 'jev-automation');
+  } finally { sqlite.close(); }
+});
+
+test('automatic JEV skips are applied once after due-time revalidation and observed at the next capture', async () => {
+  const { assessUpcomingCaptures } = await import('./capture-intelligence.ts');
+  const sqlite = await freshDatabase();
+  try {
+    const { env, messages } = environment(sqlite, {
+      async quickAction() {
+        return new Response(screenshot, { headers: { "Content-Type": "image/png", "X-Browser-Ms-Used": "2500" } });
+      },
+    });
+    env.CAPTURE_ANALYSIS_MODE = "automatic";
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    const initialJob = messages.shift();
+    sqlite.prepare("UPDATE capture_jobs SET status = 'succeeded' WHERE job_id = ?").run(initialJob.job_id);
+    const now = Date.now();
+    const dueAt = now + 1_000;
+    const interval = sqlite.prepare("SELECT capture_interval_seconds FROM capture_targets WHERE capture_id = ?")
+      .get(captureID).capture_interval_seconds;
+    const previousHash = "a".repeat(64);
+    sqlite.prepare("UPDATE capture_targets SET current_sha256 = ?, current_size = 1, last_success_at = ?, next_due_at = ?, failure_count = 0, last_error = NULL WHERE capture_id = ?")
+      .run(previousHash, now - 1_000, dueAt, captureID);
+    await env.ASSETS.put(`assets/${previousHash}`, new Uint8Array([1]));
+    for (let index = 0; index < 3; index++) {
+      const jobID = crypto.randomUUID();
+      sqlite.prepare("INSERT INTO capture_jobs (job_id, capture_id, status, attempts, created_at) VALUES (?, ?, 'succeeded', 0, ?)")
+        .run(jobID, captureID, now - index - 1);
+      sqlite.prepare("INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source) VALUES (?, ?, ?, 1, ?, 100, 'response_header')")
+        .run(captureID, jobID, previousHash, now - index - 1);
+    }
+    sqlite.prepare("INSERT INTO active_playlist (singleton, playlist_id, revision) VALUES (1, 'operations', ?)")
+      .run(created.body.revision);
+
+    await assessUpcomingCaptures(env, now, async () => ({ model: "test-model", answers: {
+      recommendation: { choice: "skip_once", confidence: 0.95 },
+      risk: { score: 0.2, confidence: 0.95 },
+    } }));
+
+    const decision = sqlite.prepare("SELECT * FROM capture_decisions WHERE capture_id = ? AND due_at = ?")
+      .get(captureID, dueAt);
+    assert.equal(decision.action, "defer_once");
+    assert.equal(decision.execution_status, "pending");
+    assert.equal(decision.action_next_due_at, dueAt + interval * 1000);
+    assert.equal(sqlite.prepare("SELECT actor_id FROM capture_skip_approvals WHERE capture_id = ?").get(captureID).actor_id,
+      "jev-automation");
+    assert.equal(sqlite.prepare("SELECT next_due_at FROM capture_targets WHERE capture_id = ?").get(captureID).next_due_at, dueAt,
+      "the action remains pending until the due-time safeguards run");
+
+    assert.deepEqual(await dispatchDueCaptures(env, dueAt), { enqueued: 0, skipped: false });
+    assert.equal(messages.length, 0, "no screenshot job is queued for the approved one-time skip");
+    const afterSkip = sqlite.prepare("SELECT execution_status, executed_at FROM capture_decisions WHERE capture_id = ? AND due_at = ?")
+      .get(captureID, dueAt);
+    assert.equal(afterSkip.execution_status, "applied");
+    assert.ok(afterSkip.executed_at >= dueAt);
+    assert.equal(sqlite.prepare("SELECT next_due_at FROM capture_targets WHERE capture_id = ?").get(captureID).next_due_at,
+      dueAt + interval * 1000);
+    assert.deepEqual(sqlite.prepare("SELECT event_type FROM audit_events WHERE subject_id = ? ORDER BY occurred_at, rowid")
+      .all(captureID).map(({ event_type }) => event_type).filter((event) => event.includes("skip_once_automatic")), [
+        "capture.skip_once_automatically_approved", "capture.skip_once_automatically_applied",
+      ]);
+
+    assert.equal((await dispatchDueCaptures(env, dueAt + interval * 1000)).enqueued, 1);
+    const nextJob = messages.shift();
+    assert.equal(sqlite.prepare("SELECT scheduled_due_at FROM capture_jobs WHERE job_id = ?").get(nextJob.job_id).scheduled_due_at,
+      dueAt + interval * 1000);
+    await handleCaptureQueue({ messages: [{ body: nextJob, ack() {}, retry() { throw new Error("unexpected retry"); } }] }, env, dueAt + interval * 1000 + 5);
+    const observed = sqlite.prepare("SELECT observed_result, execution_status FROM capture_decisions WHERE capture_id = ? AND due_at = ?")
+      .get(captureID, dueAt);
+    assert.equal(observed.observed_result, "changed");
+    assert.equal(observed.execution_status, "applied");
+  } finally { sqlite.close(); }
+});
+
+test('automatic JEV skips are cancelled when a due-time safeguard changes and the capture proceeds', async () => {
+  const { assessUpcomingCaptures } = await import('./capture-intelligence.ts');
+  const sqlite = await freshDatabase();
+  try {
+    const { env, messages } = environment(sqlite);
+    env.CAPTURE_ANALYSIS_MODE = "automatic";
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    sqlite.prepare("UPDATE capture_jobs SET status = 'succeeded' WHERE job_id = ?").run(messages.shift().job_id);
+    const now = Date.now();
+    const dueAt = now + 1_000;
+    const currentHash = "b".repeat(64);
+    sqlite.prepare("UPDATE capture_targets SET current_sha256 = ?, current_size = 1, last_success_at = ?, next_due_at = ?, failure_count = 0, last_error = NULL WHERE capture_id = ?")
+      .run(currentHash, now - 1_000, dueAt, captureID);
+    await env.ASSETS.put(`assets/${currentHash}`, new Uint8Array([1]));
+    for (let index = 0; index < 3; index++) {
+      const jobID = crypto.randomUUID();
+      sqlite.prepare("INSERT INTO capture_jobs (job_id, capture_id, status, attempts, created_at) VALUES (?, ?, 'succeeded', 0, ?)")
+        .run(jobID, captureID, now - index - 1);
+      sqlite.prepare("INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at) VALUES (?, ?, ?, 1, ?)")
+        .run(captureID, jobID, currentHash, now - index - 1);
+    }
+    sqlite.prepare("INSERT INTO active_playlist (singleton, playlist_id, revision) VALUES (1, 'operations', ?)")
+      .run(created.body.revision);
+    await assessUpcomingCaptures(env, now, async () => ({ model: "test-model", answers: {
+      recommendation: { choice: "skip_once", confidence: 0.95 },
+      risk: { score: 0.2, confidence: 0.95 },
+    } }));
+
+    sqlite.prepare("UPDATE capture_targets SET failure_count = 1, last_error = 'new capture failure' WHERE capture_id = ?")
+      .run(captureID);
+    assert.equal((await dispatchDueCaptures(env, dueAt)).enqueued, 1);
+    const decision = sqlite.prepare("SELECT execution_status, execution_reason FROM capture_decisions WHERE capture_id = ? AND due_at = ?")
+      .get(captureID, dueAt);
+    assert.equal(decision.execution_status, "cancelled");
+    assert.match(decision.execution_reason, /failure|active jobs/i);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_skip_approvals WHERE capture_id = ?").get(captureID).count, 0);
+    assert.deepEqual(sqlite.prepare("SELECT event_type FROM audit_events WHERE subject_id = ? AND event_type LIKE '%skip_once_automatic%' ORDER BY occurred_at, rowid")
+      .all(captureID).map(({ event_type }) => event_type), [
+        "capture.skip_once_automatically_approved", "capture.skip_once_automatically_cancelled",
+      ]);
+    assert.equal(messages.length, 1, "the due screenshot remains queued after cancelling the JEV skip");
+  } finally { sqlite.close(); }
+});
+
 test('overview matches JEV skip suggestions only with a human review of their scheduled screenshot', async () => {
   const sqlite = await freshDatabase();
   try {
@@ -1804,7 +1969,7 @@ test('overview matches JEV skip suggestions only with a human review of their sc
       .run(created.body.revision);
 
     const now = Date.now();
-    const addReviewedCandidate = (offset, quality, action = 'defer_once', resultKind = 'screenshot', status = 'succeeded', suggestionDueDelta = 0) => {
+    const addReviewedCandidate = (offset, quality, action = 'defer_once', resultKind = 'screenshot', status = 'succeeded', suggestionDueDelta = 0, suggestion = action === 'defer_once' ? 'skip_once' : 'capture_now') => {
       const dueAt = now - offset * 10_000;
       const jobID = crypto.randomUUID();
       sqlite.prepare(
@@ -1819,14 +1984,14 @@ test('overview matches JEV skip suggestions only with a human review of their sc
         ).run(captureID, jobID, quality, dueAt + 2_000);
       }
       sqlite.prepare(
-        "INSERT INTO capture_decisions (capture_id, due_at, assessed_at, action, reason, observed_result) VALUES (?, ?, ?, ?, 'test evidence', 'changed')",
-      ).run(captureID, dueAt + suggestionDueDelta, dueAt - 60_000, action);
+        "INSERT INTO capture_decisions (capture_id, due_at, assessed_at, action, reason, observed_result, decision_json) VALUES (?, ?, ?, ?, 'test evidence', 'changed', ?)",
+      ).run(captureID, dueAt + suggestionDueDelta, dueAt - 60_000, action, JSON.stringify({ answers: { recommendation: { choice: suggestion } } }));
     };
 
     addReviewedCandidate(1, 'complete');
     addReviewedCandidate(2, 'incomplete');
     addReviewedCandidate(3, 'uncertain');
-    addReviewedCandidate(4, 'complete', 'capture');
+    addReviewedCandidate(4, 'complete', 'capture', 'screenshot', 'succeeded', 0, 'skip_once');
     addReviewedCandidate(5, 'complete', 'defer_once', 'validator_unchanged');
     addReviewedCandidate(6, 'incomplete', 'defer_once', 'screenshot', 'failed');
     addReviewedCandidate(7, 'complete', 'defer_once', 'screenshot', 'succeeded', 1_000);
@@ -1835,10 +2000,10 @@ test('overview matches JEV skip suggestions only with a human review of their sc
     assert.equal(response.status, 200);
     const metrics = (await response.json()).capture_efficiency.last_30_days;
     assert.deepEqual(metrics.jev_candidate_quality_reviews, {
-      complete: 1,
+      complete: 2,
       incomplete: 1,
       uncertain: 1,
-      total: 3,
+      total: 4,
     });
   } finally { sqlite.close(); }
 });

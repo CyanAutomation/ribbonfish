@@ -31,6 +31,10 @@ export interface CaptureWorkbenchSite {
 export interface CaptureWorkbenchDecision {
   action?: string;
   reason?: string;
+  execution_status?: "not_applicable" | "pending" | "applied" | "cancelled";
+  action_next_due_at?: number | null;
+  executed_at?: number | null;
+  execution_reason?: string | null;
   duration_review?: string;
   suggestion?: string;
   risk?: { score: number; label: string; confidence?: number } | null;
@@ -98,9 +102,14 @@ function formatDecision(decision: CaptureWorkbenchDecision | undefined) {
     outcome: "No outcome recorded",
     durationReview: "No JEV reserve review suggestion.",
   };
-  const suggestion = decision.suggestion === "skip_once" ? "JEV suggested considering one skip"
-    : decision.suggestion === "capture_now" ? "JEV suggested keeping the scheduled capture"
-      : decision.action === "error" ? "JEV assessment unavailable" : "JEV suggested keeping the scheduled capture";
+  const suggestion = decision.execution_status === "applied" ? "JEV automatically skipped this due screenshot once"
+    : decision.execution_status === "pending" ? "JEV approved a one-time skip; due-time checks are pending"
+      : decision.execution_status === "cancelled" ? "JEV skip was cancelled; the normal capture remains scheduled"
+        : decision.suggestion === "skip_once" && decision.execution_status === "not_applicable"
+          ? "JEV suggested a skip; background automation did not apply it"
+          : decision.suggestion === "skip_once" ? "JEV suggested considering one skip"
+            : decision.suggestion === "capture_now" ? "JEV suggested keeping the scheduled capture"
+              : decision.action === "error" ? "JEV assessment unavailable" : "JEV suggested keeping the scheduled capture";
   const risk = decision.risk ? `${decision.risk.label} skip risk` : "Risk unavailable";
   const outcome = decision.observed_result
     ? `Observed outcome: ${decision.observed_result}${Number.isSafeInteger(decision.observed_at) ? ` at ${new Date(decision.observed_at!).toLocaleString()}` : ""}`
@@ -108,7 +117,7 @@ function formatDecision(decision: CaptureWorkbenchDecision | undefined) {
   const durationReview = decision.duration_review === "review_overestimate" ? "JEV suggests reviewing a possible Browser Run reserve overestimate."
     : decision.duration_review === "review_underestimate" ? "JEV suggests reviewing a possible Browser Run reserve underestimate."
       : "No JEV reserve review suggestion.";
-  return { suggestion, risk, reason: decision.reason ?? "", outcome, durationReview };
+  return { suggestion, risk, reason: decision.execution_reason || decision.reason || "", outcome, durationReview };
 }
 
 export function createCaptureWorkbenchA2uiMessage(

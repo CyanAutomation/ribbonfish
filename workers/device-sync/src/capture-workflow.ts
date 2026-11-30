@@ -1,7 +1,8 @@
-import { captureScreenshot, validateCaptureTargetURL, type CaptureTarget } from "./capture.ts";
+import { captureScreenshot, validateCaptureTargetURL, type BrowserUsageHeaderStatus, type CaptureTarget } from "./capture.ts";
 import { ASSET_RECONCILIATION_PAGE_SIZE, deleteUnreferencedAssets } from "./asset-maintenance.ts";
 import { ASSET_WRITE_LEASE_MS, markAssetLiveStatement } from "./asset-registry.ts";
 import { DEFAULT_CAPTURE_INTERVAL_SECONDS } from "./intervals.ts";
+import { CAPTURE_AUTOMATION_ACTOR } from "./capture-skip-policy.ts";
 import { parseApiDashboardConfig, loadDashboardSources } from "./api-dashboard/index.ts";
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
 import { isPNG, storePngAsset, MAX_ASSET_BYTES } from "./asset-store.ts";
@@ -15,7 +16,7 @@ type ValidatorTarget = Pick<CaptureJob, "url" | "current_sha256" | "current_size
 type ValidatorResult = { unchanged: boolean; outcome: string; etag: string | null; lastModified: string | null };
 type JobDecision = Pick<CaptureJob, "capture_id" | "scheduled_due_at">;
 type CaptureMessage = Message<{ job_id?: unknown }>;
-type CaptureFailureDetails = { message?: string; browserMs: number; browserRunElapsedMs: number; browserStarted: boolean; retryable: boolean };
+type CaptureFailureDetails = { message?: string; browserMs: number; browserMsHeaderStatus: BrowserUsageHeaderStatus; browserRunElapsedMs: number; browserStarted: boolean; retryable: boolean };
 type ApiDashboardOutcome = "complete" | "partial" | "all_failed" | null;
 type ApiDashboardMetrics = {
   requestCount: number;
@@ -136,6 +137,7 @@ export async function enqueueCapture(captureID: string, env: CaptureEnv, { now =
 
 export async function dispatchDueCaptures(env: CaptureEnv, now = Date.now()) {
   if (!env.CAPTURE_QUEUE || typeof env.CAPTURE_QUEUE.send !== "function") return { enqueued: 0, skipped: true };
+  await cleanupStaleAutomaticCaptureSkips(env, now);
   const pending = await env.DB.prepare(
     "SELECT COUNT(*) AS count FROM capture_jobs WHERE status IN ('queued', 'running')",
   ).first<{ count: number }>();
@@ -308,27 +310,50 @@ async function stageCaptureRecovery(env: CaptureEnv, job: RecoveryJob, now: numb
 
 async function consumeApprovedCaptureSkip(target: DueTarget, env: CaptureEnv, now: number) {
   const approval = await env.DB.prepare(
-    "SELECT due_at, expires_at FROM capture_skip_approvals WHERE capture_id = ?",
-  ).bind(target.capture_id).first<{ due_at: number; expires_at: number }>();
+    "SELECT due_at, expires_at, actor_id FROM capture_skip_approvals WHERE capture_id = ?",
+  ).bind(target.capture_id).first<{ due_at: number; expires_at: number; actor_id: string }>();
   if (!approval) return false;
+  const automatic = approval.actor_id === CAPTURE_AUTOMATION_ACTOR;
   if (approval.due_at !== target.next_due_at || approval.expires_at < now || approval.due_at > now) {
-    await env.DB.prepare("DELETE FROM capture_skip_approvals WHERE capture_id = ?").bind(target.capture_id).run();
+    await discardCaptureSkipApproval(target.capture_id, approval, env, now,
+      approval.expires_at < now ? "The due-time approval expired before it could be applied." : "The capture schedule changed before the approved due time.");
     return false;
+  }
+  if (automatic) {
+    const decision = await env.DB.prepare(
+      "SELECT action, execution_status, action_next_due_at FROM capture_decisions WHERE capture_id = ? AND due_at = ?",
+    ).bind(target.capture_id, approval.due_at).first<{
+      action: string; execution_status: string; action_next_due_at: number | null;
+    }>();
+    const interval = await env.DB.prepare(
+      "SELECT capture_interval_seconds FROM capture_targets WHERE capture_id = ? AND enabled = 1 AND next_due_at = ?",
+    ).bind(target.capture_id, approval.due_at).first<{ capture_interval_seconds: number }>();
+    const expectedNextDue = interval ? approval.due_at + interval.capture_interval_seconds * 1000 : null;
+    if (decision?.action !== "defer_once" || decision.execution_status !== "pending" ||
+        decision.action_next_due_at !== expectedNextDue) {
+      await discardCaptureSkipApproval(target.capture_id, approval, env, now,
+        "The stored JEV decision no longer matches the current capture schedule.");
+      return false;
+    }
   }
   const targetRow = await env.DB.prepare(
     "SELECT capture_interval_seconds, current_sha256, current_size, last_success_at FROM capture_targets " +
-    "WHERE capture_id = ? AND enabled = 1 AND next_due_at = ? " +
+    "WHERE capture_id = ? AND enabled = 1 AND schedule_reviewed_at IS NOT NULL AND next_due_at = ? " +
     "AND current_sha256 IS NOT NULL AND failure_count = 0 AND last_error IS NULL " +
+    "AND EXISTS (SELECT 1 FROM playlist_capture_items p JOIN active_playlist a " +
+    "ON a.playlist_id = p.playlist_id AND a.revision = p.revision WHERE p.capture_id = capture_targets.capture_id) " +
     "AND NOT EXISTS (SELECT 1 FROM capture_jobs j WHERE j.capture_id = capture_targets.capture_id AND j.status IN ('queued', 'running'))",
   ).bind(target.capture_id, approval.due_at).first<{ capture_interval_seconds: number; current_sha256: string; current_size: number; last_success_at: number }>();
   if (!targetRow) {
-    await env.DB.prepare("DELETE FROM capture_skip_approvals WHERE capture_id = ?").bind(target.capture_id).run();
+    await discardCaptureSkipApproval(target.capture_id, approval, env, now,
+      "The capture is no longer enabled or reviewed, has a failure, or has an active job.");
     return false;
   }
   const currentAsset = await env.ASSETS.head(`assets/${targetRow.current_sha256}`);
   if (!currentAsset || currentAsset.size !== targetRow.current_size || !targetRow.last_success_at ||
       targetRow.last_success_at > now || approval.due_at - targetRow.last_success_at > targetRow.capture_interval_seconds * 2000) {
-    await env.DB.prepare("DELETE FROM capture_skip_approvals WHERE capture_id = ?").bind(target.capture_id).run();
+    await discardCaptureSkipApproval(target.capture_id, approval, env, now,
+      "The screenshot asset or freshness check failed at the due time.");
     return false;
   }
   const recentHistory = await env.DB.prepare(
@@ -336,24 +361,90 @@ async function consumeApprovedCaptureSkip(target: DueTarget, env: CaptureEnv, no
   ).bind(target.capture_id).all<{ sha256: string }>();
   if (recentHistory.results?.length !== 3 ||
       recentHistory.results.some((item) => item.sha256 !== targetRow.current_sha256)) {
-    await env.DB.prepare("DELETE FROM capture_skip_approvals WHERE capture_id = ?").bind(target.capture_id).run();
+    await discardCaptureSkipApproval(target.capture_id, approval, env, now,
+      "Recent screenshot hashes no longer pass the stability check.");
     return false;
   }
   const nextDueAt = approval.due_at + targetRow.capture_interval_seconds * 1000;
+  const eventID = crypto.randomUUID();
+  const eventType = automatic ? "capture.skip_once_automatically_applied" : "capture.skip_once_applied";
   const result = await env.DB.batch([
     env.DB.prepare(
-      "UPDATE capture_targets SET next_due_at = ? WHERE capture_id = ? AND next_due_at = ? " +
+      "UPDATE capture_targets SET next_due_at = ? WHERE capture_id = ? AND enabled = 1 AND schedule_reviewed_at IS NOT NULL " +
+      "AND next_due_at = ? AND capture_interval_seconds = ? AND current_sha256 = ? AND current_size = ? AND last_success_at = ? " +
+      "AND failure_count = 0 AND last_error IS NULL " +
+      "AND EXISTS (SELECT 1 FROM playlist_capture_items p JOIN active_playlist a " +
+      "ON a.playlist_id = p.playlist_id AND a.revision = p.revision WHERE p.capture_id = capture_targets.capture_id) " +
+      "AND (SELECT COUNT(*) FROM (SELECT sha256 FROM capture_history WHERE capture_id = capture_targets.capture_id " +
+      "ORDER BY captured_at DESC LIMIT 3) recent WHERE recent.sha256 = capture_targets.current_sha256) = 3 " +
+      "AND EXISTS (SELECT 1 FROM capture_skip_approvals a WHERE a.capture_id = capture_targets.capture_id AND a.due_at = ? AND a.actor_id = ?) " +
+      "AND (? = 0 OR EXISTS (SELECT 1 FROM capture_decisions d WHERE d.capture_id = capture_targets.capture_id " +
+      "AND d.due_at = ? AND d.action = 'defer_once' AND d.execution_status = 'pending' AND d.action_next_due_at = ?)) " +
       "AND NOT EXISTS (SELECT 1 FROM capture_jobs j WHERE j.capture_id = capture_targets.capture_id AND j.status IN ('queued', 'running'))",
-    ).bind(nextDueAt, target.capture_id, approval.due_at),
+    ).bind(nextDueAt, target.capture_id, approval.due_at, targetRow.capture_interval_seconds,
+      targetRow.current_sha256, targetRow.current_size, targetRow.last_success_at, approval.due_at, approval.actor_id,
+      automatic ? 1 : 0, approval.due_at, nextDueAt),
     env.DB.prepare(
       "INSERT INTO audit_events (event_id, actor_id, event_type, subject_type, subject_id, occurred_at, metadata_json) " +
-      "SELECT ?, actor_id, 'capture.skip_once_applied', 'capture', capture_id, ?, ? FROM capture_skip_approvals " +
+      "SELECT ?, actor_id, ?, 'capture', capture_id, ?, ? FROM capture_skip_approvals " +
       "WHERE capture_id = ? AND due_at = ? AND changes() > 0",
-    ).bind(crypto.randomUUID(), now, JSON.stringify({ due_at: approval.due_at, next_due_at: nextDueAt }), target.capture_id, approval.due_at),
+    ).bind(eventID, eventType, now,
+      JSON.stringify({ due_at: approval.due_at, next_due_at: nextDueAt, configured_interval_changed: false }),
+      target.capture_id, approval.due_at),
+    env.DB.prepare(
+      "UPDATE capture_decisions SET execution_status = 'applied', executed_at = ?, " +
+      "execution_reason = 'One due screenshot opportunity was skipped; the configured interval is unchanged.' " +
+      "WHERE capture_id = ? AND due_at = ? AND execution_status = 'pending' AND ? = 1 " +
+      "AND EXISTS (SELECT 1 FROM audit_events WHERE event_id = ?)",
+    ).bind(now, target.capture_id, approval.due_at, automatic ? 1 : 0, eventID),
+    env.DB.prepare(
+      "UPDATE capture_decisions SET execution_status = 'cancelled', executed_at = ?, " +
+      "execution_reason = 'The schedule changed before the one-time skip could be applied.' " +
+      "WHERE capture_id = ? AND due_at = ? AND execution_status = 'pending' AND ? = 1 " +
+      "AND NOT EXISTS (SELECT 1 FROM audit_events WHERE event_id = ?)",
+    ).bind(now, target.capture_id, approval.due_at, automatic ? 1 : 0, eventID),
     env.DB.prepare("DELETE FROM capture_skip_approvals WHERE capture_id = ? AND due_at = ?")
       .bind(target.capture_id, approval.due_at),
   ]);
   return result[0]?.meta?.changes === 1;
+}
+
+async function discardCaptureSkipApproval(
+  captureID: string,
+  approval: { due_at: number; actor_id: string },
+  env: Pick<CaptureEnv, "DB">,
+  now: number,
+  reason: string,
+) {
+  const automatic = approval.actor_id === CAPTURE_AUTOMATION_ACTOR;
+  const eventID = crypto.randomUUID();
+  await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE capture_decisions SET execution_status = 'cancelled', executed_at = ?, execution_reason = ? " +
+      "WHERE capture_id = ? AND due_at = ? AND execution_status = 'pending' AND ? = 1",
+    ).bind(now, reason, captureID, approval.due_at, automatic ? 1 : 0),
+    env.DB.prepare(
+      "INSERT INTO audit_events (event_id, actor_id, event_type, subject_type, subject_id, occurred_at, metadata_json) " +
+      "SELECT ?, ?, 'capture.skip_once_automatically_cancelled', 'capture', ?, ?, ? WHERE changes() > 0",
+    ).bind(eventID, CAPTURE_AUTOMATION_ACTOR, captureID, now,
+      JSON.stringify({ due_at: approval.due_at, reason })),
+    env.DB.prepare("DELETE FROM capture_skip_approvals WHERE capture_id = ? AND due_at = ?")
+      .bind(captureID, approval.due_at),
+  ]);
+}
+
+export async function cleanupStaleAutomaticCaptureSkips(env: Pick<CaptureEnv, "DB">, now: number) {
+  const approvals = await env.DB.prepare(
+    "SELECT a.capture_id, a.due_at, a.actor_id FROM capture_skip_approvals a " +
+    "LEFT JOIN capture_targets t ON t.capture_id = a.capture_id " +
+    "WHERE a.actor_id = ? AND (a.expires_at < ? OR t.capture_id IS NULL OR t.enabled != 1 OR t.next_due_at != a.due_at OR " +
+    "NOT EXISTS (SELECT 1 FROM playlist_capture_items p JOIN active_playlist active " +
+    "ON active.playlist_id = p.playlist_id AND active.revision = p.revision WHERE p.capture_id = a.capture_id))",
+  ).bind(CAPTURE_AUTOMATION_ACTOR, now).all<{ capture_id: string; due_at: number; actor_id: string }>();
+  for (const approval of approvals.results ?? []) {
+    await discardCaptureSkipApproval(approval.capture_id, approval, env, now,
+      "The target is no longer due in the active playlist, or its automatic skip approval expired.");
+  }
 }
 
 export async function handleCaptureQueue(batch: MessageBatch<{ job_id?: unknown }>, env: CaptureEnv, now = Date.now()) {
@@ -450,11 +541,12 @@ async function runBrowserCaptureAttempt(
     result = await captureScreenshot(job, env);
   } catch (caught) {
     const error = captureFailureDetails(caught);
-    const usedMs = Number.isSafeInteger(error.browserMs) && error.browserMs > 0
+    const headerMeasured = error.browserMsHeaderStatus === "present";
+    const usedMs = headerMeasured && Number.isSafeInteger(error.browserMs) && error.browserMs >= 0
       ? error.browserMs
       : error.browserStarted ? reserveMs : 0;
     if (usedMs) await addBrowserUsage(env, usedMs, now, job.job_id,
-      error.browserMs > 0 ? "response_header" : "reserve");
+      headerMeasured ? "response_header" : "reserve");
     if (error.browserStarted) {
       await recordCaptureDurationSample(env, {
         jobID: job.job_id,
@@ -462,7 +554,8 @@ async function runBrowserCaptureAttempt(
         attempt,
         sampledAt: now,
         browserMs: usedMs,
-        browserMsSource: error.browserMs > 0 ? "response_header" : "reserve",
+        browserMsSource: headerMeasured ? "response_header" : "reserve",
+        browserMsHeaderStatus: error.browserMsHeaderStatus,
         reserveMs,
         browserRunElapsedMs: error.browserRunElapsedMs,
         captureElapsedMs: elapsedSince(captureStartedAt),
@@ -490,10 +583,11 @@ async function recordBrowserCaptureSuccess(
   captureStartedAt: number,
 ) {
   const capturedAt = Math.max(now, result.captured_at);
-  const usedMs = result.browserMs > 0
+  const browserMsMeasured = result.browserMsHeaderStatus === "present";
+  const usedMs = browserMsMeasured
     ? result.browserMs
     : reserveMs;
-  const browserMsSource = result.browserMs > 0 ? "response_header" : "reserve";
+  const browserMsSource = browserMsMeasured ? "response_header" : "reserve";
   if (usedMs) await addBrowserUsage(env, usedMs, capturedAt, job.job_id,
     browserMsSource);
   const validatorHeadersUsable = !["disabled", "unavailable"].includes(validator.outcome);
@@ -503,7 +597,7 @@ async function recordBrowserCaptureSuccess(
     markAssetLiveStatement(env.DB, result.sha256, result.size, capturedAt),
     env.DB.prepare(
       "INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).bind(job.capture_id, job.job_id, result.sha256, result.size, capturedAt, usedMs, result.browserMs > 0 ? "response_header" : "reserve"),
+    ).bind(job.capture_id, job.job_id, result.sha256, result.size, capturedAt, usedMs, browserMsSource),
     captureDurationSampleStatement(env.DB, {
       jobID: job.job_id,
       captureID: job.capture_id,
@@ -511,6 +605,7 @@ async function recordBrowserCaptureSuccess(
       sampledAt: capturedAt,
       browserMs: usedMs,
       browserMsSource,
+      browserMsHeaderStatus: result.browserMsHeaderStatus,
       reserveMs,
       browserRunElapsedMs: result.browserRunElapsedMs,
       captureElapsedMs: elapsedSince(captureStartedAt),
@@ -785,9 +880,12 @@ async function completeUnchangedCapture(env: CaptureEnv, job: CaptureJob, valida
 
 function decisionObservationStatement(db: D1Database, job: JobDecision, outcome: string, now: number) {
   return db.prepare(
-    "UPDATE capture_decisions SET observed_at = ?, observed_result = ?, observed_delay_ms = ? " +
-    "WHERE capture_id = ? AND due_at = ? AND observed_result IS NULL",
-  ).bind(now, outcome, Math.max(0, now - (job.scheduled_due_at ?? now)), job.capture_id, job.scheduled_due_at);
+    "UPDATE capture_decisions SET observed_at = ?, observed_result = ?, " +
+    "observed_delay_ms = MAX(0, ? - CASE WHEN execution_status = 'applied' AND action_next_due_at = ? " +
+    "THEN action_next_due_at ELSE due_at END) " +
+    "WHERE capture_id = ? AND observed_result IS NULL AND (due_at = ? OR " +
+    "(execution_status = 'applied' AND action_next_due_at = ?))",
+  ).bind(now, outcome, now, job.scheduled_due_at, job.capture_id, job.scheduled_due_at, job.scheduled_due_at);
 }
 
 async function captureDeferral(env: CaptureEnv, now: number) {
@@ -929,6 +1027,8 @@ function captureFailureDetails(error: unknown): CaptureFailureDetails {
   const details = error !== null && typeof error === "object" ? error as Record<string, unknown> : {};
   return { message: typeof details.message === "string" ? details.message : undefined,
     browserMs: typeof details.browserMs === "number" ? details.browserMs : 0,
+    browserMsHeaderStatus: details.browserMsHeaderStatus === "present" || details.browserMsHeaderStatus === "missing" ||
+      details.browserMsHeaderStatus === "invalid" ? details.browserMsHeaderStatus : "unavailable",
     browserRunElapsedMs: typeof details.browserRunElapsedMs === "number" ? details.browserRunElapsedMs : 0,
     browserStarted: details.browserStarted === true, retryable: details.retryable === true };
 }
@@ -940,6 +1040,7 @@ type CaptureDurationSample = {
   sampledAt: number;
   browserMs: number;
   browserMsSource: "response_header" | "reserve" | "unknown";
+  browserMsHeaderStatus: BrowserUsageHeaderStatus | "legacy_unknown";
   reserveMs: number;
   browserRunElapsedMs: number;
   captureElapsedMs: number;
@@ -951,8 +1052,8 @@ type CaptureDurationSample = {
 function captureDurationSampleStatement(db: D1Database, sample: CaptureDurationSample) {
   return db.prepare(
     "INSERT INTO capture_duration_samples (sample_id, capture_id, job_id, attempt, sampled_at, browser_ms, " +
-    "browser_ms_source, reserve_ms, browser_run_elapsed_ms, capture_elapsed_ms, outcome, readiness_mode, readiness_selector) " +
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "browser_ms_source, reserve_ms, browser_run_elapsed_ms, capture_elapsed_ms, outcome, readiness_mode, readiness_selector, browser_ms_header_status) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).bind(
     `${sample.jobID}:${sample.attempt}`,
     sample.captureID,
@@ -967,6 +1068,7 @@ function captureDurationSampleStatement(db: D1Database, sample: CaptureDurationS
     sample.outcome,
     sample.readinessMode,
     sample.readinessSelector,
+    sample.browserMsHeaderStatus,
   );
 }
 

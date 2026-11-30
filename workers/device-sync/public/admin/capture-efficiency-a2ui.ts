@@ -1,4 +1,11 @@
 import type { CaptureDurationSummary } from "../../src/capture-duration.ts";
+import type {
+  CaptureIntelligenceDecisionSummary,
+  CaptureQualityReasonSummary,
+  CaptureReadinessOutcomeSummary,
+  CaptureRuntimeSourceSummary,
+  PlaylistReadinessAssessmentSummary,
+} from "../../src/capture-intelligence-evaluation.ts";
 import { formatRunTime } from "./capture-presentation.ts";
 import {
   a2uiColumn,
@@ -30,6 +37,14 @@ export interface CaptureEfficiencyA2uiSummary {
     jev_candidate_unobserved?: number | null;
     jev_candidate_quality_reviews?: CountSummary;
     screenshot_quality_reviews?: CountSummary;
+    capture_intelligence?: {
+      mode?: "automatic" | "shadow" | "disabled";
+      decisions?: Partial<CaptureIntelligenceDecisionSummary>;
+      quality_reasons?: Partial<CaptureQualityReasonSummary>;
+      runtime_sources?: Partial<CaptureRuntimeSourceSummary>;
+      readiness_outcomes?: Partial<CaptureReadinessOutcomeSummary>;
+      playlist_readiness_assessments?: Partial<PlaylistReadinessAssessmentSummary>;
+    };
   };
 }
 
@@ -57,6 +72,20 @@ function buildMetrics(targets: readonly CaptureEfficiencyA2uiTarget[], summary: 
   const browserRun = recent.browser_run_ms ?? {};
   const candidateReviews = recent.jev_candidate_quality_reviews ?? {};
   const screenshotReviews = recent.screenshot_quality_reviews ?? {};
+  const intelligence = recent.capture_intelligence ?? {};
+  const mode = intelligence.mode ?? "disabled";
+  const decisions = intelligence.decisions ?? {};
+  const skipSuggestions = decisions.skip_suggestions ?? {} as CaptureIntelligenceDecisionSummary["skip_suggestions"];
+  const automaticActions = decisions.automatic_schedule_actions ?? { pending: 0, applied: 0, cancelled: 0 };
+  const runtimeSources = intelligence.runtime_sources ?? {} as CaptureRuntimeSourceSummary;
+  const headerStatus = runtimeSources.browser_ms_header_status ?? {} as CaptureRuntimeSourceSummary["browser_ms_header_status"];
+  const readinessOutcomes = intelligence.readiness_outcomes ?? {} as CaptureReadinessOutcomeSummary;
+  const qualityReasons = intelligence.quality_reasons?.incomplete ?? {} as CaptureQualityReasonSummary["incomplete"];
+  const playlistReadiness = intelligence.playlist_readiness_assessments ?? {} as PlaylistReadinessAssessmentSummary;
+  const readinessStatus = playlistReadiness.deterministic_status ?? { ready: 0, review: 0, blocked: 0 };
+  const readinessModels = (playlistReadiness.model_versions ?? [])
+    .map((item) => `${item.model}: ${count(item.assessments)}`)
+    .join(" · ");
   const reviewedTotal = candidateReviews.total == null
     ? count(candidateReviews.complete) + count(candidateReviews.incomplete) + count(candidateReviews.uncertain)
     : count(candidateReviews.total);
@@ -69,17 +98,20 @@ function buildMetrics(targets: readonly CaptureEfficiencyA2uiTarget[], summary: 
     else counts.insufficient += 1;
     return counts;
   }, { overestimate: 0, underestimate: 0, insufficient: 0, notFlagged: 0 });
+  const policySummary = (decisions.policy_versions ?? [])
+    .map((item) => `${item.version}: ${count(item.assessments)}`)
+    .join(" · ") || "No policy version recorded";
 
   return [
     {
       label: "Browser Run time sources",
       value: `Measured ${formatRunTime(browserRun.response_header)} · reserve-estimated ${formatRunTime(browserRun.reserve)}`,
-      detail: "Last 30 days. Measured and reserve-estimated time are reported separately.",
+      detail: `Last 30 days: ${count(runtimeSources.measured_samples)} of ${count(runtimeSources.total_samples)} attempts include measured usage (${Math.round((runtimeSources.measured_header_coverage ?? 0) * 100)}% header coverage). Header missing ${count(headerStatus.missing)} · invalid ${count(headerStatus.invalid)} · unavailable ${count(headerStatus.unavailable)} · older unclassified ${count(headerStatus.legacy_unknown)}. Reserve estimates are not treated as measurements.`,
     },
     {
       label: "JEV capture advice",
-      value: `${count(recent.jev_shadow_assessments)} assessments · ${count(recent.jev_candidate_deferrals)} skip suggestions`,
-      detail: `Changed ${count(recent.jev_candidate_changed)} · unchanged ${count(recent.jev_candidate_unchanged)} · validator-only ${count(recent.jev_candidate_validator_unchanged)} · failed ${count(recent.jev_candidate_failed)} · budget-deferred ${count(recent.jev_candidate_budget_deferred)} · unobserved ${count(recent.jev_candidate_unobserved)}. Schedule changes: none.`,
+      value: `${count(decisions.assessment_count ?? recent.jev_shadow_assessments)} assessments · ${count(skipSuggestions.total)} skip suggestions · ${count(skipSuggestions.confidence_qualified)} pass the confidence gate`,
+      detail: `Scheduled mode: ${mode}. Skip suggestions: ${count(skipSuggestions.unchanged)} unchanged · ${count(skipSuggestions.changed)} changed · ${count(skipSuggestions.failed)} failed · ${count(skipSuggestions.budget_deferred)} budget-deferred · ${count(skipSuggestions.validator_unchanged)} validator-only · ${count(skipSuggestions.unobserved)} unobserved. Automatic one-time skips: ${count(automaticActions.applied)} applied · ${count(automaticActions.pending)} pending · ${count(automaticActions.cancelled)} cancelled. Persistent intervals and reserves remain operator-controlled. Overall ${count(decisions.unobserved_count)} outcomes pending; ${count(decisions.mature_unobserved_count)} older than 48 hours. Policies: ${policySummary}.`,
     },
     {
       label: "Reviewed JEV suggestions",
@@ -91,18 +123,25 @@ function buildMetrics(targets: readonly CaptureEfficiencyA2uiTarget[], summary: 
     {
       label: "Screenshot quality reviews",
       value: `Complete ${count(screenshotReviews.complete)} · incomplete ${count(screenshotReviews.incomplete)} · uncertain ${count(screenshotReviews.uncertain)}`,
-      detail: "Human reviews recorded in the last 30 days.",
+      detail: `Human reviews in the last 30 days. Incomplete reasons: ${count(qualityReasons.loading)} loading · ${count(qualityReasons.missing_content)} missing content · ${count(qualityReasons.authentication)} access screen · ${count(qualityReasons.layout)} layout · ${count(qualityReasons.other)} other · ${count(qualityReasons.unspecified)} unspecified.`,
     },
     {
       label: "Reserve review cues",
       value: `${reserveReviewCounts.overestimate} possible overestimate · ${reserveReviewCounts.underestimate} possible underestimate`,
-      detail: `${reserveReviewCounts.insufficient} ${reserveReviewCounts.insufficient === 1 ? "site needs" : "sites need"} more measured data; ${reserveReviewCounts.notFlagged} ${reserveReviewCounts.notFlagged === 1 ? "site is" : "sites are"} not flagged. Cues do not change settings.`,
+      detail: `${reserveReviewCounts.insufficient} ${reserveReviewCounts.insufficient === 1 ? "site needs" : "sites need"} more measured data; ${reserveReviewCounts.notFlagged} ${reserveReviewCounts.notFlagged === 1 ? "site is" : "sites are"} not flagged. Selector waits failed ${count(readinessOutcomes.selector?.failed)}/${count(readinessOutcomes.selector?.attempts)} vs ${count(readinessOutcomes.domcontentloaded?.failed)}/${count(readinessOutcomes.domcontentloaded?.attempts)} default waits. Cues do not change settings.`,
+    },
+    {
+      label: "JEV playlist readiness",
+      value: `${count(playlistReadiness.assessment_count)} assessment${count(playlistReadiness.assessment_count) === 1 ? "" : "s"}`,
+      detail: count(playlistReadiness.assessment_count)
+        ? `Deterministic status at assessment: ${count(readinessStatus.ready)} ready · ${count(readinessStatus.review)} review · ${count(readinessStatus.blocked)} blocked. Models: ${readinessModels || "unreported"}. Advice is revision-bound and does not change activation checks.`
+        : "No JEV playlist-readiness assessments in the last 30 days. Run a revision-bound shadow assessment for context; deterministic checks still decide activation.",
     },
   ];
 }
 
 function buildComponents(metricCount: number): ManagementA2uiComponent[] {
-  const ids = ["runtime", "jev", "reviewedJev", "screenshotReviews", "reserve"];
+  const ids = ["runtime", "jev", "reviewedJev", "screenshotReviews", "reserve", "playlistReadiness"];
   const components: ManagementA2uiComponent[] = [
     a2uiColumn("root", ids.slice(0, metricCount).map((id) => `${id}Card`)),
   ];

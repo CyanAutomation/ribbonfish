@@ -25,7 +25,7 @@ export const captureAssessmentQuestions = Object.freeze({
   },
   recommendation: {
     type: "choice",
-    instructions: "Should the operator keep the next screenshot due, or consider skipping this single screenshot opportunity? Use recent content changes and freshness signals. Recommend skip_once only when multiple recent screenshots are unchanged, the current image is fresh, and there are no failures or active jobs. This is advisory and requires explicit human confirmation.",
+    instructions: "Should this single screenshot opportunity stay due, or can it be skipped once? Use recent content changes and freshness signals. Recommend skip_once only when multiple recent screenshots are unchanged, the current image is fresh, and there are no failures or active jobs. Scheduled background advice may be applied automatically only by a deterministic server policy when both answer confidence values are at least 0.8 and all due-time safeguards still pass. On-demand assessments remain advisory until an operator confirms them. Never recommend changing the persistent interval, Browser Run reserve, selectors, playlist activation, or future capture opportunities.",
     criteria: {
       capture_now: "Keep the scheduled capture; freshness, errors, or missing history argue against skipping",
       skip_once: "Consider skipping one screenshot opportunity; the current screenshot appears sufficiently fresh and signals show low risk",

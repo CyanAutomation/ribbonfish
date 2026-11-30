@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import {
   captureScreenshot,
+  parseBrowserUsageHeader,
   normalizeCaptureURL,
   validateCaptureTargetURL,
   validateCaptureSettings,
@@ -78,6 +79,14 @@ test("capture settings accept only the supported capture intervals and bounded v
   }
 });
 
+test("Browser Run usage header parsing distinguishes missing, malformed, and measured zero values", () => {
+  assert.deepEqual(parseBrowserUsageHeader("1234"), { milliseconds: 1234, status: "present" });
+  assert.deepEqual(parseBrowserUsageHeader("0"), { milliseconds: 0, status: "present" });
+  assert.deepEqual(parseBrowserUsageHeader(null), { milliseconds: 0, status: "missing" });
+  assert.deepEqual(parseBrowserUsageHeader("unknown"), { milliseconds: 0, status: "invalid" });
+  assert.deepEqual(parseBrowserUsageHeader("9007199254740992"), { milliseconds: 0, status: "invalid" });
+});
+
 test("browser capture validates its response and stores bytes through the shared asset path", async () => {
   const writes: { key: string; bytes: Uint8Array }[] = [];
   const env = {
@@ -114,6 +123,7 @@ test("browser capture validates its response and stores bytes through the shared
   assert.equal(result.captured_at >= startedAt && result.captured_at <= Date.now(), true,
     "capture time is recorded after Browser Run returned the screenshot");
   assert.equal(result.browserMs, 1234);
+  assert.equal(result.browserMsHeaderStatus, "present");
   assert.match(result.sha256, /^[a-f0-9]{64}$/);
   assert.equal(writes[0].key, `assets/${result.sha256}`);
   assert.deepEqual(writes[0].bytes, png);

@@ -1,6 +1,6 @@
 # Capture duration intelligence plan
 
-**As of:** 23 November 2026
+**As of:** 30 November 2026
 
 ## Assessment
 
@@ -18,11 +18,35 @@ The current configuration has no adjustable post-navigation delay: its generic b
 
 Before this work, the read-only `/admin/api/capture-forecast` and overview API exposed per-site averages and counts, but the forecast averaged successful history rows across measured, reserve-estimated, and older unknown sources. The overview exposed source totals only across the fleet. There was no API for individual duration samples. Screenshot history retains at most 10 successful capture records per target within a 30-day age window, and `capture_jobs` stores Browser Run time totals across retries rather than one row per attempt.
 
-JEV already has a pre-due shadow path. It evaluates up to three targets within five minutes of their due time, receives a bounded summary with a median of measured samples and recent screenshot hashes, and can suggest a one-time skip. It does not receive screenshot pixels or quality labels. Deterministic checks keep it advisory. The current production assessment has 46 assessments across 9 targets, one unobserved skip suggestion, and too few labelled outcomes to support automatic changes; see [jev-shadow-mode-assessment-2026-11-04.md](jev-shadow-mode-assessment-2026-11-04.md).
+JEV already has a pre-due assessment path. It receives a bounded summary of measured samples and recent screenshot hashes and can suggest a one-time skip. It does not receive screenshot pixels or quality labels. Earlier shadow-mode observations were too sparse and incomplete to estimate deferral quality; see [jev-shadow-mode-assessment-2026-11-04.md](jev-shadow-mode-assessment-2026-11-04.md).
 
 The 4 November JEV assessment figures above are a dated snapshot. The November 23 implementation adds an audited control for labeling recent screenshots as complete, incomplete, or uncertain, plus separate 30-day label counts. Those labels are not yet used as JEV input; enough reviewed examples must be collected first.
 
 The existing conditional ETag/Last-Modified check can reuse a valid cached screenshot and avoid Browser Run when the server confirms the resource is unchanged. This is useful only when those validators track all changes that affect the rendered page.
+
+### Evidence review — 30 November 2026
+
+The latest evidence review found that raw skip suggestions had not passed the
+server's confidence gate, and too few suggestions had complete outcomes to
+estimate deferral quality. Timing history lacked measured response-header
+coverage, so it could not calibrate Browser Run usage or support a reserve
+change. New per-attempt header status records whether future responses include
+a valid usage header, omit it, return an invalid value, or fail before a
+response is available; older rows remain marked `legacy_unknown`.
+
+Screenshot completeness labels and readiness outcomes were also sparse. The
+review control now records a reason for incomplete screenshots, such as
+loading, missing content, access screens, or layout problems. Existing
+observations do not compare equivalent target cohorts or establish that one
+readiness mode is safer.
+
+Capture Efficiency now reports raw JEV skip advice separately from the
+server-gated action, observed screenshot outcomes, mature unobserved decisions,
+policy versions, quality-review reasons, header-status coverage, and readiness
+outcomes. The daily forecast also preserves its aggregate estimate while
+showing the measured, reserve-estimated, and unclassified portions separately.
+The Browser Run Quick Actions documentation defines `X-Browser-Ms-Used` as the
+usage header; elapsed request time is deliberately not substituted for it.
 
 ## Design decisions
 
@@ -39,16 +63,24 @@ The existing conditional ETag/Last-Modified check can reuse a valid cached scree
 - Added `GET /admin/api/captures/{capture_id}/duration-samples`. It pages through per-attempt rows, clamps queries to 90-day retention, and returns source-separated p50/p90, sample coverage, reserve totals, failure and retry counts. Summary work is capped at 50,000 rows.
 - Added one sample for each attempt that started Browser Run, including failed attempts. Rows record measured versus reserve-estimated usage, reserve snapshot, attempt number, elapsed Browser Run and capture operation time, result, readiness mode, and the exact configured selector. Validator hits and budget deferrals do not create a Browser Run attempt row. JEV receives the readiness mode but not the selector text.
 - Added a trailing-30-day per-site summary to the overview API and Capture Efficiency page. It separates measured p50/p90 and coverage from reserve estimates, reports failures/retries and readiness mode, and flags a possible reserve overestimate when p90 is at most half the configured reserve or a possible underestimate when p90 exceeds the reserve. Both cues require at least 20 measured attempts and 80% measured-header coverage.
-- Extended the existing pre-due JEV shadow assessment with the latest 500 duration attempts from the trailing 30-day review window. It can recommend `review_overestimate` or `review_underestimate`; the server returns a review suggestion only when it matches the deterministic evidence direction and JEV confidence is at least 0.8. It cannot change reserve, readiness settings, screenshot scheduling, or queue behavior.
+- Extended the existing pre-due JEV assessment with the latest 500 duration attempts from the trailing 30-day review window. It can recommend `review_overestimate` or `review_underestimate`; the server returns a review suggestion only when it matches the deterministic evidence direction and JEV confidence is at least 0.8. This reserve-review cue cannot change reserve, readiness settings, screenshot scheduling, or queue behavior; screenshot advice uses the separately gated one-time skip policy.
 - Added migration `0015_capture_duration_samples.sql`; apply it before deploying the Worker and management assets.
 
-The existing daily forecast still uses its successful-history average, which can include legacy and reserve-estimated rows. The new per-site duration section and API expose the source mix for analysis; splitting the forecast projection by source remains follow-up work.
+The daily forecast's compatible aggregate still includes each successful-history row, including legacy values. Its added per-site and fleet projections now show how much of that estimate comes from response-header measurements, reserve estimates, and unclassified history, so unknown values remain visible instead of being presented as measured.
 
 ### Implemented 23 November 2026
 
 - Added a reusable A2UI component builder set and a shared bounded catalog for the fleet summary, capture workbench, playlist-readiness, and Capture Efficiency evidence summary surfaces. The fleet and Capture Efficiency views share the metric-card builder; the playlist-readiness assessment action is bound to the current playlist revision.
 - Added an accessible screenshot completeness review control to recent browser screenshots. Labels are stored against the retained capture and job, with reviewer, time, and audit history. Capture Efficiency reports label counts and correlates reviewed screenshots to a JEV skip suggestion only when the completed screenshot job matches that suggestion's scheduled due time. Validator-only results, failures, budget deferrals, and unmatched screenshots are excluded.
 - The review controls and correlation summary collect evidence only. Labels are not yet sent to JEV, and they do not establish a reviewed set for any candidate readiness policy or enable JEV page-readiness recommendations.
+
+### Implemented 30 November 2026
+
+- Added a pure evaluation primitive for JEV decision cohorts, maturity, confidence gates, structured incomplete-review reasons, runtime-header status, screenshot readiness outcomes, and playlist-readiness assessment cohorts. The overview API exposes bounded summaries by policy/model and evidence type; the admin UI presents them as reusable metric cards and table rows.
+- Added `policy_version` to each claimed background decision, and records response-header status as present, missing, invalid, unavailable, or legacy unknown. A zero-millisecond header value counts as measured rather than falling back to the reserve.
+- Extended screenshot reviews with a structured reason for incomplete results. The API remains compatible with older label-only review requests.
+- Split the daily forecast into measured, reserve-estimated, and unclassified source projections while retaining the existing aggregate response fields. New targets use the active-site source mix; unknown historical values remain visible as unclassified.
+- Added migration `0024_capture_intelligence_evaluation.sql`; apply it before deploying these APIs and admin assets.
 
 ### 1. Add queryable duration evidence
 
@@ -61,7 +93,7 @@ The existing daily forecast still uses its successful-history average, which can
 
 - [x] Show source-separated per-target p50/p90, sample counts, header coverage, failure/retry counts, readiness mode, and configured reserve.
 - [x] Add possible-overestimate and possible-underestimate review cues; each requires 20 measured samples and 80% measured-header coverage. Cues do not change the reserve and do not infer measured runtime for headerless attempts.
-- [ ] Split the daily forecast projection into measured and reserve-estimated source totals.
+- [x] Split the daily forecast projection into measured, reserve-estimated, and unclassified source totals.
 
 ### 3. Calibrate readiness settings with reviewed captures
 
@@ -75,15 +107,15 @@ The existing daily forecast still uses its successful-history average, which can
 ### 4. Extend JEV pre-capture advice, then add readiness recommendations
 
 - [x] Extend the pre-due JEV schema with an advisory to keep the current reserve or request direction-specific operator review. Include measured timing distribution, source coverage, attempt failures/retries, and readiness mode; omit URLs, selectors, and screenshot pixels.
-- [x] Save the advisory with the existing due-time shadow decision; low confidence, insufficient evidence, or provider failure leaves settings and schedule unchanged.
+- [x] Save background JEV advice with the due-time decision. In automatic mode, only a high-confidence, low-risk one-time skip can advance the due time, after deterministic checks both before staging and at the due time; low confidence, insufficient evidence, provider failure, or changed safeguards keep the normal capture scheduled.
 - [ ] Collect enough reviewed screenshot completeness outcomes before adding those labels to JEV input or asking it to advise page-readiness policy. The label storage and counters are implemented; outcome collection is still pending.
 - [ ] Only compare recommendations with completed, content-verified or human-reviewed outcomes; validator-only skips, budget deferrals, and failures do not verify screenshot quality.
 
-### 5. Enable bounded canary tuning, then automation
+### 5. Enable bounded one-time actions; defer persistent schedule tuning
 
-- After the API and page expose enough evidence, allow an administrator to apply one recommended policy to one target as a reversible canary.
-- Compare browser-time distributions and reviewed quality outcomes before and after the canary. Require a meaningful duration improvement with no increase in incomplete captures, failures, or stale screenshots.
-- Enable automatic per-target policy changes only after representative shadow and canary evidence meets documented thresholds. Apply one bounded change at a time, use a cooldown, audit it, and roll back to the last known-good policy on quality or reliability regression.
+- [x] Enable an automatic one-time skip for a single due opportunity when both JEV confidences are at least 0.8, risk is at most 0.5, and stable recent screenshot hashes, image freshness, asset presence, no failures, no active jobs, and active playlist membership all pass.
+- [x] Recheck those conditions immediately before the due capture, persist pending/applied/cancelled execution state, audit each action, and keep `CAPTURE_ANALYSIS_MODE=shadow` as a rollback mode.
+- Keep persistent per-target interval or reserve changes disabled until repeated automatic skips have representative, content-reviewed outcomes. The available sample had too few eligible suggestions and measured timing observations to support broad tuning.
 - Keep global reserve changes separate. Adjust the reserve only from measured coverage and budget-overrun analysis because it affects preflight deferrals and accounting for every target; JEV should not tune it directly.
 
 ## Acceptance criteria

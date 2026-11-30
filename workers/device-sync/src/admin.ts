@@ -30,6 +30,8 @@ import { normalizeCaptureSelector, validateCaptureSettings, validateCaptureTarge
 import { CaptureTargetNotAllowedError, dispatchDueCaptures, enqueueCapture } from "./capture-workflow.ts";
 import { AssetDeletionInProgressError, markAssetLiveStatement } from "./asset-registry.ts";
 import { callJevDecision, JEVRequestError, validateAnswers } from "./jev.ts";
+import { CAPTURE_SKIP_APPROVAL_GRACE_MS } from "./capture-skip-policy.ts";
+import { CAPTURE_DECISION_POLICY_VERSION } from "./capture-intelligence.ts";
 import { summarizeCaptureDurations } from "./capture-duration.ts";
 import type { CaptureDurationSampleSummaryInput } from "./capture-duration.ts";
 import {
@@ -167,7 +169,7 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
     case "/admin/api/capture-decisions":
       return await withAdminMethod(request, "GET", async () => {
         const rows = await env.DB.prepare(
-          "SELECT d.capture_id, d.due_at, d.assessed_at, d.action, d.reason, d.observed_at, d.observed_result, d.observed_delay_ms, d.state_json, d.decision_json FROM capture_decisions d " +
+          "SELECT d.capture_id, d.due_at, d.assessed_at, d.action, d.reason, d.policy_version, d.execution_status, d.action_next_due_at, d.executed_at, d.execution_reason, d.observed_at, d.observed_result, d.observed_delay_ms, d.state_json, d.decision_json FROM capture_decisions d " +
           "JOIN capture_targets t ON t.capture_id = d.capture_id " +
           "WHERE t.enabled = 1 AND d.action != 'pending' AND d.due_at = (SELECT MAX(d2.due_at) FROM capture_decisions d2 WHERE d2.capture_id = d.capture_id AND d2.action != 'pending') " +
           "LIMIT 1000",
@@ -197,6 +199,7 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
           questions: captureAssessmentQuestions,
         });
         return jsonResponse({
+          policy_version: CAPTURE_DECISION_POLICY_VERSION,
           ...projectCaptureJevAnswers(decision.answers),
           duration_review: durationReviewRecommendation(decision.answers, target.duration_summary),
           skip_eligibility: captureSkipEligibility(target, Date.now()),
@@ -290,28 +293,34 @@ async function handleAdminCaptureRoutes({ request, url, env, actorID }: AdminRou
       const captureID = qualityReviewMatch[1]!.toLowerCase();
       const data = await readJSON(request);
       const qualities = ["complete", "incomplete", "uncertain"];
-      if (!hasExactKeys(data, ["job_id", "quality"]) || typeof data.job_id !== "string" ||
-        !UUID_PATTERN.test(data.job_id) || typeof data.quality !== "string" || !qualities.includes(data.quality)) {
-        throw new HTTPError(400, "request body must contain a valid job_id and screenshot quality label");
+      const reasons = ["loading", "missing_content", "authentication", "layout", "other"];
+      const validKeys = hasExactKeys(data, ["job_id", "quality"]) || hasExactKeys(data, ["job_id", "quality", "reason"]);
+      if (!validKeys || typeof data.job_id !== "string" || !UUID_PATTERN.test(data.job_id) ||
+        typeof data.quality !== "string" || !qualities.includes(data.quality) ||
+        (data.reason !== undefined && data.reason !== null &&
+          (typeof data.reason !== "string" || !reasons.includes(data.reason) || data.quality !== "incomplete"))) {
+        throw new HTTPError(400, "request body must contain a valid job_id and screenshot quality label, with an optional reason for incomplete screenshots");
       }
       const jobID = data.job_id.toLowerCase();
+      const reviewReason = typeof data.reason === "string" ? data.reason : null;
       const reviewedAt = Date.now();
       const results = await env.DB.batch([
         env.DB.prepare(
-          "INSERT INTO capture_quality_reviews (capture_id, job_id, quality, reviewer, reviewed_at) " +
-          "SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM capture_history h " +
+          "INSERT INTO capture_quality_reviews (capture_id, job_id, quality, reviewer, reviewed_at, reason) " +
+          "SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM capture_history h " +
           "JOIN capture_targets t ON t.capture_id = h.capture_id " +
           "WHERE h.capture_id = ? AND h.job_id = ? AND t.capture_type = 'browser-screenshot') " +
           "ON CONFLICT(capture_id, job_id) DO UPDATE SET quality = excluded.quality, " +
-          "reviewer = excluded.reviewer, reviewed_at = excluded.reviewed_at",
-        ).bind(captureID, jobID, data.quality, actorID, reviewedAt, captureID, jobID),
+          "reviewer = excluded.reviewer, reviewed_at = excluded.reviewed_at, reason = excluded.reason",
+        ).bind(captureID, jobID, data.quality, actorID, reviewedAt, reviewReason, captureID, jobID),
         auditStatement(env, actorID, "capture.quality_reviewed", "capture", captureID, {
           job_id: jobID,
           quality: data.quality,
+          reason: reviewReason,
         }, { onlyWhenPreviousChanged: true }),
       ]);
       if (results[0]?.meta?.changes !== 1) throw new HTTPError(404, "that screenshot is no longer available for review");
-      return jsonResponse({ capture_id: captureID, job_id: jobID, quality: data.quality, reviewed_at: reviewedAt });
+      return jsonResponse({ capture_id: captureID, job_id: jobID, quality: data.quality, reason: reviewReason, reviewed_at: reviewedAt });
     });
   }
   const skipMatch = url.pathname.match(/^\/admin\/api\/captures\/([0-9a-f-]{36})\/skip-once$/i);
@@ -470,7 +479,6 @@ function projectCaptureJevAnswers(answers: unknown) {
   };
 }
 
-const CAPTURE_SKIP_APPROVAL_GRACE_MS = 5 * 60 * 1000;
 
 function captureSkipEligibility(target: CaptureSkipTarget, now: number) {
   let reason: string | null = null;

@@ -4,6 +4,13 @@ import { parseMetadata } from "./admin-metadata.ts";
 import { deriveDeviceHealth, type DeviceHealthReport } from "./device-health.ts";
 import { classifyReserveReview } from "./capture-duration.ts";
 import { summarizeCaptureHistory } from "./capture-workbench.ts";
+import {
+  summarizeCaptureIntelligenceDecisions,
+  summarizeCaptureQualityReasons,
+  summarizeCaptureReadinessOutcomes,
+  summarizeCaptureRuntimeSources,
+  summarizePlaylistReadinessAssessments,
+} from "./capture-intelligence-evaluation.ts";
 import { readPlaylistContent } from "./playlist-revision.ts";
 import {
   calculateDailyCaptureForecast,
@@ -66,7 +73,7 @@ function finiteNonNegativeOrNull(value: unknown): number | null {
 export async function readOverview(env: WorkerEnvironment) {
   const now = Date.now();
   const windowStart = now - 30 * 24 * 60 * 60 * 1000;
-  const [devices, playlists, active, audit, captureTargets, captureRuntimeAverages, integrityIssues, captureJobs, captureChangeHistory, captureHistory, captureDurationSummaries, captureUsage, captureDecisions, captureQualityReviews, jevCandidateQualityReviews] = await Promise.all([
+  const [devices, playlists, active, audit, captureTargets, captureRuntimeAverages, integrityIssues, captureJobs, captureChangeHistory, captureHistory, captureDurationSummaries, captureUsage, captureDecisions, captureQualityReviews, jevCandidateQualityReviews, captureDecisionEvidenceRows, captureQualityReasonRows, captureReadinessOutcomeRows, playlistReadinessAssessmentRows] = await Promise.all([
     env.DB.prepare(
       "SELECT d.device_id, d.enabled, d.created_at, " +
       "CASE WHEN d.public_key IS NULL THEN 'token' ELSE 'key' END AS auth_type, " +
@@ -104,7 +111,10 @@ export async function readOverview(env: WorkerEnvironment) {
       "WHERE t.enabled = 1 ORDER BY t.next_due_at, t.created_at LIMIT 1000",
     ).bind(now - 30 * 24 * 60 * 60 * 1000, now - 30 * 24 * 60 * 60 * 1000).all(),
     env.DB.prepare(
-      "SELECT capture_id, AVG(browser_ms) AS average_browser_ms, COUNT(*) AS sample_count " +
+      "SELECT capture_id, AVG(browser_ms) AS average_browser_ms, COUNT(*) AS sample_count, " +
+      "SUM(CASE WHEN browser_ms_source = 'response_header' THEN browser_ms ELSE 0 END) AS response_header_browser_ms_total, " +
+      "SUM(CASE WHEN browser_ms_source = 'reserve' THEN browser_ms ELSE 0 END) AS reserve_browser_ms_total, " +
+      "SUM(CASE WHEN browser_ms_source = 'unknown' THEN browser_ms ELSE 0 END) AS unknown_browser_ms_total " +
       "FROM capture_history WHERE captured_at >= ? GROUP BY capture_id",
     ).bind(windowStart).all(),
     env.DB.prepare(
@@ -128,8 +138,8 @@ export async function readOverview(env: WorkerEnvironment) {
       "FROM capture_jobs WHERE created_at >= ? AND capture_id IN (SELECT capture_id FROM capture_targets WHERE capture_type = 'browser-screenshot')",
     ).bind(windowStart).first(),
     env.DB.prepare(
-      "SELECT capture_id, job_id, captured_at, sha256, quality AS quality_review FROM (" +
-      "SELECT h.capture_id, h.job_id, h.captured_at, h.sha256, r.quality, " +
+      "SELECT capture_id, job_id, captured_at, sha256, quality AS quality_review, reason AS quality_review_reason FROM (" +
+      "SELECT h.capture_id, h.job_id, h.captured_at, h.sha256, r.quality, r.reason, " +
       "ROW_NUMBER() OVER (PARTITION BY h.capture_id ORDER BY h.captured_at DESC) AS recent_rank " +
       "FROM capture_history h LEFT JOIN capture_quality_reviews r ON r.capture_id = h.capture_id AND r.job_id = h.job_id" +
       ") WHERE recent_rank <= 10 ORDER BY capture_id, captured_at DESC",
@@ -181,7 +191,10 @@ export async function readOverview(env: WorkerEnvironment) {
       "SUM(CASE WHEN action = 'defer_once' AND observed_result = 'budget_deferred' THEN 1 ELSE 0 END) AS candidate_budget_deferred, " +
       "SUM(CASE WHEN action = 'defer_once' AND observed_result IS NULL THEN 1 ELSE 0 END) AS candidate_unobserved, " +
       "SUM(CASE WHEN action = 'defer_once' AND (observed_result IN ('validator_unchanged', 'failed', 'budget_deferred') OR observed_result IS NULL) THEN 1 ELSE 0 END) AS candidate_unverified, " +
-      "SUM(CASE WHEN action = 'error' THEN 1 ELSE 0 END) AS errors " +
+      "SUM(CASE WHEN action = 'error' THEN 1 ELSE 0 END) AS errors, " +
+      "SUM(CASE WHEN execution_status = 'pending' THEN 1 ELSE 0 END) AS automatic_actions_pending, " +
+      "SUM(CASE WHEN execution_status = 'applied' THEN 1 ELSE 0 END) AS automatic_actions_applied, " +
+      "SUM(CASE WHEN execution_status = 'cancelled' THEN 1 ELSE 0 END) AS automatic_actions_cancelled " +
       "FROM capture_decisions WHERE assessed_at >= ? AND action != 'pending'",
     ).bind(windowStart).first(),
     env.DB.prepare(
@@ -202,8 +215,23 @@ export async function readOverview(env: WorkerEnvironment) {
       "JOIN capture_decisions d ON d.capture_id = j.capture_id AND d.due_at = j.scheduled_due_at " +
       "WHERE r.reviewed_at >= ? AND d.assessed_at >= ? " +
       "AND j.status = 'succeeded' AND j.result_kind = 'screenshot' " +
-      "AND d.action = 'defer_once'",
+      "AND json_extract(d.decision_json, '$.answers.recommendation.choice') = 'skip_once'",
     ).bind(windowStart, windowStart).first(),
+    env.DB.prepare(
+      "SELECT action, assessed_at, observed_result, decision_json, model, policy_version, execution_status " +
+      "FROM capture_decisions WHERE assessed_at >= ? AND action != 'pending' ORDER BY assessed_at DESC LIMIT 5000",
+    ).bind(windowStart).all(),
+    env.DB.prepare(
+      "SELECT quality, reason, COUNT(*) AS count FROM capture_quality_reviews WHERE reviewed_at >= ? GROUP BY quality, reason",
+    ).bind(windowStart).all(),
+    env.DB.prepare(
+      "SELECT browser_ms_source, browser_ms_header_status, readiness_mode, outcome, COUNT(*) AS count FROM capture_duration_samples " +
+      "WHERE sampled_at >= ? GROUP BY browser_ms_source, browser_ms_header_status, readiness_mode, outcome",
+    ).bind(windowStart).all(),
+    env.DB.prepare(
+      "SELECT deterministic_status, model, COUNT(*) AS count FROM playlist_readiness_assessments " +
+      "WHERE assessed_at >= ? GROUP BY deterministic_status, model",
+    ).bind(windowStart).all(),
   ]);
 
   const missing = await readMissingActiveAssets(env, active, windowStart);
@@ -215,6 +243,14 @@ export async function readOverview(env: WorkerEnvironment) {
     captureChangeHistory.results ?? [], reserveMs, now,
   );
   const captureUsageSummary = buildCaptureUsageSummary(captureTargetSummaries.filter((target) => target.capture_type !== "api-dashboard"), captureUsage, budgetMs, now);
+  const captureIntelligence = {
+    mode: env.CAPTURE_ANALYSIS_MODE === "automatic" ? "automatic" : env.CAPTURE_ANALYSIS_MODE === "shadow" ? "shadow" : "disabled",
+    decisions: summarizeCaptureIntelligenceDecisions(captureDecisionEvidenceRows.results ?? [], now),
+    quality_reasons: summarizeCaptureQualityReasons(captureQualityReasonRows.results ?? []),
+    runtime_sources: summarizeCaptureRuntimeSources(captureReadinessOutcomeRows.results ?? []),
+    readiness_outcomes: summarizeCaptureReadinessOutcomes(captureReadinessOutcomeRows.results ?? []),
+    playlist_readiness_assessments: summarizePlaylistReadinessAssessments(playlistReadinessAssessmentRows.results ?? []),
+  };
   const activePlaylist = active && typeof active.playlist_id === "string" && typeof active.revision === "string"
     ? { ...active, effective_revision: (await readPlaylistContent(env, active.playlist_id, active.revision, now)).effective_revision }
     : active;
@@ -229,6 +265,7 @@ export async function readOverview(env: WorkerEnvironment) {
     capture_efficiency: summarizeOverviewCaptureEfficiency(
       captureTargetSummaries, captureUsage, budgetMs, now, captureJobs, captureHistory, captureDecisions,
       captureQualityReviews, jevCandidateQualityReviews,
+      captureIntelligence,
     ),
     asset_health: {
       missing,
@@ -288,6 +325,9 @@ function summarizeOverviewCaptureTargets(
       job_id: typeof row.job_id === "string" ? row.job_id : undefined,
       quality_review: row.quality_review === "complete" || row.quality_review === "incomplete" || row.quality_review === "uncertain"
         ? row.quality_review : null,
+      quality_review_reason: row.quality_review_reason === "loading" || row.quality_review_reason === "missing_content" ||
+        row.quality_review_reason === "authentication" || row.quality_review_reason === "layout" || row.quality_review_reason === "other"
+        ? row.quality_review_reason : null,
     })));
     const lastSuccessAt = finiteNonNegativeOrNull(target.last_success_at);
     return {
@@ -315,6 +355,11 @@ function summarizeOverviewCaptureTargets(
       average_browser_ms: target.capture_type !== "api-dashboard" && typeof runtime?.average_browser_ms === "number" && Number.isFinite(runtime.average_browser_ms)
         ? runtime.average_browser_ms : null,
       browser_ms_samples: Number(runtime?.sample_count ?? 0),
+      browser_ms_source_totals: {
+        response_header: finiteNonNegativeOrNull(runtime?.response_header_browser_ms_total) ?? 0,
+        reserve: finiteNonNegativeOrNull(runtime?.reserve_browser_ms_total) ?? 0,
+        unknown: finiteNonNegativeOrNull(runtime?.unknown_browser_ms_total) ?? 0,
+      },
       duration_summary: target.capture_type === "api-dashboard" ? null : summarizeDurationAggregate(duration, reserveMs),
     };
   });
@@ -330,6 +375,7 @@ function summarizeOverviewCaptureEfficiency(
   captureDecisions: SqlRow | null,
   captureQualityReviews: SqlRow | null,
   jevCandidateQualityReviews: SqlRow | null,
+  captureIntelligence: ReturnType<typeof buildCaptureIntelligenceSummary>,
 ) {
   const summary = buildCaptureUsageSummary(captureTargets.filter((target) => target.capture_type !== "api-dashboard"), captureUsage, budgetMs, now);
   return {
@@ -337,6 +383,7 @@ function summarizeOverviewCaptureEfficiency(
     forecast: summary.forecast,
     last_30_days: summarizeOverviewLast30Days(
       captureJobs, captureHistory, captureDecisions, captureQualityReviews, jevCandidateQualityReviews,
+      captureIntelligence,
     ),
   };
 }
@@ -351,6 +398,7 @@ function summarizeOverviewLast30Days(
   captureDecisions: SqlRow | null,
   captureQualityReviews: SqlRow | null,
   jevCandidateQualityReviews: SqlRow | null,
+  captureIntelligence: ReturnType<typeof buildCaptureIntelligenceSummary>,
 ) {
   return {
     successful_screenshots: overviewCount(captureJobs, "successful_screenshots"),
@@ -365,6 +413,9 @@ function summarizeOverviewLast30Days(
     jev_candidate_budget_deferred: overviewCount(captureDecisions, "candidate_budget_deferred"),
     jev_candidate_unobserved: overviewCount(captureDecisions, "candidate_unobserved"),
     jev_candidate_unverified: overviewCount(captureDecisions, "candidate_unverified"),
+    jev_automatic_actions_pending: overviewCount(captureDecisions, "automatic_actions_pending"),
+    jev_automatic_actions_applied: overviewCount(captureDecisions, "automatic_actions_applied"),
+    jev_automatic_actions_cancelled: overviewCount(captureDecisions, "automatic_actions_cancelled"),
     jev_errors: overviewCount(captureDecisions, "errors"),
     screenshot_quality_reviews: {
       complete: overviewCount(captureQualityReviews, "complete"),
@@ -377,6 +428,7 @@ function summarizeOverviewLast30Days(
       uncertain: overviewCount(jevCandidateQualityReviews, "uncertain"),
       total: overviewCount(jevCandidateQualityReviews, "total"),
     },
+    capture_intelligence: captureIntelligence,
     validator_outcomes: {
       disabled: overviewCount(captureJobs, "validator_disabled"),
       changed: overviewCount(captureJobs, "validator_changed"),
@@ -396,6 +448,16 @@ function summarizeOverviewLast30Days(
       unknown: overviewCount(captureHistory, "unknown"),
     },
   };
+}
+
+function buildCaptureIntelligenceSummary(input: {
+  decisions: ReturnType<typeof summarizeCaptureIntelligenceDecisions>;
+  quality_reasons: ReturnType<typeof summarizeCaptureQualityReasons>;
+  runtime_sources: ReturnType<typeof summarizeCaptureRuntimeSources>;
+  readiness_outcomes: ReturnType<typeof summarizeCaptureReadinessOutcomes>;
+  playlist_readiness_assessments: ReturnType<typeof summarizePlaylistReadinessAssessments>;
+}) {
+  return input;
 }
 
 function formatOverviewAuditEvent(event: SqlRow) {
@@ -420,7 +482,10 @@ export async function readCaptureForecast(env: WorkerEnvironment, now = Date.now
       "FROM capture_targets t WHERE t.enabled = 1 AND t.capture_type = 'browser-screenshot' ORDER BY t.next_due_at, t.created_at LIMIT 1000",
     ).all(),
     env.DB.prepare(
-      "SELECT capture_id, AVG(browser_ms) AS average_browser_ms, COUNT(*) AS sample_count " +
+      "SELECT capture_id, AVG(browser_ms) AS average_browser_ms, COUNT(*) AS sample_count, " +
+      "SUM(CASE WHEN browser_ms_source = 'response_header' THEN browser_ms ELSE 0 END) AS response_header_browser_ms_total, " +
+      "SUM(CASE WHEN browser_ms_source = 'reserve' THEN browser_ms ELSE 0 END) AS reserve_browser_ms_total, " +
+      "SUM(CASE WHEN browser_ms_source = 'unknown' THEN browser_ms ELSE 0 END) AS unknown_browser_ms_total " +
       "FROM capture_history WHERE captured_at >= ? GROUP BY capture_id",
     ).bind(windowStart).all(),
     env.DB.prepare("SELECT usage_day, browser_ms FROM capture_usage WHERE singleton = 1").first(),
@@ -439,6 +504,11 @@ export async function readCaptureForecast(env: WorkerEnvironment, now = Date.now
       average_browser_ms: typeof runtime?.average_browser_ms === "number" && Number.isFinite(runtime.average_browser_ms)
         ? runtime.average_browser_ms : null,
       browser_ms_samples: Number(runtime?.sample_count ?? 0),
+      browser_ms_source_totals: {
+        response_header: finiteNonNegativeOrNull(runtime?.response_header_browser_ms_total) ?? 0,
+        reserve: finiteNonNegativeOrNull(runtime?.reserve_browser_ms_total) ?? 0,
+        unknown: finiteNonNegativeOrNull(runtime?.unknown_browser_ms_total) ?? 0,
+      },
     };
   });
   const budgetValue = Number(env.DAILY_BROWSER_BUDGET_MS);
@@ -464,6 +534,7 @@ function buildCaptureUsageSummary(targets: SqlRow[], captureUsage: SqlRow | null
     schedule_reviewed: target.schedule_reviewed === true,
     average_browser_ms: target.average_browser_ms,
     browser_ms_samples: target.browser_ms_samples,
+    browser_ms_source_totals: target.browser_ms_source_totals,
   })), new Map(), {
     freePlanLimitMs: CLOUDFLARE_FREE_BROWSER_DAILY_LIMIT_MS,
     workerBudgetMs: budgetMs,

@@ -12,11 +12,13 @@ import {
 import type { PlaylistSyncState } from "../../src/playlist-sync-state.ts";
 
 export type ScreenshotQuality = "complete" | "incomplete" | "uncertain";
+export type ScreenshotQualityReason = "loading" | "missing_content" | "authentication" | "layout" | "other";
 
 export interface ScreenshotQualityReviewOptions {
   value?: ScreenshotQuality | null;
+  reason?: ScreenshotQualityReason | null;
   ownerDocument?: Document;
-  onSave(quality: ScreenshotQuality): void | Promise<void>;
+  onSave(quality: ScreenshotQuality, reason: ScreenshotQualityReason | null): void | Promise<void>;
 }
 
 let generatedQualityReviewID = 0;
@@ -49,13 +51,39 @@ export function createScreenshotQualityReview(options: ScreenshotQualityReviewOp
   if (options.value) select.value = options.value;
   label.append(select);
 
+  const reasonLabel = node("label", "Incomplete reason (optional)", "screenshot-quality-review__reason-label", ownerDocument);
+  const reasonSelect = node("select", undefined, "field-control screenshot-quality-review__reason", ownerDocument);
+  reasonSelect.setAttribute("aria-label", "Incomplete screenshot reason");
+  const noReason = node("option", "Choose a reason", undefined, ownerDocument);
+  noReason.value = "";
+  reasonSelect.append(noReason);
+  const reasons: Array<[ScreenshotQualityReason, string]> = [
+    ["loading", "Page still loading"],
+    ["missing_content", "Important content missing"],
+    ["authentication", "Login or access screen"],
+    ["layout", "Layout or clipping problem"],
+    ["other", "Other issue"],
+  ];
+  for (const [reason, text] of reasons) {
+    const option = node("option", text, undefined, ownerDocument);
+    option.value = reason;
+    reasonSelect.append(option);
+  }
+  if (options.reason) reasonSelect.value = options.reason;
+  reasonLabel.append(reasonSelect);
+  reasonLabel.hidden = select.value !== "incomplete";
+  select.addEventListener("change", () => {
+    reasonLabel.hidden = select.value !== "incomplete";
+    if (select.value !== "incomplete") reasonSelect.value = "";
+  });
+
   const save = button("Save review", "secondary", ownerDocument);
   const status = node("p", options.value ? `Latest screenshot reviewed as ${options.value}.` : "No completeness review recorded.",
     "screenshot-quality-review__status", ownerDocument);
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   save.addEventListener("click", () => { void submit(); });
-  fieldset.append(label, save, status);
+  fieldset.append(label, reasonLabel, save, status);
 
   async function submit() {
     const quality = select.value;
@@ -69,7 +97,9 @@ export function createScreenshotQualityReview(options: ScreenshotQualityReviewOp
     status.textContent = "Saving screenshot review…";
     status.setAttribute("role", "status");
     try {
-      await options.onSave(quality as ScreenshotQuality);
+      const reason = reasons.some(([value]) => value === reasonSelect.value)
+        ? reasonSelect.value as ScreenshotQualityReason : null;
+      await options.onSave(quality as ScreenshotQuality, quality === "incomplete" ? reason : null);
       status.textContent = `Review saved as ${quality}.`;
     } catch (error) {
       status.textContent = error instanceof Error ? error.message : "Screenshot review could not be saved.";

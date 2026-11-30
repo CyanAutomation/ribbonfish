@@ -80,22 +80,30 @@ test("Capture Efficiency keeps per-site timing details in a collapsed table and 
   assert.match(durationTable.textContent, /CSS selector/);
   assert.match(durationTable.textContent, /Possible reserve overestimate/);
 
-  assert.match(advanced.textContent, /Measured runtime comes from Browser Run response headers/);
+  assert.match(advanced.textContent, /Measured runtime comes from the X-Browser-Ms-Used response header documented for Browser Run Quick Actions/);
   assert.match(advanced.textContent, /reserve-estimated runtime uses the configured fallback/i);
   assert.match(advanced.textContent, /HTTP validator.*ETag or Last-Modified/i);
   assert.match(advanced.textContent, /p50 is the median; p90 is a duration/i);
-  assert.match(advanced.textContent, /JEV \(screenshot skip advice\) is an advisory/i);
+  assert.match(advanced.textContent, /High-confidence JEV advice can now skip one due screenshot/i);
   const recentTable = advanced.querySelector("[data-table='capture-outcomes']");
   assert.ok(recentTable);
   assert.match(recentTable.textContent, /Unchanged HTTP-validator checks.*2 checks/i);
   assert.match(recentTable.textContent, /8m 0s/);
   assert.match(recentTable.textContent, /2m 0s/);
-  assert.match(recentTable.textContent, /JEV advisory assessments4 assessments/);
+  assert.match(recentTable.textContent, /Scheduled JEV assessments4 assessments/);
+  assert.match(recentTable.textContent, /Automatic one-time skips applied by JEV0 skips/);
   assert.match(recentTable.textContent, /JEV suggestions with changed screenshots1 screenshot/);
   assert.match(recentTable.textContent, /Human-reviewed screenshots marked complete5 screenshots/);
   assert.match(recentTable.textContent, /Human-reviewed screenshots marked incomplete1 screenshot/);
   assert.match(recentTable.textContent, /Human-reviewed screenshots marked uncertain2 screenshots/);
   assert.match(recentTable.textContent, /JEV suggestions with reviewed screenshots marked complete1 screenshot/);
+  assert.match(recentTable.textContent, /JEV playlist-readiness assessments0 assessments · 0 ready results · 0 review results · 0 blocked results/);
+  const scheduleTable = advanced.querySelector("[data-table='schedule-estimates']");
+  assert.deepEqual([...scheduleTable.querySelectorAll("thead th")].map((cell) => cell.textContent), [
+    "Site", "Interval", "Captures per day", "Runtime per capture", "Estimated Browser Run time",
+    "Measured Browser Run time", "Reserve-estimated time", "Unclassified time",
+  ]);
+  assert.match(scheduleTable.textContent, /0m 0s per day0m 0s per day4m 12s per day/);
   assert.match(advanced.querySelector("[data-table='schedule-estimates']")?.textContent ?? "", /1 hour.*24\.0.*4m 12s per day/);
 });
 

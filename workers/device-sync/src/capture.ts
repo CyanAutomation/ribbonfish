@@ -14,9 +14,12 @@ interface CaptureErrorOptions {
   status?: number | null;
   browserMs?: number;
   browserRunElapsedMs?: number;
+  browserMsHeaderStatus?: BrowserUsageHeaderStatus;
   browserStarted?: boolean;
   cause?: unknown;
 }
+
+export type BrowserUsageHeaderStatus = "present" | "missing" | "invalid" | "unavailable";
 
 export interface CaptureTarget {
   url: string;
@@ -30,14 +33,17 @@ class CaptureError extends Error {
   status: number | null;
   browserMs: number;
   browserRunElapsedMs: number;
+  browserMsHeaderStatus: BrowserUsageHeaderStatus;
   browserStarted: boolean;
-  constructor(message: string, { retryable = false, status = null, browserMs = 0, browserRunElapsedMs = 0, browserStarted = false, cause }: CaptureErrorOptions = {}) {
+  constructor(message: string, { retryable = false, status = null, browserMs = 0, browserRunElapsedMs = 0,
+    browserMsHeaderStatus = "unavailable", browserStarted = false, cause }: CaptureErrorOptions = {}) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = "CaptureError";
     this.retryable = retryable;
     this.status = status;
     this.browserMs = browserMs;
     this.browserRunElapsedMs = browserRunElapsedMs;
+    this.browserMsHeaderStatus = browserMsHeaderStatus;
     this.browserStarted = browserStarted;
   }
 }
@@ -134,9 +140,18 @@ export async function captureScreenshot(target: CaptureTarget, env: Pick<Managem
     });
   }
 
-  let browserMs = 0;
-  try { browserMs = parseBrowserMilliseconds(response?.headers?.get?.("X-Browser-Ms-Used")); } catch {}
-  const completedRequest = { browserMs, browserStarted: true, browserRunElapsedMs: elapsedSince(browserRunStartedAt) };
+  let browserUsage: { milliseconds: number; status: BrowserUsageHeaderStatus } = { milliseconds: 0, status: "unavailable" };
+  try {
+    if (response?.headers && typeof response.headers.get === "function") {
+      browserUsage = parseBrowserUsageHeader(response.headers.get("X-Browser-Ms-Used"));
+    }
+  } catch {}
+  const completedRequest = {
+    browserMs: browserUsage.milliseconds,
+    browserMsHeaderStatus: browserUsage.status,
+    browserStarted: true,
+    browserRunElapsedMs: elapsedSince(browserRunStartedAt),
+  };
   if (!response || typeof response.ok !== "boolean" || typeof response.headers?.get !== "function") {
     throw new CaptureError("Browser Run returned an invalid response.", completedRequest);
   }
@@ -171,10 +186,13 @@ function elapsedSince(startedAt: number) {
   return Math.max(0, Math.round(performance.now() - startedAt));
 }
 
-function parseBrowserMilliseconds(value: string | null) {
-  if (!value || !/^\d+$/.test(value)) return 0;
+export function parseBrowserUsageHeader(value: string | null) {
+  if (value === null) return { milliseconds: 0, status: "missing" as const };
+  if (!/^\d+$/.test(value)) return { milliseconds: 0, status: "invalid" as const };
   const milliseconds = Number(value);
-  return Number.isSafeInteger(milliseconds) ? milliseconds : 0;
+  return Number.isSafeInteger(milliseconds)
+    ? { milliseconds, status: "present" as const }
+    : { milliseconds: 0, status: "invalid" as const };
 }
 
 async function readBoundedBody(response: Response, maxBytes: number, captureInfo: CaptureErrorOptions) {

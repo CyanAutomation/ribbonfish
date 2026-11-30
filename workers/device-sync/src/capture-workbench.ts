@@ -3,6 +3,7 @@ export interface CaptureHistoryEntry {
   sha256: string | null;
   job_id?: string;
   quality_review?: "complete" | "incomplete" | "uncertain" | null;
+  quality_review_reason?: "loading" | "missing_content" | "authentication" | "layout" | "other" | null;
 }
 
 export interface CaptureHistorySummary {
@@ -13,6 +14,7 @@ export interface CaptureHistorySummary {
     changed: boolean | null;
     job_id?: string;
     quality_review?: "complete" | "incomplete" | "uncertain" | null;
+    quality_review_reason?: "loading" | "missing_content" | "authentication" | "layout" | "other" | null;
   }>;
 }
 
@@ -27,6 +29,7 @@ export function summarizeCaptureHistory(rows: readonly CaptureHistoryEntry[]): C
       ...(item.job_id ? {
         job_id: item.job_id,
         quality_review: item.quality_review ?? null,
+        quality_review_reason: item.quality_review_reason ?? null,
       } : {}),
     };
   });

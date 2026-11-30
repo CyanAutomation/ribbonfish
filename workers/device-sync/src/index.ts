@@ -74,7 +74,7 @@ export async function scheduledHandler(controller: WorkerScheduledController, en
     reconcileAssets(env, now),
     refreshDeviceHealthStatuses(env.DB, now),
     cleanHealth ? cleanupDeviceHealth(env.DB, now) : Promise.resolve(0),
-    env.CAPTURE_ANALYSIS_MODE === "shadow"
+    env.CAPTURE_ANALYSIS_MODE === "shadow" || env.CAPTURE_ANALYSIS_MODE === "automatic"
       ? assessUpcomingCaptures(env, now).catch((error) => {
         console.error(JSON.stringify({ event: "capture_analysis_failed", message: String(error?.message ?? error).slice(0, 200) }));
       }) : Promise.resolve(),
