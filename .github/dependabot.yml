@@ -8,6 +8,21 @@ updates:
       interval: weekly
     commit-message:
       prefix: chore(ci)
+    groups:
+      codeql-routine:
+        applies-to: version-updates
+        patterns:
+          - "github/codeql-action"
+          - "github/codeql-action/*"
+        update-types: [minor, patch]
+      actions-routine:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "github/codeql-action"
+          - "github/codeql-action/*"
+        update-types: [minor, patch]
   - package-ecosystem: npm
     directory: /workers/device-sync
     cooldown:
@@ -16,6 +31,15 @@ updates:
       interval: weekly
     commit-message:
       prefix: chore(deps)
+    groups:
+      npm-dev-routine:
+        applies-to: version-updates
+        dependency-type: development
+        update-types: [minor, patch]
+      npm-prod-routine:
+        applies-to: version-updates
+        dependency-type: production
+        update-types: [minor, patch]
   - package-ecosystem: gomod
     directory: /agent
     cooldown:
