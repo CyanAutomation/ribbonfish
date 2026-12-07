@@ -30,6 +30,11 @@ test("capture intelligence evaluation separates suggestions, guarded actions, ob
   ];
 
   assert.deepEqual(summarizeCaptureIntelligenceDecisions(rows, now), {
+    candidate_opportunities: 5,
+    provider_failures: 0,
+    deterministic_ineligibility_reasons: { validator_only_reuse: 0, missing_screenshot: 0, invalid_schedule: 0,
+      stale_screenshot: 0, missing_history: 0, unstable_screenshots: 0, capture_fault: 0, recommendation_not_qualified: 0 },
+    recommendations: { capture_now: 1, skip_once: 4, other: 0 },
     assessment_count: 5,
     observed_count: 3,
     unobserved_count: 2,
@@ -58,6 +63,11 @@ test("capture intelligence evaluation separates suggestions, guarded actions, ob
       unchanged_screenshot_rate: 0.5,
     },
   });
+  const summary = summarizeCaptureIntelligenceDecisions(rows, now);
+  assert.equal(summary.skip_suggestions.total, summary.recommendations.skip_once,
+    "total counts every skip_once recommendation, regardless of whether policy recorded a defer action");
+  assert.equal(summary.skip_suggestions.recorded_defer_actions, 1,
+    "recorded actions are reported separately from all skip suggestions");
 });
 
 test("confidence counts exclude malformed probabilities and negative risk scores", () => {
@@ -101,10 +111,10 @@ test("playlist readiness assessment summary groups deterministic status and mode
 
 test("capture runtime telemetry reports header coverage without treating reserves as measurements", () => {
   const summary = summarizeCaptureRuntimeSources([
-    { browser_ms_source: "reserve", browser_ms_header_status: "missing", readiness_mode: "selector", outcome: "failed", count: 5 },
-    { browser_ms_source: "reserve", browser_ms_header_status: "invalid", readiness_mode: "domcontentloaded", outcome: "succeeded", count: 10 },
-    { browser_ms_source: "response_header", browser_ms_header_status: "present", readiness_mode: "domcontentloaded", outcome: "succeeded", count: 5 },
-    { browser_ms_source: "unknown", browser_ms_header_status: "unavailable", readiness_mode: "selector", outcome: "succeeded", count: 2 },
+    { browser_ms_source: "reserve", browser_ms_header_status: "missing", readiness_mode: "selector", outcome: "failed", count: 5, browser_ms_total: 300_000, browser_run_elapsed_ms_total: 40_000 },
+    { browser_ms_source: "reserve", browser_ms_header_status: "invalid", readiness_mode: "domcontentloaded", outcome: "succeeded", count: 10, browser_ms_total: 600_000, browser_run_elapsed_ms_total: 120_000 },
+    { browser_ms_source: "response_header", browser_ms_header_status: "present", readiness_mode: "domcontentloaded", outcome: "succeeded", count: 5, browser_ms_total: 0, browser_run_elapsed_ms_total: 5_000 },
+    { browser_ms_source: "unknown", browser_ms_header_status: "unavailable", readiness_mode: "selector", outcome: "succeeded", count: 2, browser_ms_total: 0, browser_run_elapsed_ms_total: 2_000 },
   ]);
   assert.deepEqual(summary, {
     total_samples: 22,
@@ -112,12 +122,33 @@ test("capture runtime telemetry reports header coverage without treating reserve
     reserve_estimated_samples: 15,
     unknown_samples: 2,
     measured_header_coverage: 5 / 22,
+    provider_reported_browser_ms: 0,
+    reserve_estimated_browser_ms: 900_000,
+    unknown_browser_ms: null,
+    billable_browser_ms: null,
+    browser_run_elapsed_ms: 167_000,
     browser_ms_header_status: { present: 5, missing: 5, invalid: 10, unavailable: 2, legacy_unknown: 0 },
     readiness_modes: {
       domcontentloaded: { attempts: 15, failed: 0 },
       selector: { attempts: 7, failed: 5 },
     },
   });
+});
+
+test("capture intelligence aggregates only redacted deterministic reasons and provider failures", () => {
+  const summary = summarizeCaptureIntelligenceDecisions([
+    { action: "error", assessed_at: 10, deterministic_reasons_json: '["missing_history","stale_screenshot","provider_failure"]' },
+    { action: "capture", assessed_at: 20, deterministic_reasons_json: '["missing_history","capture_fault"]' },
+    { action: "defer_once", assessed_at: 30, deterministic_reasons_json: "[]" },
+  ], 100);
+  assert.equal(summary.candidate_opportunities, 3);
+  assert.equal(summary.provider_failures, 1);
+  assert.deepEqual(summary.deterministic_ineligibility_reasons, {
+    validator_only_reuse: 0, missing_screenshot: 0, invalid_schedule: 0, stale_screenshot: 1,
+    missing_history: 2, unstable_screenshots: 0, capture_fault: 1, recommendation_not_qualified: 0,
+  });
+  assert.deepEqual(summary.recommendations, { capture_now: 0, skip_once: 0, other: 0 });
+  assert.doesNotMatch(JSON.stringify(summary), /https?:|capture_id|screenshot\.png/);
 });
 
 test("capture readiness outcome summarizer handles empty and partial modes", () => {

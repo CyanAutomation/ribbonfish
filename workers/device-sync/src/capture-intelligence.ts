@@ -3,6 +3,8 @@ import { callJevDecision, type JevDecisionResult } from './jev.ts';
 import { summarizeCaptureDurations } from './capture-duration.ts';
 import { CAPTURE_AUTOMATION_ACTOR, CAPTURE_SKIP_APPROVAL_GRACE_MS } from './capture-skip-policy.ts';
 import { cleanupStaleAutomaticCaptureSkips } from './capture-workflow.ts';
+import { compareCaptureBaseline, type CaptureBaselineReason } from './capture-baseline.ts';
+type CapturePolicyIneligibilityReason = CaptureBaselineReason | 'capture_fault' | 'recommendation_not_qualified';
 
 interface PolicyTarget extends CaptureAssessmentTarget {
   current_sha256: string | null;
@@ -39,8 +41,7 @@ function safeSchedule(target: PolicyTarget, now: number) {
 
 function hasStableRecentScreenshot(target: PolicyTarget) {
   const recent = (target.history ?? []).slice(0, 3);
-  return Boolean(target.current_sha256) && recent.length === 3 &&
-    recent.every((item) => item.sha256 === target.current_sha256);
+  return Boolean(target.current_sha256) && recent.length === 3 && recent.every((item) => item.sha256 === target.current_sha256);
 }
 
 function hasNoCaptureFault(target: PolicyTarget) {
@@ -61,11 +62,21 @@ function hasConfidentLowRiskRecommendation(decision: Decision | null) {
 // The model supplies a suggestion; deterministic rules bound any prospective deferral.
 export function decideCapturePolicy(target: PolicyTarget, decision: Decision | null, now: number) {
   const schedule = safeSchedule(target, now);
+  const baseline = compareCaptureBaseline({ now, intervalSeconds: target.capture_interval_seconds,
+    current: target.current_asset_present && target.current_sha256 && typeof target.last_success_at === 'number'
+      ? { sha256: target.current_sha256, captured_at: target.last_success_at } : null,
+    history: (target.history ?? []).slice(0, 3).map((item) => item.sha256).filter((hash): hash is string => typeof hash === 'string') });
+  const reasons: CapturePolicyIneligibilityReason[] = [...baseline.ineligibility_reasons];
+  if (!schedule) reasons.push('invalid_schedule');
+  if (target.failure_count || target.last_error || target.job_status) reasons.push('capture_fault');
+  if (!hasConfidentLowRiskRecommendation(decision)) reasons.push('recommendation_not_qualified');
+  const ineligibilityReasons = [...new Set(reasons)];
   if (schedule && hasNoCaptureFault(target) && hasStableRecentScreenshot(target) && hasConfidentLowRiskRecommendation(decision)) {
     return { action: 'defer_once', next_due_at: schedule.due + schedule.intervalMs,
-      reason: 'Three recent screenshots are identical and the current image is available.' };
+      reason: 'Three recent screenshots are identical and the current image is available.', ineligibility_reasons: [] as CapturePolicyIneligibilityReason[] };
   }
-  return { action: 'capture', next_due_at: target.next_due_at, reason: 'Keep the scheduled capture when evidence is insufficient or a safeguard applies.' };
+  return { action: 'capture', next_due_at: target.next_due_at, reason: 'Keep the scheduled capture when evidence is insufficient or a safeguard applies.',
+    ineligibility_reasons: ineligibilityReasons };
 }
 
 // Automatic mode stages only bounded one-time skips; the due-time workflow rechecks every safeguard.
@@ -84,6 +95,7 @@ export async function assessUpcomingCaptures(env: AssessmentEnv, now = Date.now(
     const claim = await env.DB.prepare("INSERT INTO capture_decisions (capture_id, due_at, assessed_at, action, reason, policy_version) VALUES (?, ?, ?, 'pending', 'Assessment in progress.', ?) ON CONFLICT(capture_id, due_at) DO UPDATE SET assessed_at = excluded.assessed_at, policy_version = excluded.policy_version WHERE capture_decisions.action = 'pending' AND capture_decisions.assessed_at <= ?")
       .bind(target.capture_id, target.next_due_at, now, CAPTURE_DECISION_POLICY_VERSION, now - 120_000).run();
     if (claim.meta?.changes !== 1) continue;
+    let providerFailure = false;
     try {
       const [history, durationSamples, asset] = await Promise.all([
         env.DB.prepare('SELECT sha256, browser_ms, browser_ms_source, captured_at FROM capture_history WHERE capture_id = ? ORDER BY captured_at DESC LIMIT 10').bind(target.capture_id).all<NonNullable<CaptureAssessmentTarget['history']>[number]>(),
@@ -97,7 +109,9 @@ export async function assessUpcomingCaptures(env: AssessmentEnv, now = Date.now(
       target.duration_summary = summarizeCaptureDurations(durationSamples.results ?? [], reserveMs);
       target.current_asset_present = Boolean(asset && asset.size === target.current_size);
       const state = buildCaptureAssessmentState(target, now);
-      const result = await decide(env, { state, questions: captureAssessmentQuestions });
+      let result: JevDecisionResult;
+      try { result = await decide(env, { state, questions: captureAssessmentQuestions }); }
+      catch (error) { providerFailure = true; throw error; }
       const policy = decideCapturePolicy(target, result, now);
       const automaticSkip = env.CAPTURE_ANALYSIS_MODE === "automatic" && policy.action === "defer_once";
       const executionStatus = automaticSkip ? "pending" : "not_applicable";
@@ -108,9 +122,9 @@ export async function assessUpcomingCaptures(env: AssessmentEnv, now = Date.now(
       await env.DB.batch([
         env.DB.prepare(
           "UPDATE capture_decisions SET action = ?, reason = ?, state_json = ?, decision_json = ?, model = ?, " +
-          "execution_status = ?, action_next_due_at = ?, executed_at = NULL, execution_reason = NULL " +
+          "execution_status = ?, action_next_due_at = ?, executed_at = NULL, execution_reason = NULL, deterministic_reasons_json = ? " +
           "WHERE capture_id = ? AND due_at = ? AND action = 'pending' AND assessed_at = ?",
-        ).bind(policy.action, policy.reason, state, decisionJSON, result.model ?? null, executionStatus, nextDueAt,
+        ).bind(policy.action, policy.reason, state, decisionJSON, result.model ?? null, executionStatus, nextDueAt, JSON.stringify(policy.ineligibility_reasons),
           target.capture_id, target.next_due_at, now),
         env.DB.prepare(
           "INSERT INTO capture_skip_approvals (capture_id, due_at, expires_at, actor_id, created_at) " +
@@ -153,8 +167,8 @@ export async function assessUpcomingCaptures(env: AssessmentEnv, now = Date.now(
       ]);
     } catch (error) {
       console.error(JSON.stringify({ event: 'capture_assessment_failed', message: String(error != null && typeof error === "object" && "message" in error ? error.message ?? error : error).slice(0, 200) }));
-      await env.DB.prepare("UPDATE capture_decisions SET action = 'error', reason = 'Assessment unavailable; the normal schedule remains in effect.' WHERE capture_id = ? AND due_at = ? AND action = 'pending' AND assessed_at = ?")
-        .bind(target.capture_id, target.next_due_at, now).run();
+      await env.DB.prepare("UPDATE capture_decisions SET action = 'error', reason = 'Assessment unavailable; the normal schedule remains in effect.', deterministic_reasons_json = ? WHERE capture_id = ? AND due_at = ? AND action = 'pending' AND assessed_at = ?")
+        .bind(JSON.stringify(providerFailure ? ['provider_failure'] : []), target.capture_id, target.next_due_at, now).run();
     }
   }
   await env.DB.prepare('DELETE FROM capture_decisions WHERE assessed_at < ?').bind(now - DURATION_REVIEW_WINDOW_MS).run();

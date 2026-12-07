@@ -218,14 +218,15 @@ export async function readOverview(env: WorkerEnvironment) {
       "AND json_extract(d.decision_json, '$.answers.recommendation.choice') = 'skip_once'",
     ).bind(windowStart, windowStart).first(),
     env.DB.prepare(
-      "SELECT action, assessed_at, observed_result, decision_json, model, policy_version, execution_status " +
+      "SELECT action, assessed_at, observed_result, decision_json, deterministic_reasons_json, model, policy_version, execution_status " +
       "FROM capture_decisions WHERE assessed_at >= ? AND action != 'pending' ORDER BY assessed_at DESC LIMIT 5000",
     ).bind(windowStart).all(),
     env.DB.prepare(
       "SELECT quality, reason, COUNT(*) AS count FROM capture_quality_reviews WHERE reviewed_at >= ? GROUP BY quality, reason",
     ).bind(windowStart).all(),
     env.DB.prepare(
-      "SELECT browser_ms_source, browser_ms_header_status, readiness_mode, outcome, COUNT(*) AS count FROM capture_duration_samples " +
+      "SELECT browser_ms_source, browser_ms_header_status, readiness_mode, outcome, COUNT(*) AS count, " +
+      "SUM(browser_ms) AS browser_ms_total, SUM(browser_run_elapsed_ms) AS browser_run_elapsed_ms_total FROM capture_duration_samples " +
       "WHERE sampled_at >= ? GROUP BY browser_ms_source, browser_ms_header_status, readiness_mode, outcome",
     ).bind(windowStart).all(),
     env.DB.prepare(
