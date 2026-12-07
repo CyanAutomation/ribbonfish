@@ -12,7 +12,7 @@ const decision = { answers: {
 } };
 
 test('stable captures can be proposed for one bounded deferral', () => {
-  assert.deepEqual(decideCapturePolicy(target, decision, now), { action: 'defer_once', next_due_at: now + 60_000, reason: 'Three recent screenshots are identical and the current image is available.' });
+  assert.deepEqual(decideCapturePolicy(target, decision, now), { action: 'defer_once', next_due_at: now + 60_000, reason: 'Three recent screenshots are identical and the current image is available.', ineligibility_reasons: [] });
 });
 
 test('uncertain, stale, missing or failed captures always retain their schedule', () => {
@@ -20,6 +20,8 @@ test('uncertain, stale, missing or failed captures always retain their schedule'
     { last_success_at: now - 120_001 }, { current_asset_present: false }, { failure_count: 1 },
     { job_status: 'running' }, { history: [{ sha256: 'x', browser_ms: 0, browser_ms_source: null }, { sha256: 'y', browser_ms: 0, browser_ms_source: null }, { sha256: 'x', browser_ms: 0, browser_ms_source: null }] },
   ]) assert.equal(decideCapturePolicy({ ...target, ...changed }, decision, now).action, 'capture');
+  assert.ok(decideCapturePolicy({ ...target, current_asset_present: false }, decision, now).ineligibility_reasons.includes('missing_screenshot'));
+  assert.ok(decideCapturePolicy({ ...target, history: [] }, decision, now).ineligibility_reasons.includes('missing_history'));
   assert.equal(decideCapturePolicy(target, null, now).action, 'capture');
   assert.equal(decideCapturePolicy(target, { answers: { recommendation: { type: 'choice' as const, choice: 'capture_now' } } }, now).action, 'capture');
   for (const uncertain of [

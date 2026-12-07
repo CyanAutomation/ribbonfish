@@ -4,6 +4,7 @@ const MIN_RISK_CONFIDENCE = 0.8;
 const MAX_LOW_RISK_SCORE = 0.5;
 
 const OBSERVED_RESULTS = ["changed", "unchanged", "validator_unchanged", "failed", "budget_deferred"] as const;
+const DETERMINISTIC_REASONS = ["validator_only_reuse", "missing_screenshot", "invalid_schedule", "stale_screenshot", "missing_history", "unstable_screenshots", "capture_fault", "recommendation_not_qualified"] as const;
 type ObservedResult = typeof OBSERVED_RESULTS[number];
 type Quality = "complete" | "incomplete" | "uncertain";
 type QualityReason = "loading" | "missing_content" | "authentication" | "layout" | "other";
@@ -17,12 +18,17 @@ export interface CaptureIntelligenceDecisionRow {
   assessed_at?: unknown;
   decision_json?: unknown;
   execution_status?: unknown;
+  deterministic_reasons_json?: unknown;
   model?: unknown;
   observed_result?: unknown;
   policy_version?: unknown;
 }
 
 export interface CaptureIntelligenceDecisionSummary {
+  candidate_opportunities: number;
+  provider_failures: number;
+  deterministic_ineligibility_reasons: Record<typeof DETERMINISTIC_REASONS[number], number>;
+  recommendations: { capture_now: number; skip_once: number; other: number };
   assessment_count: number;
   observed_count: number;
   unobserved_count: number;
@@ -67,6 +73,8 @@ export interface CaptureRuntimeSourceRow {
   readiness_mode?: unknown;
   outcome?: unknown;
   count?: unknown;
+  browser_ms_total?: unknown;
+  browser_run_elapsed_ms_total?: unknown;
 }
 
 export interface CaptureRuntimeSourceSummary {
@@ -75,6 +83,15 @@ export interface CaptureRuntimeSourceSummary {
   reserve_estimated_samples: number;
   unknown_samples: number;
   measured_header_coverage: number;
+  /** Sum of valid Browser Run response headers, including a valid zero. */
+  provider_reported_browser_ms: number;
+  /** Reserve fallback amounts are estimates, not provider measurements. */
+  reserve_estimated_browser_ms: number;
+  /** The response does not establish this amount. */
+  unknown_browser_ms: null;
+  /** Cloudflare billable usage must be reconciled separately. */
+  billable_browser_ms: null;
+  browser_run_elapsed_ms: number;
   browser_ms_header_status: Record<BrowserHeaderStatus, number>;
   readiness_modes: Record<ReadinessMode, { attempts: number; failed: number }>;
 }
@@ -104,6 +121,9 @@ export function summarizeCaptureIntelligenceDecisions(
   let observedCount = 0;
   let unobservedCount = 0;
   let matureUnobservedCount = 0;
+  let providerFailures = 0;
+  const ineligibilityReasons = Object.fromEntries(DETERMINISTIC_REASONS.map((reason) => [reason, 0])) as Record<typeof DETERMINISTIC_REASONS[number], number>;
+  const recommendations = { capture_now: 0, skip_once: 0, other: 0 };
   let skipTotal = 0;
   let confidenceQualified = 0;
   let recordedDeferActions = 0;
@@ -113,6 +133,15 @@ export function summarizeCaptureIntelligenceDecisions(
   const models = new Map<string, number>();
 
   for (const row of rows) {
+    if (typeof row.deterministic_reasons_json === "string") {
+      try {
+        const reasons: unknown = JSON.parse(row.deterministic_reasons_json);
+        if (Array.isArray(reasons)) for (const reason of reasons) {
+          if (reason === "provider_failure") providerFailures += 1;
+          else if (typeof reason === "string" && (DETERMINISTIC_REASONS as readonly string[]).includes(reason)) ineligibilityReasons[reason as typeof DETERMINISTIC_REASONS[number]] += 1;
+        }
+      } catch { /* Ignore malformed legacy reason metadata. */ }
+    }
     if (row.execution_status === "pending" || row.execution_status === "applied" || row.execution_status === "cancelled") {
       automaticScheduleActions[row.execution_status] += 1;
     }
@@ -133,6 +162,9 @@ export function summarizeCaptureIntelligenceDecisions(
     const answers = parseDecisionAnswers(row.decision_json);
     const recommendation = answers?.recommendation;
     const risk = answers?.risk;
+    if (recommendation?.choice === "capture_now") recommendations.capture_now += 1;
+    else if (recommendation?.choice === "skip_once") recommendations.skip_once += 1;
+    else if (typeof recommendation?.choice === "string") recommendations.other += 1;
     if (recommendation?.choice !== "skip_once") continue;
     skipTotal += 1;
     if (row.action === "defer_once") recordedDeferActions += 1;
@@ -147,6 +179,10 @@ export function summarizeCaptureIntelligenceDecisions(
 
   const screenshotOutcomeCount = skipOutcomes.changed + skipOutcomes.unchanged;
   return {
+    candidate_opportunities: rows.length,
+    provider_failures: providerFailures,
+    deterministic_ineligibility_reasons: ineligibilityReasons,
+    recommendations,
     assessment_count: rows.length,
     observed_count: observedCount,
     unobserved_count: unobservedCount,
@@ -192,9 +228,18 @@ export function summarizeCaptureRuntimeSources(rows: readonly CaptureRuntimeSour
     domcontentloaded: { attempts: 0, failed: 0 },
     selector: { attempts: 0, failed: 0 },
   };
+  let providerReportedMs = 0;
+  let reserveEstimatedMs = 0;
+  let elapsedMs = 0;
   for (const row of rows) {
     const count = safeCount(row.count);
-    if (isRuntimeSource(row.browser_ms_source)) sources[row.browser_ms_source] += count;
+    if (isRuntimeSource(row.browser_ms_source)) {
+      sources[row.browser_ms_source] += count;
+      const browserMs = safeCount(row.browser_ms_total);
+      if (row.browser_ms_source === "response_header") providerReportedMs += browserMs;
+      if (row.browser_ms_source === "reserve") reserveEstimatedMs += browserMs;
+    }
+    elapsedMs += safeCount(row.browser_run_elapsed_ms_total);
     if (isBrowserHeaderStatus(row.browser_ms_header_status)) headerStatuses[row.browser_ms_header_status] += count;
     const mode = normalizeReadinessMode(row.readiness_mode);
     modes[mode].attempts += count;
@@ -207,6 +252,11 @@ export function summarizeCaptureRuntimeSources(rows: readonly CaptureRuntimeSour
     reserve_estimated_samples: sources.reserve,
     unknown_samples: sources.unknown,
     measured_header_coverage: total ? sources.response_header / total : 0,
+    provider_reported_browser_ms: providerReportedMs,
+    reserve_estimated_browser_ms: reserveEstimatedMs,
+    unknown_browser_ms: null,
+    billable_browser_ms: null,
+    browser_run_elapsed_ms: elapsedMs,
     browser_ms_header_status: headerStatuses,
     readiness_modes: modes,
   };

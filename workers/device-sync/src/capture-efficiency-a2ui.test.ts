@@ -81,12 +81,12 @@ test("Capture Efficiency summarizes usage, JEV outcomes, reviewed candidate qual
     {
       label: "Browser Run time sources",
       value: "Measured 2m 0s · reserve-estimated 1m 0s",
-      detail: "Last 30 days: 4 of 10 attempts include measured usage (40% header coverage). Header missing 4 · invalid 0 · unavailable 1 · older unclassified 1. Reserve estimates are not treated as measurements.",
+      detail: "Last 30 days: 4 of 10 attempts include provider-reported usage (40% header coverage). Reported 0m 0s · reserve-estimated 0m 0s · request elapsed 0m 0s. Billable usage: unknown from the response. Header missing 4 · invalid 0 · unavailable 1 · older unclassified 1. Reserve estimates are not treated as measurements.",
     },
     {
       label: "JEV capture advice",
       value: "8 assessments · 3 skip suggestions · 1 pass the confidence gate",
-      detail: "Scheduled mode: automatic. Skip suggestions: 1 unchanged · 1 changed · 0 failed · 0 budget-deferred · 0 validator-only · 1 unobserved. Automatic one-time skips: 2 applied · 1 pending · 3 cancelled. Persistent intervals and reserves remain operator-controlled. Overall 2 outcomes pending; 1 older than 48 hours. Policies: capture-policy-v3-auto-skip: 8.",
+      detail: "0 candidate assessment opportunities · 0 provider failures. Recommendations: 0 capture now · 0 skip once · 0 other. Deterministic ineligibility: 0 stale screenshot · 0 missing history · 0 unstable · 0 capture fault · 0 recommendation not qualified. Scheduled mode: automatic. Skip suggestions: 1 unchanged · 1 changed · 0 failed · 0 budget-deferred · 0 validator-only · 1 unobserved. Automatic one-time skips: 2 applied · 1 pending · 3 cancelled. Persistent intervals and reserves remain operator-controlled. Overall 2 outcomes pending; 1 older than 48 hours. Policies: capture-policy-v3-auto-skip: 8.",
     },
     {
       label: "Reviewed JEV suggestions",

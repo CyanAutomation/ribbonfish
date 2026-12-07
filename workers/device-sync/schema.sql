@@ -553,6 +553,7 @@ CREATE TABLE IF NOT EXISTS capture_decisions (
   assessed_at INTEGER NOT NULL,
   action TEXT NOT NULL CHECK (action IN ('pending', 'capture', 'defer_once', 'error')),
   reason TEXT NOT NULL,
+  deterministic_reasons_json TEXT NOT NULL DEFAULT '[]',
   state_json TEXT,
   decision_json TEXT,
   model TEXT,

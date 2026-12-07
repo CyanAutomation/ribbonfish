@@ -805,11 +805,11 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
   const env = testEnvironment();
   const now = 20_000_000_000;
   env.DB.captureDecisionEvidenceRows = [
-    { action: "capture", execution_status: "pending", policy_version: "capture-policy-v3-auto-skip", model: "jev-2", assessed_at: now - 60_000,
+    { action: "capture", execution_status: "pending", policy_version: "capture-policy-v3-auto-skip", model: "jev-2", assessed_at: now - 60_000, deterministic_reasons_json: '["missing_history"]',
       observed_result: "unchanged", decision_json: JSON.stringify({ answers: {
         recommendation: { choice: "skip_once", confidence: 0.95 }, risk: { confidence: 0.9, score: 0.2 },
       } }) },
-    { action: "capture", execution_status: "applied", policy_version: "legacy", model: "jev-1", assessed_at: now - 49 * 60 * 60 * 1000,
+    { action: "capture", execution_status: "applied", policy_version: "legacy", model: "jev-1", assessed_at: now - 49 * 60 * 60 * 1000, deterministic_reasons_json: '[]',
       observed_result: null, decision_json: JSON.stringify({ answers: {
         recommendation: { choice: "skip_once", confidence: 0.64 }, risk: { confidence: 0.49, score: 0.33 },
       } }) },
@@ -819,8 +819,8 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
     { quality: "incomplete", reason: null, count: 1 },
   ];
   env.DB.captureReadinessOutcomeRows = [
-    { browser_ms_source: "reserve", browser_ms_header_status: "missing", readiness_mode: "selector", outcome: "failed", count: 3 },
-    { browser_ms_source: "response_header", browser_ms_header_status: "present", readiness_mode: "domcontentloaded", outcome: "succeeded", count: 2 },
+    { browser_ms_source: "reserve", browser_ms_header_status: "missing", readiness_mode: "selector", outcome: "failed", count: 3, browser_ms_total: 180_000, browser_run_elapsed_ms_total: 21_000 },
+    { browser_ms_source: "response_header", browser_ms_header_status: "present", readiness_mode: "domcontentloaded", outcome: "succeeded", count: 2, browser_ms_total: 1_234, browser_run_elapsed_ms_total: 2_000 },
   ];
   env.DB.playlistReadinessAssessmentRows = [
     { deterministic_status: "ready", model: "jev-2", count: 2 },
@@ -833,6 +833,11 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
     const body = await response.json();
     const evidence = body.capture_efficiency.last_30_days.capture_intelligence;
     assert.deepEqual(evidence.decisions, {
+      candidate_opportunities: 2,
+      provider_failures: 0,
+      deterministic_ineligibility_reasons: { validator_only_reuse: 0, missing_screenshot: 0, invalid_schedule: 0,
+        stale_screenshot: 0, missing_history: 1, unstable_screenshots: 0, capture_fault: 0, recommendation_not_qualified: 0 },
+      recommendations: { capture_now: 0, skip_once: 2, other: 0 },
       assessment_count: 2,
       observed_count: 1,
       unobserved_count: 1,
@@ -868,6 +873,11 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
     assert.equal(evidence.runtime_sources.measured_samples, 2);
     assert.equal(evidence.runtime_sources.reserve_estimated_samples, 3);
     assert.equal(evidence.runtime_sources.browser_ms_header_status.missing, 3);
+    assert.equal(evidence.runtime_sources.provider_reported_browser_ms, 1_234);
+    assert.equal(evidence.runtime_sources.reserve_estimated_browser_ms, 180_000);
+    assert.equal(evidence.runtime_sources.unknown_browser_ms, null);
+    assert.equal(evidence.runtime_sources.billable_browser_ms, null);
+    assert.equal(evidence.runtime_sources.browser_run_elapsed_ms, 23_000);
     assert.equal(evidence.readiness_outcomes.selector.failure_rate, 1);
     assert.deepEqual(evidence.playlist_readiness_assessments, {
       assessment_count: 3,
