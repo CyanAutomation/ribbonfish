@@ -36,6 +36,7 @@ export interface CaptureIntelligenceDecisionSummary {
   policy_versions: Array<{ version: string; assessments: number }>;
   model_versions: Array<{ model: string; assessments: number }>;
   skip_suggestions: {
+    /** All `skip_once` recommendations, independent of confidence gates and recorded actions. */
     total: number;
     confidence_qualified: number;
     recorded_defer_actions: number;
@@ -124,7 +125,6 @@ export function summarizeCaptureIntelligenceDecisions(
   let providerFailures = 0;
   const ineligibilityReasons = Object.fromEntries(DETERMINISTIC_REASONS.map((reason) => [reason, 0])) as Record<typeof DETERMINISTIC_REASONS[number], number>;
   const recommendations = { capture_now: 0, skip_once: 0, other: 0 };
-  let skipTotal = 0;
   let confidenceQualified = 0;
   let recordedDeferActions = 0;
   const automaticScheduleActions = { pending: 0, applied: 0, cancelled: 0 };
@@ -166,7 +166,6 @@ export function summarizeCaptureIntelligenceDecisions(
     else if (recommendation?.choice === "skip_once") recommendations.skip_once += 1;
     else if (typeof recommendation?.choice === "string") recommendations.other += 1;
     if (recommendation?.choice !== "skip_once") continue;
-    skipTotal += 1;
     if (row.action === "defer_once") recordedDeferActions += 1;
     if (isConfidence(recommendation.confidence, MIN_RECOMMENDATION_CONFIDENCE) &&
       isConfidence(risk?.confidence, MIN_RISK_CONFIDENCE) &&
@@ -190,7 +189,7 @@ export function summarizeCaptureIntelligenceDecisions(
     policy_versions: sortedCounts(policies, "version"),
     model_versions: sortedCounts(models, "model"),
     skip_suggestions: {
-      total: skipTotal,
+      total: recommendations.skip_once,
       confidence_qualified: confidenceQualified,
       recorded_defer_actions: recordedDeferActions,
       observed_count: OBSERVED_RESULTS.reduce((sum, result) => sum + skipOutcomes[result], 0),

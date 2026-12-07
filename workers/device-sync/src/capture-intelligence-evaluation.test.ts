@@ -63,6 +63,11 @@ test("capture intelligence evaluation separates suggestions, guarded actions, ob
       unchanged_screenshot_rate: 0.5,
     },
   });
+  const summary = summarizeCaptureIntelligenceDecisions(rows, now);
+  assert.equal(summary.skip_suggestions.total, summary.recommendations.skip_once,
+    "total counts every skip_once recommendation, regardless of whether policy recorded a defer action");
+  assert.equal(summary.skip_suggestions.recorded_defer_actions, 1,
+    "recorded actions are reported separately from all skip suggestions");
 });
 
 test("confidence counts exclude malformed probabilities and negative risk scores", () => {

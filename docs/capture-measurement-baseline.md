@@ -4,6 +4,8 @@ This change leaves the deployed mode override and capture execution paths unchan
 
 The aggregate Capture Efficiency API reports header status counts, provider-reported milliseconds, reserve-estimated milliseconds, request elapsed milliseconds, and `null` for unknown and billable usage where response headers do not establish either value. It reports candidate assessment opportunities, deterministic ineligibility reason counts, provider failures, recommendations, automatic skips pending/applied/cancelled, and observed outcomes. These fields contain aggregates only; target URLs, screenshots, hashes, and per-target identifiers are excluded. JEV skip outcomes count `changed` and `unchanged` only when a real screenshot was captured for the matching due opportunity; validator-only reuse remains separate.
 
+Within the decision aggregate, `recommendations.skip_once` and `skip_suggestions.total` intentionally report the same number: all recommendations to skip once, regardless of policy qualification or action. `recorded_defer_actions` and the automatic action counts separately report whether policy recorded or applied an action. This keeps recommendation volume distinct from action execution.
+
 ## Measurement limits and Cloudflare reconciliation
 
 The response header establishes the Browser Run usage value returned for that request. It does not independently prove Cloudflare's final billable amount, account-wide quota consumption, or usage outside this Worker. A reserve fallback is an internal budget guard, not a measurement. Elapsed request time includes provider and transport latency and must not be substituted for usage.
