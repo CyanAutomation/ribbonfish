@@ -120,6 +120,7 @@ test("a confirmed screenshot skip is bound to one due time and consumed once", a
   const sqlite = await freshDatabase();
   try {
     const { env, messages } = environment(sqlite);
+    env.CAPTURE_ANALYSIS_MODE = "shadow";
     const created = await createCapturePlaylist(env);
     const captureID = created.body.captures[0].capture_id;
     const initialJob = messages.shift();
@@ -163,6 +164,76 @@ test("a confirmed screenshot skip is bound to one due time and consumed once", a
     assert.equal(messages.length, 1, "the following scheduled capture is not skipped");
   } finally {
     sqlite.close();
+  }
+});
+
+async function stageAutomaticJevSkip(env, messages, sqlite, now = Date.now()) {
+  const { assessUpcomingCaptures } = await import('./capture-intelligence.ts');
+  env.CAPTURE_ANALYSIS_MODE = "automatic";
+  const created = await createCapturePlaylist(env);
+  const captureID = created.body.captures[0].capture_id;
+  const initialJob = messages.shift();
+  sqlite.prepare("UPDATE capture_jobs SET status = 'succeeded' WHERE job_id = ?").run(initialJob.job_id);
+  const dueAt = now + 1_000;
+  const interval = sqlite.prepare("SELECT capture_interval_seconds FROM capture_targets WHERE capture_id = ?")
+    .get(captureID).capture_interval_seconds;
+  const stableHash = "a".repeat(64);
+  sqlite.prepare("UPDATE capture_targets SET current_sha256 = ?, current_size = 1, last_success_at = ?, next_due_at = ?, failure_count = 0, last_error = NULL WHERE capture_id = ?")
+    .run(stableHash, now - 1_000, dueAt, captureID);
+  await env.ASSETS.put(`assets/${stableHash}`, new Uint8Array([1]));
+  for (let index = 0; index < 3; index++) {
+    const jobID = crypto.randomUUID();
+    sqlite.prepare("INSERT INTO capture_jobs (job_id, capture_id, status, attempts, created_at) VALUES (?, ?, 'succeeded', 0, ?)")
+      .run(jobID, captureID, now - index - 1);
+    sqlite.prepare("INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at) VALUES (?, ?, ?, 1, ?)")
+      .run(captureID, jobID, stableHash, now - index - 1);
+  }
+  sqlite.prepare("INSERT INTO active_playlist (singleton, playlist_id, revision) VALUES (1, 'operations', ?)")
+    .run(created.body.revision);
+  await assessUpcomingCaptures(env, now, async () => ({ model: "test-model", answers: {
+    recommendation: { choice: "skip_once", confidence: 0.95 },
+    risk: { score: 0.2, confidence: 0.95 },
+  } }));
+  return { captureID, dueAt, interval };
+}
+
+test('automatic JEV skips staged in automatic mode are cancelled when execution mode is not automatic', async () => {
+  for (const mode of ["shadow", undefined, "invalid"]) {
+    const sqlite = await freshDatabase();
+    try {
+      const { env, messages } = environment(sqlite);
+      const { captureID, dueAt, interval } = await stageAutomaticJevSkip(env, messages, sqlite);
+      if (mode === undefined) delete env.CAPTURE_ANALYSIS_MODE;
+      else env.CAPTURE_ANALYSIS_MODE = mode;
+
+      assert.equal(sqlite.prepare("SELECT actor_id FROM capture_skip_approvals WHERE capture_id = ?").get(captureID).actor_id,
+        "jev-automation", `mode ${mode ?? "unset"} starts with an automatic approval`);
+      assert.deepEqual(await dispatchDueCaptures(env, dueAt), { enqueued: 1, skipped: false },
+        `mode ${mode ?? "unset"} keeps the screenshot eligible`);
+      const decision = sqlite.prepare("SELECT execution_status, execution_reason FROM capture_decisions WHERE capture_id = ? AND due_at = ?")
+        .get(captureID, dueAt);
+      assert.equal(decision.execution_status, "cancelled");
+      assert.match(decision.execution_reason, /CAPTURE_ANALYSIS_MODE.*not automatic/i);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_skip_approvals WHERE capture_id = ?").get(captureID).count, 0);
+      const cancellation = sqlite.prepare("SELECT event_type, metadata_json FROM audit_events WHERE subject_id = ? AND event_type = 'capture.skip_once_automatically_cancelled'")
+        .get(captureID);
+      assert.ok(cancellation);
+      assert.match(JSON.parse(cancellation.metadata_json).reason, /CAPTURE_ANALYSIS_MODE.*not automatic/i);
+      assert.equal(sqlite.prepare("SELECT next_due_at FROM capture_targets WHERE capture_id = ?").get(captureID).next_due_at,
+        dueAt + interval * 1000, "normal scheduled dispatch advances the existing cadence");
+
+      assert.deepEqual(await dispatchDueCaptures(env, dueAt), { enqueued: 0, skipped: false }, "repeat tick does not queue another job");
+      assert.equal(messages.length, 1);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_jobs WHERE capture_id = ? AND status = 'queued'").get(captureID).count, 1);
+
+      env.CAPTURE_ANALYSIS_MODE = "automatic";
+      sqlite.prepare("UPDATE capture_jobs SET status = 'succeeded' WHERE capture_id = ? AND status = 'queued'").run(captureID);
+      sqlite.prepare("UPDATE capture_targets SET next_due_at = ? WHERE capture_id = ?").run(dueAt, captureID);
+      assert.equal((await dispatchDueCaptures(env, dueAt)).enqueued, 1, "a later normal due dispatch runs after mode is restored");
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_skip_approvals WHERE capture_id = ?").get(captureID).count, 0,
+        "the cancelled automatic approval cannot be reused");
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE subject_id = ? AND event_type = 'capture.skip_once_automatically_cancelled'").get(captureID).count, 1);
+    } finally { sqlite.close(); }
   }
 });
 
