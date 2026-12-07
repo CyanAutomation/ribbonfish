@@ -2,7 +2,7 @@ import { captureScreenshot, validateCaptureTargetURL, type BrowserUsageHeaderSta
 import { ASSET_RECONCILIATION_PAGE_SIZE, deleteUnreferencedAssets } from "./asset-maintenance.ts";
 import { ASSET_WRITE_LEASE_MS, markAssetLiveStatement } from "./asset-registry.ts";
 import { DEFAULT_CAPTURE_INTERVAL_SECONDS } from "./intervals.ts";
-import { CAPTURE_AUTOMATION_ACTOR } from "./capture-skip-policy.ts";
+import { CAPTURE_AUTOMATION_ACTOR, isAutomaticCaptureMode } from "./capture-skip-policy.ts";
 import { parseApiDashboardConfig, loadDashboardSources } from "./api-dashboard/index.ts";
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
 import { isPNG, storePngAsset, MAX_ASSET_BYTES } from "./asset-store.ts";
@@ -319,6 +319,11 @@ async function consumeApprovedCaptureSkip(target: DueTarget, env: CaptureEnv, no
   ).bind(target.capture_id).first<{ due_at: number; expires_at: number; actor_id: string }>();
   if (!approval) return false;
   const automatic = approval.actor_id === CAPTURE_AUTOMATION_ACTOR;
+  if (automatic && !isAutomaticCaptureMode(env.CAPTURE_ANALYSIS_MODE)) {
+    await discardCaptureSkipApproval(target.capture_id, approval, env, now,
+      "Effective CAPTURE_ANALYSIS_MODE is not automatic; the one-time JEV skip was cancelled.");
+    return false;
+  }
   if (approval.due_at !== target.next_due_at || approval.expires_at < now || approval.due_at > now) {
     await discardCaptureSkipApproval(target.capture_id, approval, env, now,
       approval.expires_at < now ? "The due-time approval expired before it could be applied." : "The capture schedule changed before the approved due time.");

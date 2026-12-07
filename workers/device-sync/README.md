@@ -132,9 +132,24 @@ JEV. The key is read only by the Worker. Requests use the pinned
 question schemas. The fleet A2UI renderer is bundled with esbuild and keeps its
 navigation targets fixed in application code.
 
-Background capture assessment runs in `automatic` mode on the scheduled
-management Worker; setting `CAPTURE_ANALYSIS_MODE=shadow` disables schedule
-actions while retaining decision collection as a rollback mode. It assesses up to three active
+Background capture assessment uses the effective `CAPTURE_ANALYSIS_MODE`
+binding on the deployed management Worker. Verify that value in Cloudflare's
+Workers & Pages dashboard under `ribbonfish-mgmt` → **Settings** → **Variables
+and Secrets**, checking the deployed Worker configuration. Do not infer the
+live value from `wrangler.management.toml`: the checked-in value is `shadow`,
+while the management deployment command currently overrides it to `automatic`.
+
+In `shadow` mode JEV continues recording decisions but cannot execute automatic
+schedule actions. At due-time dispatch, any already-staged automatic one-time
+skip is cancelled with an audit reason and removed; the screenshot remains
+eligible for the normal queue gates. Switching back to `automatic` does not
+restore a cancelled approval. Operator-confirmed one-time skips remain usable
+in `shadow` mode. To roll back automatic actions, set the deployed management
+Worker's `CAPTURE_ANALYSIS_MODE` to `shadow` through the normal configuration
+and deployment process, then verify the effective value in Cloudflare. The next
+due dispatcher tick cancels staged automatic skips and queues eligible captures.
+
+The scheduled management Worker assesses up to three active
 playlist targets per tick during the five minutes before they are due and
 stores one decision per target and due time for 30 days. Its bounded state
 includes up to 500 duration attempts from the trailing 30-day review window,
