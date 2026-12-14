@@ -33,7 +33,7 @@ export const captureAssessmentQuestions = Object.freeze({
   },
   risk: {
     type: "score",
-    instructions: "Rate the risk of skipping this one screenshot opportunity. Consider stale or missing screenshots, recent content changes, failures, and active jobs.",
+    instructions: "Rate the risk of skipping this one screenshot opportunity. Consider stale or missing screenshots, recent content changes, failures, and active jobs. The score is the probability-weighted expected ordinal severity: 0 is Low, 1 is Moderate, and 2 is High, so fractional scores are expected. Scores at or below 0.5 are labeled Low; scores above 0.5 and below 1.5 are Moderate; scores at or above 1.5 are High.",
     criteria: ["Low", "Moderate", "High"],
   },
 });
@@ -50,10 +50,16 @@ export const playlistReadinessQuestions = Object.freeze({
   },
   risk: {
     type: "score",
-    instructions: "Rate the operational risk indicated by the deterministic readiness counts. Missing assets and disabled capture items are high risk; stale captures or unreviewed schedules require review; complete verified revisions with no warnings are low risk.",
+    instructions: "Rate the operational risk indicated by the deterministic readiness counts. Missing assets and disabled capture items are high risk; stale captures or unreviewed schedules require review; complete verified revisions with no warnings are low risk. The score is the probability-weighted expected ordinal severity: 0 is Low, 1 is Moderate, and 2 is High, so fractional scores are expected. Scores at or below 0.5 are labeled Low; scores above 0.5 and below 1.5 are Moderate; scores at or above 1.5 are High.",
     criteria: ["Low", "Moderate", "High"],
   },
 });
+
+export function riskLabelForScore(score: unknown) {
+  if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 2) return "Unknown";
+  if (score <= 0.5) return "Low";
+  return score < 1.5 ? "Moderate" : "High";
+}
 
 export function buildPlaylistReadinessState(readiness: {
   status: string;

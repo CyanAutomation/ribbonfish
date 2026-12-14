@@ -40,6 +40,7 @@ import {
   buildPlaylistReadinessState,
   durationReviewRecommendation,
   playlistReadinessQuestions,
+  riskLabelForScore,
 } from "./jev-use-cases.ts";
 import { assessPlaylistReadiness } from "./playlist-readiness.ts";
 import { readPlaylistContent } from "./playlist-revision.ts";
@@ -194,10 +195,19 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
         const target = await readCaptureAssessmentTarget(data.capture_id, env);
         if (!target) throw new HTTPError(404, "that page screenshot is not available for assessment");
         await enforceJevRateLimit(env, actorID);
-        const decision = await callJevDecision(env, {
-          state: buildCaptureAssessmentState(target),
-          questions: captureAssessmentQuestions,
-        });
+        const attemptedAt = Date.now();
+        const startedAt = performance.now();
+        let decision;
+        try {
+          decision = await callJevDecision(env, {
+            state: buildCaptureAssessmentState(target),
+            questions: captureAssessmentQuestions,
+          });
+        } catch (error) {
+          await recordJevAssessmentFailure(env, "capture_on_demand", attemptedAt, elapsedAssessmentMs(startedAt), error);
+          throw error;
+        }
+        await recordJevAssessmentAttempt(env, "capture_on_demand", attemptedAt, elapsedAssessmentMs(startedAt), "succeeded", decision.model);
         return jsonResponse({
           policy_version: CAPTURE_DECISION_POLICY_VERSION,
           ...projectCaptureJevAnswers(decision.answers),
@@ -214,19 +224,30 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
         }
         await enforceJevRateLimit(env, actorID);
         const readiness = await readPlaylistReadiness(data.playlist_id, data.revision, env);
-        const decision = await callJevDecision(env, {
-          state: buildPlaylistReadinessState(readiness),
-          questions: playlistReadinessQuestions,
-        });
+        const attemptedAt = Date.now();
+        const startedAt = performance.now();
+        let decision;
+        try {
+          decision = await callJevDecision(env, {
+            state: buildPlaylistReadinessState(readiness),
+            questions: playlistReadinessQuestions,
+          });
+        } catch (error) {
+          await recordJevAssessmentFailure(env, "playlist_readiness", attemptedAt, elapsedAssessmentMs(startedAt), error);
+          throw error;
+        }
         const now = Date.now();
-        await env.DB.prepare(
-          "INSERT INTO playlist_readiness_assessments " +
-          "(assessment_id, playlist_id, revision, assessed_at, deterministic_status, decision_json, model) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ).bind(randomToken(), data.playlist_id, data.revision, now, readiness.status,
-          JSON.stringify(decision.answers), decision.model).run();
-        await env.DB.prepare("DELETE FROM playlist_readiness_assessments WHERE assessed_at < ?")
-          .bind(now - 30 * 24 * 60 * 60 * 1000).run();
+        await env.DB.batch([
+          env.DB.prepare(
+            "INSERT INTO playlist_readiness_assessments " +
+            "(assessment_id, playlist_id, revision, assessed_at, deterministic_status, decision_json, model) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+          ).bind(randomToken(), data.playlist_id, data.revision, now, readiness.status,
+            JSON.stringify(decision.answers), decision.model),
+          env.DB.prepare("DELETE FROM playlist_readiness_assessments WHERE assessed_at < ?")
+            .bind(now - 30 * 24 * 60 * 60 * 1000),
+        ]);
+        await recordJevAssessmentAttempt(env, "playlist_readiness", attemptedAt, elapsedAssessmentMs(startedAt), "succeeded", decision.model);
         const answers = projectPlaylistJevAnswers(decision.answers);
         readiness.latest_assessment = answers ? {
           assessed_at: now,
@@ -239,6 +260,46 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
     default:
       return null;
   }
+}
+
+async function recordJevAssessmentFailure(
+  env: WorkerEnvironment,
+  assessmentType: "capture_on_demand" | "playlist_readiness",
+  attemptedAt: number,
+  durationMs: number,
+  error: unknown,
+) {
+  const errorStatus = error instanceof JEVRequestError ? error.status : 500;
+  await recordJevAssessmentAttempt(env, assessmentType, attemptedAt, durationMs, "failed", null, errorStatus);
+}
+
+async function recordJevAssessmentAttempt(
+  env: WorkerEnvironment,
+  assessmentType: "capture_on_demand" | "playlist_readiness",
+  attemptedAt: number,
+  durationMs: number,
+  outcome: "succeeded" | "failed",
+  model: string | null,
+  errorStatus: number | null = null,
+) {
+  try {
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT INTO jev_assessment_attempts " +
+        "(attempt_id, assessment_type, attempted_at, outcome, duration_ms, model, error_status) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ).bind(randomToken(), assessmentType, attemptedAt, outcome, durationMs, model, errorStatus),
+      env.DB.prepare("DELETE FROM jev_assessment_attempts WHERE attempted_at < ?")
+        .bind(now - 30 * 24 * 60 * 60 * 1000),
+    ]);
+  } catch {
+    console.error(JSON.stringify({ event: "jev_assessment_attempt_record_failed" }));
+  }
+}
+
+function elapsedAssessmentMs(startedAt: number) {
+  return Math.max(0, Math.round(performance.now() - startedAt));
 }
 
 async function handleAdminEnrollmentRoutes({ request, url, env, actorID }: AdminRouteContext): Promise<Response | null> {
@@ -469,9 +530,8 @@ function projectCaptureJevAnswers(answers: unknown) {
   if (!validateAnswers(answers, captureAssessmentQuestions)) return { suggestion: null, suggestion_confidence: null, risk: null };
   const recommendation = answers.recommendation;
   const risk = answers.risk;
-  const riskLabels = ["Low", "Moderate", "High"];
   const riskScore = risk.type === "score" && typeof risk.score === "number" ? risk.score : null;
-  const riskLabel = riskScore === null ? "Unknown" : riskLabels[Math.round(riskScore)] ?? "Unknown";
+  const riskLabel = riskLabelForScore(riskScore);
   return {
     suggestion: recommendation.type === "choice" ? recommendation.choice : null,
     suggestion_confidence: recommendation.confidence ?? null,
@@ -1084,13 +1144,12 @@ function projectPlaylistJevAnswers(answers: unknown) {
   if (!validateAnswers(answers, playlistReadinessQuestions)) return null;
   const assessment = answers.assessment;
   const risk = answers.risk;
-  const labels = ["Low", "Moderate", "High"];
   const riskScore = risk.type === "score" && typeof risk.score === "number" ? risk.score : null;
   return {
     assessment: assessment.type === "choice" ? { choice: assessment.choice, confidence: assessment.confidence ?? null } : null,
     risk: riskScore === null ? null : {
       score: riskScore,
-      label: labels[Math.round(riskScore)] ?? "Unknown",
+      label: riskLabelForScore(riskScore),
       confidence: risk.confidence ?? null,
     },
   };

@@ -6,6 +6,7 @@ import {
   captureAssessmentQuestions,
   durationReviewRecommendation,
   playlistReadinessQuestions,
+  riskLabelForScore,
 } from "./jev-use-cases.ts";
 
 const sampleAnswers = {
@@ -263,4 +264,14 @@ test("playlist readiness JEV question schema is narrow and validates only its ty
   assert.equal(validateAnswers(answers, playlistReadinessQuestions), true);
   assert.equal(validateAnswers({ ...answers, assessment: { ...answers.assessment, choice: "activate" } }, playlistReadinessQuestions), false);
   assert.equal(Object.keys(playlistReadinessQuestions).includes("recommendation"), false);
+});
+
+test("ordinal JEV risk score labels match the automatic low-risk gate and document fractional scores", () => {
+  assert.equal(riskLabelForScore(0.5), "Low");
+  assert.equal(riskLabelForScore(0.5001), "Moderate");
+  assert.equal(riskLabelForScore(1.4999), "Moderate");
+  assert.equal(riskLabelForScore(1.5), "High");
+  assert.equal(riskLabelForScore(Number.NaN), "Unknown");
+  assert.match(captureAssessmentQuestions.risk.instructions, /fractional scores are expected/i);
+  assert.match(playlistReadinessQuestions.risk.instructions, /fractional scores are expected/i);
 });

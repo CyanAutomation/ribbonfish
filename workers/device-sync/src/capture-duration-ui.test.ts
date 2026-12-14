@@ -91,13 +91,18 @@ test("Capture Efficiency keeps per-site timing details in a collapsed table and 
   assert.match(recentTable.textContent, /8m 0s/);
   assert.match(recentTable.textContent, /2m 0s/);
   assert.match(recentTable.textContent, /Scheduled JEV assessments4 assessments/);
+  assert.match(recentTable.textContent, /One-off JEV capture attempts0 succeeded · 0 failed/);
   assert.match(recentTable.textContent, /Automatic one-time skips applied by JEV0 skips/);
+  assert.match(recentTable.textContent, /Distinct targets with JEV skip suggestions0 targets/);
+  assert.match(recentTable.textContent, /Mature JEV skip suggestions still unobserved0 suggestions/);
+  assert.match(recentTable.textContent, /Measured headers on successful captures0 captures/);
   assert.match(recentTable.textContent, /JEV suggestions with changed screenshots1 screenshot/);
   assert.match(recentTable.textContent, /Human-reviewed screenshots marked complete5 screenshots/);
   assert.match(recentTable.textContent, /Human-reviewed screenshots marked incomplete1 screenshot/);
   assert.match(recentTable.textContent, /Human-reviewed screenshots marked uncertain2 screenshots/);
   assert.match(recentTable.textContent, /JEV suggestions with reviewed screenshots marked complete1 screenshot/);
-  assert.match(recentTable.textContent, /JEV playlist-readiness assessments0 assessments · 0 ready results · 0 review results · 0 blocked results/);
+  assert.match(recentTable.textContent, /JEV playlist-readiness attempts0 succeeded · 0 failed · 0 saved assessments/);
+  assert.match(recentTable.textContent, /JEV playlist-readiness results0 ready results · 0 review results · 0 blocked results/);
   const scheduleTable = advanced.querySelector("[data-table='schedule-estimates']");
   assert.deepEqual([...scheduleTable.querySelectorAll("thead th")].map((cell) => cell.textContent), [
     "Site", "Interval", "Captures per day", "Runtime per capture", "Estimated Browser Run time",

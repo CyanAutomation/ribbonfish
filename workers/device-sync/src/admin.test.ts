@@ -31,6 +31,7 @@ class FakeDatabase {
     this.playlistReadinessCaptures = [];
     this.readinessDevices = [];
     this.playlistReadinessAssessments = [];
+    this.jevAssessmentAttempts = [];
     this.playlistReadinessPlaylistReads = 0;
     this.captureHistory = [];
     this.captureQualityReviews = [];
@@ -38,6 +39,8 @@ class FakeDatabase {
     this.captureDecisionEvidenceRows = [];
     this.captureReadinessOutcomeRows = [];
     this.playlistReadinessAssessmentRows = [];
+    this.playlistReadinessAttemptRows = [];
+    this.captureAssessmentAttemptRows = [];
     this.mutationCalls = 0;
   }
 
@@ -79,6 +82,8 @@ class FakeDatabase {
         if (sql.includes("FROM capture_quality_reviews WHERE reviewed_at") && sql.includes("GROUP BY quality, reason")) return { results: database.captureQualityReasonRows };
         if (sql.includes("FROM capture_duration_samples") && sql.includes("GROUP BY browser_ms_source")) return { results: database.captureReadinessOutcomeRows };
         if (sql.includes("FROM playlist_readiness_assessments") && sql.includes("GROUP BY deterministic_status, model")) return { results: database.playlistReadinessAssessmentRows };
+        if (sql.includes("FROM jev_assessment_attempts") && sql.includes("capture_on_demand")) return { results: database.captureAssessmentAttemptRows };
+        if (sql.includes("FROM jev_assessment_attempts") && sql.includes("GROUP BY outcome")) return { results: database.playlistReadinessAttemptRows };
         if (sql.includes("FROM playlist_capture_items p LEFT JOIN capture_targets")) return { results: database.playlistReadinessCaptures };
         if (sql.includes("SELECT d.device_id, d.enabled, h.applied_playlist_id")) return { results: database.readinessDevices };
         if (sql.includes("WITH measured_ranked AS")) return { results: database.captureDurationAggregates ?? [] };
@@ -154,6 +159,9 @@ class FakeDatabase {
     if (sql.startsWith("INSERT INTO playlist_readiness_assessments")) {
       const [assessment_id, playlist_id, revision, assessed_at, deterministic_status, decision_json, model] = values;
       this.playlistReadinessAssessments.push({ assessment_id, playlist_id, revision, assessed_at, deterministic_status, decision_json, model });
+    } else if (sql.startsWith("INSERT INTO jev_assessment_attempts")) {
+      const [attempt_id, assessment_type, attempted_at, outcome, duration_ms, model, error_status] = values;
+      this.jevAssessmentAttempts.push({ attempt_id, assessment_type, attempted_at, outcome, duration_ms, model, error_status });
     } else if (sql.startsWith("INSERT INTO capture_quality_reviews")) {
       const [capture_id, job_id, quality, reviewer, reviewed_at, reason, guarded_capture_id, guarded_job_id] = values;
       const exists = this.captureHistory.some((row) => row.capture_id === guarded_capture_id && row.job_id === guarded_job_id) &&
@@ -362,6 +370,12 @@ test("JEV provider failures do not expose provider authentication or response de
     }), env);
     assert.equal(response.status, 502);
     assert.deepEqual(await response.json(), { error: "Analysis is temporarily unavailable. Try again shortly." });
+    assert.equal(env.DB.jevAssessmentAttempts.length, 1);
+    assert.equal(env.DB.jevAssessmentAttempts[0].assessment_type, "capture_on_demand");
+    assert.equal(env.DB.jevAssessmentAttempts[0].outcome, "failed");
+    assert.equal(env.DB.jevAssessmentAttempts[0].error_status, 502);
+    assert.equal(env.DB.jevAssessmentAttempts[0].model, null);
+    assert.doesNotMatch(JSON.stringify(env.DB.jevAssessmentAttempts), /private provider details|capture_id/);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -429,7 +443,7 @@ test("JEV screenshot skip recommendations are advisory and cause no capture writ
     return Response.json({ model: "typesafe/jev-test", answers: {
       duration_review: { type: "choice", choice: "review_overestimate", probabilities: { keep_current: 0.1, review_overestimate: 0.8, review_underestimate: 0.1 }, confidence: 0.85 },
       recommendation: { type: "choice", choice: "skip_once", probabilities: { capture_now: 0.1, skip_once: 0.9 }, confidence: 0.85 },
-      risk: { type: "score", score: 0.2, legend: { 0: "Low", 1: "Moderate", 2: "High" }, probabilities: { 0: 0.8, 1: 0.2, 2: 0 }, confidence: 0.85 },
+      risk: { type: "score", score: 0.5, legend: { 0: "Low", 1: "Moderate", 2: "High" }, probabilities: { 0: 0.5, 1: 0.5, 2: 0 }, confidence: 0.85 },
     } });
   };
   try {
@@ -447,8 +461,12 @@ test("JEV screenshot skip recommendations are advisory and cause no capture writ
     assert.match(result.skip_eligibility.reason, /successful screenshot/i);
     assert.doesNotMatch(JSON.stringify(sentState), /user|pass|private|token|secret/);
     assert.equal(env.DB.auditEvents.length, 0);
+    assert.equal(env.DB.jevAssessmentAttempts.length, 1);
+    assert.equal(env.DB.jevAssessmentAttempts[0].assessment_type, "capture_on_demand");
+    assert.equal(env.DB.jevAssessmentAttempts[0].outcome, "succeeded");
+    assert.equal(env.DB.jevAssessmentAttempts[0].model, "typesafe/jev-test");
     assert.equal(env.DB.captureTarget.next_due_at, dueAtBefore);
-    assert.equal(env.DB.mutationCalls, mutationsBefore);
+    assert.equal(env.DB.mutationCalls, mutationsBefore + 1, "the only added mutation records aggregate JEV attempt telemetry");
     assert.equal(queueSends, 0);
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -805,11 +823,11 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
   const env = testEnvironment();
   const now = 20_000_000_000;
   env.DB.captureDecisionEvidenceRows = [
-    { action: "capture", execution_status: "pending", policy_version: "capture-policy-v3-auto-skip", model: "jev-2", assessed_at: now - 60_000, deterministic_reasons_json: '["missing_history"]',
+    { capture_id: "target-a", action: "capture", execution_status: "pending", policy_version: "capture-policy-v3-auto-skip", model: "jev-2", assessed_at: now - 60_000, deterministic_reasons_json: '["missing_history"]',
       observed_result: "unchanged", decision_json: JSON.stringify({ answers: {
         recommendation: { choice: "skip_once", confidence: 0.95 }, risk: { confidence: 0.9, score: 0.2 },
       } }) },
-    { action: "capture", execution_status: "applied", policy_version: "legacy", model: "jev-1", assessed_at: now - 49 * 60 * 60 * 1000, deterministic_reasons_json: '[]',
+    { capture_id: "target-b", action: "capture", execution_status: "applied", policy_version: "legacy", model: "jev-1", assessed_at: now - 49 * 60 * 60 * 1000, deterministic_reasons_json: '[]',
       observed_result: null, decision_json: JSON.stringify({ answers: {
         recommendation: { choice: "skip_once", confidence: 0.64 }, risk: { confidence: 0.49, score: 0.33 },
       } }) },
@@ -825,6 +843,14 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
   env.DB.playlistReadinessAssessmentRows = [
     { deterministic_status: "ready", model: "jev-2", count: 2 },
     { deterministic_status: "review", model: "jev-2", count: 1 },
+  ];
+  env.DB.playlistReadinessAttemptRows = [
+    { outcome: "succeeded", count: 3 },
+    { outcome: "failed", count: 2 },
+  ];
+  env.DB.captureAssessmentAttemptRows = [
+    { outcome: "succeeded", count: 4 },
+    { outcome: "failed", count: 1 },
   ];
   const originalNow = Date.now;
   Date.now = () => now;
@@ -853,6 +879,7 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
       ],
       skip_suggestions: {
         total: 2,
+        distinct_targets: 2,
         confidence_qualified: 1,
         recorded_defer_actions: 0,
         observed_count: 1,
@@ -862,15 +889,19 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
         validator_unchanged: 0,
         budget_deferred: 0,
         unobserved: 1,
+        mature_unobserved: 1,
         screenshot_outcome_count: 1,
         unchanged_screenshot_rate: 1,
       },
+      on_demand_attempts: { total: 5, succeeded: 4, failed: 1, failure_rate: 0.2 },
     });
     assert.deepEqual(evidence.quality_reasons, {
       incomplete: { loading: 2, missing_content: 0, authentication: 0, layout: 0, other: 0, unspecified: 1 },
       incomplete_total: 3,
     });
     assert.equal(evidence.runtime_sources.measured_samples, 2);
+    assert.equal(evidence.runtime_sources.measured_successful_samples, 2);
+    assert.equal(evidence.runtime_sources.measured_failed_samples, 0);
     assert.equal(evidence.runtime_sources.reserve_estimated_samples, 3);
     assert.equal(evidence.runtime_sources.browser_ms_header_status.missing, 3);
     assert.equal(evidence.runtime_sources.provider_reported_browser_ms, 1_234);
@@ -883,6 +914,7 @@ test("overview exposes versioned JEV evidence, mature observation gaps, header s
       assessment_count: 3,
       deterministic_status: { ready: 2, review: 1, blocked: 0 },
       model_versions: [{ model: "jev-2", assessments: 3 }],
+      attempts: { total: 5, succeeded: 3, failed: 2, failure_rate: 0.4 },
     });
     assert.doesNotMatch(JSON.stringify(evidence), /decision_json|capture_id|https?:/);
   } finally { Date.now = originalNow; }
@@ -1215,7 +1247,7 @@ test("playlist readiness assessment stores typed JEV output without sending iden
     sentState = body.state;
     return Response.json({ model: "typesafe/jev-test", answers: {
       assessment: { type: "choice", choice: "ready", probabilities: { ready: 0.9, review: 0.05, blocked: 0.05 }, confidence: 0.9 },
-      risk: { type: "score", score: 0, legend: { 0: "Low", 1: "Moderate", 2: "High" }, probabilities: { 0: 0.9, 1: 0.05, 2: 0.05 }, confidence: 0.9 },
+      risk: { type: "score", score: 0.5, legend: { 0: "Low", 1: "Moderate", 2: "High" }, probabilities: { 0: 0.5, 1: 0.5, 2: 0 }, confidence: 0.9 },
     } });
   };
   try {
@@ -1225,9 +1257,15 @@ test("playlist readiness assessment stores typed JEV output without sending iden
     const body = await response.json();
     assert.equal(response.status, 200);
     assert.equal(body.latest_assessment.answers.assessment.choice, "ready");
+    assert.equal(body.latest_assessment.answers.risk.label, "Low");
     assert.equal(body.latest_assessment.observed_outcome, null);
     assert.deepEqual(env.DB.activePlaylist, { playlist_id: "welcome", revision: "revision-1" });
     assert.equal(env.DB.playlistReadinessAssessments.length, 1);
+    assert.equal(env.DB.jevAssessmentAttempts.length, 1);
+    assert.equal(env.DB.jevAssessmentAttempts[0].assessment_type, "playlist_readiness");
+    assert.equal(env.DB.jevAssessmentAttempts[0].outcome, "succeeded");
+    assert.equal(env.DB.jevAssessmentAttempts[0].model, "typesafe/jev-test");
+    assert.equal(env.DB.jevAssessmentAttempts[0].error_status, null);
     assert.equal(env.DB.playlistReadinessPlaylistReads, 1);
     assert.doesNotMatch(JSON.stringify(sentState), /pi-sensitive|operations|rev-2/);
     assert.doesNotMatch(JSON.stringify(body.latest_assessment), /private_context|provider_debug/);
@@ -1236,6 +1274,29 @@ test("playlist readiness assessment stores typed JEV output without sending iden
     const refreshed = await refreshedResponse.json();
     assert.equal(refreshed.latest_assessment.observed_outcome, "not_activated");
     assert.equal(env.DB.playlistReadinessPlaylistReads, 2);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("playlist readiness records a sanitized failed attempt when JEV is unavailable", async () => {
+  const env = testEnvironment();
+  env.OPENROUTER_API_KEY = "test-secret";
+  env.DB.playlists.set("operations:rev-2", {
+    playlist_id: "operations", revision: "rev-2", rotation_interval: rotation, created_at: 1, assets: [],
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("private provider diagnostics", { status: 503 });
+  try {
+    const response = await handleAdminRequest(request("/admin/api/jev/playlist-readiness-assessment", {
+      method: "POST", body: { playlist_id: "operations", revision: "rev-2" },
+    }), env);
+    assert.equal(response.status, 502);
+    assert.deepEqual(await response.json(), { error: "Analysis is temporarily unavailable. Try again shortly." });
+    assert.equal(env.DB.playlistReadinessAssessments.length, 0);
+    assert.equal(env.DB.jevAssessmentAttempts.length, 1);
+    assert.equal(env.DB.jevAssessmentAttempts[0].outcome, "failed");
+    assert.equal(env.DB.jevAssessmentAttempts[0].error_status, 502);
+    assert.equal(env.DB.jevAssessmentAttempts[0].model, null);
+    assert.doesNotMatch(JSON.stringify(env.DB.jevAssessmentAttempts), /private provider diagnostics|operations|rev-2/);
   } finally { globalThis.fetch = originalFetch; }
 });
 

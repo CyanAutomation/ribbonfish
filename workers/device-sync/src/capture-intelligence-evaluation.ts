@@ -14,6 +14,7 @@ type BrowserHeaderStatus = "present" | "missing" | "invalid" | "unavailable" | "
 type PlaylistReadinessStatus = "ready" | "review" | "blocked";
 
 export interface CaptureIntelligenceDecisionRow {
+  capture_id?: unknown;
   action?: unknown;
   assessed_at?: unknown;
   decision_json?: unknown;
@@ -38,6 +39,8 @@ export interface CaptureIntelligenceDecisionSummary {
   skip_suggestions: {
     /** All `skip_once` recommendations, independent of confidence gates and recorded actions. */
     total: number;
+    /** Number of distinct targets represented; capture IDs are never returned in the summary. */
+    distinct_targets: number;
     confidence_qualified: number;
     recorded_defer_actions: number;
     observed_count: number;
@@ -47,6 +50,7 @@ export interface CaptureIntelligenceDecisionSummary {
     validator_unchanged: number;
     budget_deferred: number;
     unobserved: number;
+    mature_unobserved: number;
     screenshot_outcome_count: number;
     unchanged_screenshot_rate: number | null;
   };
@@ -55,6 +59,19 @@ export interface CaptureIntelligenceDecisionSummary {
     applied: number;
     cancelled: number;
   };
+  on_demand_attempts: JevAssessmentAttemptSummary;
+}
+
+export interface JevAssessmentAttemptSummary {
+  total: number;
+  succeeded: number;
+  failed: number;
+  failure_rate: number | null;
+}
+
+export interface JevAssessmentAttemptRow {
+  outcome?: unknown;
+  count?: unknown;
 }
 
 export interface CaptureQualityReasonRow {
@@ -81,6 +98,8 @@ export interface CaptureRuntimeSourceRow {
 export interface CaptureRuntimeSourceSummary {
   total_samples: number;
   measured_samples: number;
+  measured_successful_samples: number;
+  measured_failed_samples: number;
   reserve_estimated_samples: number;
   unknown_samples: number;
   measured_header_coverage: number;
@@ -112,12 +131,14 @@ export interface PlaylistReadinessAssessmentSummary {
   assessment_count: number;
   deterministic_status: Record<PlaylistReadinessStatus, number>;
   model_versions: Array<{ model: string; assessments: number }>;
+  attempts: { total: number; succeeded: number; failed: number; failure_rate: number | null };
 }
 
 /** Summarize stored JEV advice separately from the deterministic action gate. */
 export function summarizeCaptureIntelligenceDecisions(
   rows: readonly CaptureIntelligenceDecisionRow[],
   now = Date.now(),
+  attemptRows: readonly JevAssessmentAttemptRow[] = [],
 ): CaptureIntelligenceDecisionSummary {
   let observedCount = 0;
   let unobservedCount = 0;
@@ -127,6 +148,8 @@ export function summarizeCaptureIntelligenceDecisions(
   const recommendations = { capture_now: 0, skip_once: 0, other: 0 };
   let confidenceQualified = 0;
   let recordedDeferActions = 0;
+  let matureUnobservedSkipSuggestions = 0;
+  const skipSuggestionTargets = new Set<string>();
   const automaticScheduleActions = { pending: 0, applied: 0, cancelled: 0 };
   const skipOutcomes = emptyOutcomeCounts();
   const policies = new Map<string, number>();
@@ -166,6 +189,7 @@ export function summarizeCaptureIntelligenceDecisions(
     else if (recommendation?.choice === "skip_once") recommendations.skip_once += 1;
     else if (typeof recommendation?.choice === "string") recommendations.other += 1;
     if (recommendation?.choice !== "skip_once") continue;
+    if (typeof row.capture_id === "string" && row.capture_id) skipSuggestionTargets.add(row.capture_id);
     if (row.action === "defer_once") recordedDeferActions += 1;
     if (isConfidence(recommendation.confidence, MIN_RECOMMENDATION_CONFIDENCE) &&
       isConfidence(risk?.confidence, MIN_RISK_CONFIDENCE) &&
@@ -173,7 +197,12 @@ export function summarizeCaptureIntelligenceDecisions(
       confidenceQualified += 1;
     }
     if (result) skipOutcomes[result] += 1;
-    else skipOutcomes.unobserved += 1;
+    else {
+      skipOutcomes.unobserved += 1;
+      if (typeof row.assessed_at === "number" && Number.isFinite(row.assessed_at) && row.assessed_at <= now - MATURE_OUTCOME_AGE_MS) {
+        matureUnobservedSkipSuggestions += 1;
+      }
+    }
   }
 
   const screenshotOutcomeCount = skipOutcomes.changed + skipOutcomes.unchanged;
@@ -190,14 +219,17 @@ export function summarizeCaptureIntelligenceDecisions(
     model_versions: sortedCounts(models, "model"),
     skip_suggestions: {
       total: recommendations.skip_once,
+      distinct_targets: skipSuggestionTargets.size,
       confidence_qualified: confidenceQualified,
       recorded_defer_actions: recordedDeferActions,
       observed_count: OBSERVED_RESULTS.reduce((sum, result) => sum + skipOutcomes[result], 0),
       ...skipOutcomes,
+      mature_unobserved: matureUnobservedSkipSuggestions,
       screenshot_outcome_count: screenshotOutcomeCount,
       unchanged_screenshot_rate: screenshotOutcomeCount ? skipOutcomes.unchanged / screenshotOutcomeCount : null,
     },
     automatic_schedule_actions: automaticScheduleActions,
+    on_demand_attempts: summarizeJevAttempts(attemptRows),
   };
 }
 
@@ -230,6 +262,8 @@ export function summarizeCaptureRuntimeSources(rows: readonly CaptureRuntimeSour
   let providerReportedMs = 0;
   let reserveEstimatedMs = 0;
   let elapsedMs = 0;
+  let measuredSuccessfulSamples = 0;
+  let measuredFailedSamples = 0;
   for (const row of rows) {
     const count = safeCount(row.count);
     if (isRuntimeSource(row.browser_ms_source)) {
@@ -237,6 +271,8 @@ export function summarizeCaptureRuntimeSources(rows: readonly CaptureRuntimeSour
       const browserMs = safeCount(row.browser_ms_total);
       if (row.browser_ms_source === "response_header") providerReportedMs += browserMs;
       if (row.browser_ms_source === "reserve") reserveEstimatedMs += browserMs;
+      if (row.browser_ms_source === "response_header" && row.outcome === "succeeded") measuredSuccessfulSamples += count;
+      if (row.browser_ms_source === "response_header" && row.outcome === "failed") measuredFailedSamples += count;
     }
     elapsedMs += safeCount(row.browser_run_elapsed_ms_total);
     if (isBrowserHeaderStatus(row.browser_ms_header_status)) headerStatuses[row.browser_ms_header_status] += count;
@@ -248,6 +284,8 @@ export function summarizeCaptureRuntimeSources(rows: readonly CaptureRuntimeSour
   return {
     total_samples: total,
     measured_samples: sources.response_header,
+    measured_successful_samples: measuredSuccessfulSamples,
+    measured_failed_samples: measuredFailedSamples,
     reserve_estimated_samples: sources.reserve,
     unknown_samples: sources.unknown,
     measured_header_coverage: total ? sources.response_header / total : 0,
@@ -279,10 +317,12 @@ export function summarizeCaptureReadinessOutcomes(rows: readonly CaptureRuntimeS
 /** Summarize revision-bound JEV readiness advice without conflating it with deterministic activation checks. */
 export function summarizePlaylistReadinessAssessments(
   rows: readonly PlaylistReadinessAssessmentRow[],
+  attemptRows: readonly JevAssessmentAttemptRow[] = [],
 ): PlaylistReadinessAssessmentSummary {
   const deterministicStatus: Record<PlaylistReadinessStatus, number> = { ready: 0, review: 0, blocked: 0 };
   const models = new Map<string, number>();
   let assessmentCount = 0;
+  const attempts = summarizeJevAttempts(attemptRows);
   for (const row of rows) {
     const count = safeCount(row.count);
     if (!isPlaylistReadinessStatus(row.deterministic_status)) continue;
@@ -297,6 +337,21 @@ export function summarizePlaylistReadinessAssessments(
     assessment_count: assessmentCount,
     deterministic_status: deterministicStatus,
     model_versions: sortedCounts(models, "model"),
+    attempts,
+  };
+}
+
+function summarizeJevAttempts(rows: readonly JevAssessmentAttemptRow[]): JevAssessmentAttemptSummary {
+  const attempts = { total: 0, succeeded: 0, failed: 0 };
+  for (const row of rows) {
+    const count = safeCount(row.count);
+    if (row.outcome === "succeeded") attempts.succeeded += count;
+    else if (row.outcome === "failed") attempts.failed += count;
+  }
+  attempts.total = attempts.succeeded + attempts.failed;
+  return {
+    ...attempts,
+    failure_rate: attempts.total ? attempts.failed / attempts.total : null,
   };
 }
 
