@@ -227,11 +227,13 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
         const attemptedAt = Date.now();
         const startedAt = performance.now();
         let decision;
+        let durationMs = 0;
         try {
           decision = await callJevDecision(env, {
             state: buildPlaylistReadinessState(readiness),
             questions: playlistReadinessQuestions,
           });
+          durationMs = elapsedAssessmentMs(startedAt);
         } catch (error) {
           await recordJevAssessmentFailure(env, "playlist_readiness", attemptedAt, elapsedAssessmentMs(startedAt), error);
           throw error;
@@ -247,7 +249,7 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
           env.DB.prepare("DELETE FROM playlist_readiness_assessments WHERE assessed_at < ?")
             .bind(now - 30 * 24 * 60 * 60 * 1000),
         ]);
-        await recordJevAssessmentAttempt(env, "playlist_readiness", attemptedAt, elapsedAssessmentMs(startedAt), "succeeded", decision.model);
+        await recordJevAssessmentAttempt(env, "playlist_readiness", attemptedAt, durationMs, "succeeded", decision.model);
         const answers = projectPlaylistJevAnswers(decision.answers);
         readiness.latest_assessment = answers ? {
           assessed_at: now,

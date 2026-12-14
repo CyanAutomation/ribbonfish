@@ -33,6 +33,8 @@ class FakeDatabase {
     this.playlistReadinessAssessments = [];
     this.jevAssessmentAttempts = [];
     this.playlistReadinessPlaylistReads = 0;
+    this.batchDelayMs = 0;
+    this.batchDelayCount = 0;
     this.captureHistory = [];
     this.captureQualityReviews = [];
     this.captureQualityReasonRows = [];
@@ -146,6 +148,10 @@ class FakeDatabase {
 
   async batch(statements) {
     this.mutationCalls++;
+    if (this.batchDelayCount > 0) {
+      this.batchDelayCount--;
+      await new Promise((resolve) => setTimeout(resolve, this.batchDelayMs));
+    }
     let previousChanges = 1;
     const results = [];
     for (const statement of statements) {
@@ -1240,6 +1246,8 @@ test("playlist readiness assessment stores typed JEV output without sending iden
     playlist_id: "operations", revision: "rev-2", rotation_interval: rotation, created_at: 1, assets: [],
   });
   env.DB.readinessDevices = [{ device_id: "pi-sensitive", enabled: 1, applied_playlist_id: null, applied_revision: null }];
+  env.DB.batchDelayMs = 100;
+  env.DB.batchDelayCount = 1;
   let sentState: unknown;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, options) => {
@@ -1264,6 +1272,8 @@ test("playlist readiness assessment stores typed JEV output without sending iden
     assert.equal(env.DB.jevAssessmentAttempts.length, 1);
     assert.equal(env.DB.jevAssessmentAttempts[0].assessment_type, "playlist_readiness");
     assert.equal(env.DB.jevAssessmentAttempts[0].outcome, "succeeded");
+    assert.ok(env.DB.jevAssessmentAttempts[0].duration_ms < env.DB.batchDelayMs,
+      "JEV duration excludes the delayed assessment persistence batch");
     assert.equal(env.DB.jevAssessmentAttempts[0].model, "typesafe/jev-test");
     assert.equal(env.DB.jevAssessmentAttempts[0].error_status, null);
     assert.equal(env.DB.playlistReadinessPlaylistReads, 1);
