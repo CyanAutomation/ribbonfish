@@ -73,7 +73,7 @@ function finiteNonNegativeOrNull(value: unknown): number | null {
 export async function readOverview(env: WorkerEnvironment) {
   const now = Date.now();
   const windowStart = now - 30 * 24 * 60 * 60 * 1000;
-  const [devices, playlists, active, audit, captureTargets, captureRuntimeAverages, integrityIssues, captureJobs, captureChangeHistory, captureHistory, captureDurationSummaries, captureUsage, captureDecisions, captureQualityReviews, jevCandidateQualityReviews, captureDecisionEvidenceRows, captureQualityReasonRows, captureReadinessOutcomeRows, playlistReadinessAssessmentRows] = await Promise.all([
+  const [devices, playlists, active, audit, captureTargets, captureRuntimeAverages, integrityIssues, captureJobs, captureChangeHistory, captureHistory, captureDurationSummaries, captureUsage, captureDecisions, captureQualityReviews, jevCandidateQualityReviews, captureDecisionEvidenceRows, captureQualityReasonRows, captureReadinessOutcomeRows, playlistReadinessAssessmentRows, playlistReadinessAttemptRows, captureAssessmentAttemptRows] = await Promise.all([
     env.DB.prepare(
       "SELECT d.device_id, d.enabled, d.created_at, " +
       "CASE WHEN d.public_key IS NULL THEN 'token' ELSE 'key' END AS auth_type, " +
@@ -218,7 +218,7 @@ export async function readOverview(env: WorkerEnvironment) {
       "AND json_extract(d.decision_json, '$.answers.recommendation.choice') = 'skip_once'",
     ).bind(windowStart, windowStart).first(),
     env.DB.prepare(
-      "SELECT action, assessed_at, observed_result, decision_json, deterministic_reasons_json, model, policy_version, execution_status " +
+      "SELECT capture_id, action, assessed_at, observed_result, decision_json, deterministic_reasons_json, model, policy_version, execution_status " +
       "FROM capture_decisions WHERE assessed_at >= ? AND action != 'pending' ORDER BY assessed_at DESC LIMIT 5000",
     ).bind(windowStart).all(),
     env.DB.prepare(
@@ -233,6 +233,14 @@ export async function readOverview(env: WorkerEnvironment) {
       "SELECT deterministic_status, model, COUNT(*) AS count FROM playlist_readiness_assessments " +
       "WHERE assessed_at >= ? GROUP BY deterministic_status, model",
     ).bind(windowStart).all(),
+    env.DB.prepare(
+      "SELECT outcome, COUNT(*) AS count FROM jev_assessment_attempts " +
+      "WHERE assessment_type = 'playlist_readiness' AND attempted_at >= ? GROUP BY outcome",
+    ).bind(windowStart).all(),
+    env.DB.prepare(
+      "SELECT outcome, COUNT(*) AS count FROM jev_assessment_attempts " +
+      "WHERE assessment_type = 'capture_on_demand' AND attempted_at >= ? GROUP BY outcome",
+    ).bind(windowStart).all(),
   ]);
 
   const missing = await readMissingActiveAssets(env, active, windowStart);
@@ -246,11 +254,15 @@ export async function readOverview(env: WorkerEnvironment) {
   const captureUsageSummary = buildCaptureUsageSummary(captureTargetSummaries.filter((target) => target.capture_type !== "api-dashboard"), captureUsage, budgetMs, now);
   const captureIntelligence = {
     mode: env.CAPTURE_ANALYSIS_MODE === "automatic" ? "automatic" : env.CAPTURE_ANALYSIS_MODE === "shadow" ? "shadow" : "disabled",
-    decisions: summarizeCaptureIntelligenceDecisions(captureDecisionEvidenceRows.results ?? [], now),
+    decisions: summarizeCaptureIntelligenceDecisions(
+      captureDecisionEvidenceRows.results ?? [], now, captureAssessmentAttemptRows.results ?? [],
+    ),
     quality_reasons: summarizeCaptureQualityReasons(captureQualityReasonRows.results ?? []),
     runtime_sources: summarizeCaptureRuntimeSources(captureReadinessOutcomeRows.results ?? []),
     readiness_outcomes: summarizeCaptureReadinessOutcomes(captureReadinessOutcomeRows.results ?? []),
-    playlist_readiness_assessments: summarizePlaylistReadinessAssessments(playlistReadinessAssessmentRows.results ?? []),
+    playlist_readiness_assessments: summarizePlaylistReadinessAssessments(
+      playlistReadinessAssessmentRows.results ?? [], playlistReadinessAttemptRows.results ?? [],
+    ),
   };
   const activePlaylist = active && typeof active.playlist_id === "string" && typeof active.revision === "string"
     ? { ...active, effective_revision: (await readPlaylistContent(env, active.playlist_id, active.revision, now)).effective_revision }

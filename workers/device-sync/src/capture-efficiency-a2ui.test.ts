@@ -31,15 +31,16 @@ const efficiency = {
         policy_versions: [{ version: "capture-policy-v3-auto-skip", assessments: 8 }],
         model_versions: [{ model: "jev-2", assessments: 8 }],
         automatic_schedule_actions: { pending: 1, applied: 2, cancelled: 3 },
+        on_demand_attempts: { total: 5, succeeded: 4, failed: 1, failure_rate: 0.2 },
         skip_suggestions: {
-          total: 3, confidence_qualified: 1, recorded_defer_actions: 0, observed_count: 2,
+          total: 3, distinct_targets: 2, confidence_qualified: 1, recorded_defer_actions: 0, observed_count: 2,
           changed: 1, unchanged: 1, failed: 0, validator_unchanged: 0, budget_deferred: 0,
-          unobserved: 1, screenshot_outcome_count: 2, unchanged_screenshot_rate: 0.5,
+          unobserved: 1, mature_unobserved: 1, screenshot_outcome_count: 2, unchanged_screenshot_rate: 0.5,
         },
       },
       quality_reasons: { incomplete: { loading: 1, missing_content: 1, authentication: 0, layout: 0, other: 0, unspecified: 0 }, incomplete_total: 2 },
       runtime_sources: {
-        total_samples: 10, measured_samples: 4, reserve_estimated_samples: 5, unknown_samples: 1,
+        total_samples: 10, measured_samples: 4, measured_successful_samples: 3, measured_failed_samples: 1, reserve_estimated_samples: 5, unknown_samples: 1,
         measured_header_coverage: 0.4,
         browser_ms_header_status: { present: 4, missing: 4, invalid: 0, unavailable: 1, legacy_unknown: 1 },
         readiness_modes: { domcontentloaded: { attempts: 8, failed: 0 }, selector: { attempts: 2, failed: 1 } },
@@ -52,6 +53,7 @@ const efficiency = {
         assessment_count: 2,
         deterministic_status: { ready: 1, review: 1, blocked: 0 },
         model_versions: [{ model: "jev-2", assessments: 2 }],
+        attempts: { total: 2, succeeded: 1, failed: 1, failure_rate: 0.5 },
       },
     },
   },
@@ -81,12 +83,12 @@ test("Capture Efficiency summarizes usage, JEV outcomes, reviewed candidate qual
     {
       label: "Browser Run time sources",
       value: "Measured 2m 0s · reserve-estimated 1m 0s",
-      detail: "Last 30 days: 4 of 10 attempts include provider-reported usage (40% header coverage). Reported 0m 0s · reserve-estimated 0m 0s · request elapsed 0m 0s. Billable usage: unknown from the response. Header missing 4 · invalid 0 · unavailable 1 · older unclassified 1. Reserve estimates are not treated as measurements.",
+      detail: "Last 30 days: 4 of 10 attempts include provider-reported usage (40% header coverage): 3 successful · 1 failed. Reported 0m 0s · reserve-estimated 0m 0s · request elapsed 0m 0s. Billable usage: unknown from the response. Header present 4 · missing 4 · invalid 0 · unavailable 1 · older unclassified 1. Reserve estimates are not treated as measurements.",
     },
     {
       label: "JEV capture advice",
       value: "8 assessments · 3 skip suggestions · 1 pass the confidence gate",
-      detail: "0 candidate assessment opportunities · 0 provider failures. Recommendations: 0 capture now · 0 skip once · 0 other. Deterministic ineligibility: 0 stale screenshot · 0 missing history · 0 unstable · 0 capture fault · 0 recommendation not qualified. Scheduled mode: automatic. Skip suggestions: 1 unchanged · 1 changed · 0 failed · 0 budget-deferred · 0 validator-only · 1 unobserved. Automatic one-time skips: 2 applied · 1 pending · 3 cancelled. Persistent intervals and reserves remain operator-controlled. Overall 2 outcomes pending; 1 older than 48 hours. Policies: capture-policy-v3-auto-skip: 8.",
+      detail: "One-off capture assessments: 4 succeeded · 1 failed (20% failure rate). 0 scheduled assessment opportunities · 0 provider failures. Recommendations: 0 capture now · 0 skip once · 0 other. Deterministic ineligibility: 0 stale screenshot · 0 missing history · 0 unstable · 0 capture fault · 0 recommendation not qualified. Scheduled mode: automatic. Skip suggestions across 2 targets: 1 unchanged · 1 changed · 0 failed · 0 budget-deferred · 0 validator-only · 1 unobserved (1 older than 48 hours). Automatic one-time skips: 2 applied · 1 pending · 3 cancelled. Persistent intervals and reserves remain operator-controlled. Overall 2 outcomes pending; 1 older than 48 hours. Policies: capture-policy-v3-auto-skip: 8.",
     },
     {
       label: "Reviewed JEV suggestions",
@@ -105,8 +107,8 @@ test("Capture Efficiency summarizes usage, JEV outcomes, reviewed candidate qual
     },
     {
       label: "JEV playlist readiness",
-      value: "2 assessments",
-      detail: "Deterministic status at assessment: 1 ready · 1 review · 0 blocked. Models: jev-2: 2. Advice is revision-bound and does not change activation checks.",
+      value: "2 successful assessments · 2 attempts",
+      detail: "Attempts: 1 succeeded · 1 failed (50% failure rate). Deterministic status at successful assessment: 1 ready · 1 review · 0 blocked. Models: jev-2: 2. Advice is revision-bound and does not change activation checks.",
     },
   ]);
   assert.equal(message.createSurface.components.filter((component) => component.component === "Card").length, 6);
@@ -138,7 +140,7 @@ test("Capture Efficiency A2UI renders as safe, read-only text and keeps an empty
   assert.match(container.textContent ?? "", /<img src=x onerror=alert\(1\)>/);
   assert.equal(container.querySelectorAll("button").length, 0);
   assert.match(container.textContent ?? "", /No reviewed screenshots from JEV skip suggestions yet/);
-  assert.match(container.textContent ?? "", /No JEV playlist-readiness assessments in the last 30 days/);
+  assert.match(container.textContent ?? "", /No JEV playlist-readiness attempts in the last 30 days/);
   assert.match(container.querySelector(".capture-efficiency-a2ui")?.getAttribute("aria-label") ?? "", /capture efficiency/i);
   dom.window.close();
 });
