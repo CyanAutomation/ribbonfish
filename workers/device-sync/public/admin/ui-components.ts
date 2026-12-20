@@ -363,6 +363,91 @@ export interface RecordCardOptions {
   ownerDocument?: Document;
 }
 
+export interface RecordFocusSnapshot {
+  recordId: string;
+  actionId: string;
+  container: HTMLElement;
+}
+
+export interface RecordFocusManagerOptions {
+  /** Stable roots whose record markup may be replaced during a refresh. */
+  containers: HTMLElement[];
+  /** Focus this stable target when the captured record is no longer present. */
+  fallbackTarget?: HTMLElement;
+  /** Resolve a fallback target after renderers that replace their heading node. */
+  getFallbackTarget?: () => HTMLElement | null;
+  /** Focus this action on the same record when the original action disappeared. */
+  fallbackActionId?: string;
+}
+
+export interface RecordFocusManager {
+  capture(): RecordFocusSnapshot | null;
+  restore(snapshot: RecordFocusSnapshot | null): boolean;
+}
+
+/** Preserve focus by stable record and action keys while a responsive record list is rebuilt. */
+export function createRecordFocusManager(options: RecordFocusManagerOptions): RecordFocusManager {
+  const findByData = (root: ParentNode, selector: string, dataName: string, value: string): HTMLElement | null =>
+    [...root.querySelectorAll<HTMLElement>(selector)].find((element) => element.dataset[dataName] === value) ?? null;
+
+  const canFocus = (element: HTMLElement | null): element is HTMLElement =>
+    Boolean(element && !element.hasAttribute("disabled") && !element.hidden);
+
+  const openAncestorDisclosures = (target: HTMLElement, record: HTMLElement) => {
+    for (let ancestor = target.parentElement; ancestor && record.contains(ancestor); ancestor = ancestor.parentElement) {
+      if (ancestor.localName === "details" && !(target.localName === "summary" && target.parentElement === ancestor)) {
+        (ancestor as HTMLDetailsElement).open = true;
+      }
+    }
+  };
+
+  return {
+    capture() {
+      const activeElement = options.containers[0]?.ownerDocument.activeElement;
+      if (!activeElement) return null;
+      const container = options.containers.find((candidate) => candidate.contains(activeElement));
+      if (!container) return null;
+      const record = activeElement.closest<HTMLElement>("[data-record-id]");
+      const action = activeElement.closest<HTMLElement>("[data-record-action]");
+      if (!record || !action || !container.contains(record) || !container.contains(action)) return null;
+      const recordId = record.dataset.recordId;
+      const actionId = action.dataset.recordAction;
+      if (!recordId || !actionId) return null;
+      return { recordId, actionId, container };
+    },
+    restore(snapshot) {
+      if (!snapshot) return false;
+      const containers = [snapshot.container, ...options.containers.filter((container) => container !== snapshot.container)];
+      const records = containers.flatMap((container) => {
+        const record = findByData(container, "[data-record-id]", "recordId", snapshot.recordId);
+        return record ? [record] : [];
+      });
+      const focusInRecord = (record: HTMLElement, actionId: string): boolean => {
+        const target = findByData(record, "[data-record-action]", "recordAction", actionId);
+        if (!canFocus(target)) return false;
+        openAncestorDisclosures(target, record);
+        target.focus({ preventScroll: true });
+        return record.ownerDocument.activeElement === target;
+      };
+      for (const record of records) {
+        if (focusInRecord(record, snapshot.actionId)) return true;
+      }
+      if (options.fallbackActionId) {
+        for (const record of records) {
+          if (focusInRecord(record, options.fallbackActionId)) return true;
+        }
+      }
+      const fallbackTarget = options.getFallbackTarget?.() ?? options.fallbackTarget;
+      if (fallbackTarget) {
+        if (!fallbackTarget.hasAttribute("tabindex")) fallbackTarget.tabIndex = -1;
+        fallbackTarget.focus({ preventScroll: true });
+        return fallbackTarget.ownerDocument.activeElement === fallbackTarget;
+      }
+      return false;
+    },
+  };
+}
+
 /** Render the common responsive record card used by playlist, device, and activity lists. */
 export function createRecordCard(options: RecordCardOptions): HTMLElement {
   const ownerDocument = options.ownerDocument ?? document;

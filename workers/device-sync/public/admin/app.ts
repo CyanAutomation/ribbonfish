@@ -29,6 +29,7 @@ import {
   createBrandLockup,
   createActionGroup,
   createLoadingIndicator,
+  createRecordFocusManager,
   createRecordCard,
   createRefreshCoordinator,
   createToolbar,
@@ -68,6 +69,11 @@ requiredElement(document, "#ribbonfish-loading").replaceWith(ribbonfishLoading.e
 const fleetSummary = requiredElement(document, "#fleet-summary");
 const fleetAttention = requiredElement(document, "#fleet-attention");
 const fleetDataAsOf = requiredElement(document, "#fleet-data-as-of");
+const deviceRecordFocusManager = createRecordFocusManager({
+  containers: [requiredElement(document, "#devices"), requiredElement(document, "#devices-mobile")],
+  getFallbackTarget: () => document.querySelector<HTMLElement>("#device-title"),
+  fallbackActionId: "toggle-enabled",
+});
 const confirmDialog = requiredElement(document, "#confirm-dialog");
 const confirmTitle = requiredElement(document, "#confirm-title");
 const confirmDescription = requiredElement(document, "#confirm-description");
@@ -204,6 +210,7 @@ function renderResponsiveRecords({
   cardActionField = "Actions",
   cardClass = "data-card",
   cardHiddenFields = [],
+  recordKey = null,
 }) {
   const valuesFor = (record, layout) => fields.map((field) => ({
     ...field,
@@ -211,6 +218,7 @@ function renderResponsiveRecords({
   }));
   const rows = records.map((record) => {
     const row = node("tr");
+    if (recordKey) row.dataset.recordId = String(recordKey(record));
     valuesFor(record, "table").forEach(({ label, value }) => row.append(cell(label, value)));
     return row;
   });
@@ -245,6 +253,7 @@ function renderResponsiveRecords({
       className: cardClass,
       ownerDocument: cards.ownerDocument,
     });
+    if (recordKey) card.dataset.recordId = String(recordKey(record));
     cards.append(card);
   });
 }
@@ -661,6 +670,7 @@ function renderAvailableSites(targets, selectedIDs = null) {
 
 function deviceActionButtons(device, layout) {
   const toggle = button(device.enabled ? "Disable" : "Enable", device.enabled ? "secondary" : "primary");
+  toggle.dataset.recordAction = "toggle-enabled";
   toggle.addEventListener("click", async () => {
     const nextEnabled = !device.enabled;
     const actionName = nextEnabled ? "Enable" : "Disable";
@@ -689,6 +699,7 @@ function deviceActionButtons(device, layout) {
 
   const buttons = [toggle];
   const remove = button("Delete device", "danger");
+  remove.dataset.recordAction = "delete";
   remove.addEventListener("click", async () => {
     try {
       const confirmed = await confirmBeforeAction(
@@ -708,6 +719,7 @@ function deviceActionButtons(device, layout) {
   const moreActions = [remove];
   if (device.auth_type !== "key") {
     const rotate = button("Rotate device token", "danger");
+    rotate.dataset.recordAction = "rotate-token";
     rotate.addEventListener("click", async () => {
       try {
         const { confirmed, result } = await confirmAction(
@@ -730,9 +742,12 @@ function deviceActionButtons(device, layout) {
     });
     moreActions.push(rotate);
   }
+  const disclosure = actionDisclosure(`More actions for ${device.device_id}`, moreActions);
+  const disclosureSummary = disclosure.querySelector("summary");
+  if (disclosureSummary) disclosureSummary.dataset.recordAction = "more-actions";
   return createActionGroup([
     ...buttons,
-    actionDisclosure(`More actions for ${device.device_id}`, moreActions),
+    disclosure,
   ], {
     label: `Actions for device ${device.device_id}`,
     className: layout === "card" ? "card-actions" : "table-actions",
@@ -758,7 +773,9 @@ function healthBadge(health) {
 
 function healthDetails(device) {
   const details = node("details", undefined, "device-health-details");
-  details.append(node("summary", "Health details"));
+  const summary = node("summary", "Health details");
+  summary.dataset.recordAction = "health-details";
+  details.append(summary);
   const content = node("div", undefined, "device-health-details__content");
   content.append(node("p", "Open to load device health and recent history.", "muted"));
   details.append(content);
@@ -810,7 +827,9 @@ function healthDetails(device) {
 
 function deviceDetails(device, activePlaylist) {
   const details = node("details", undefined, "device-details");
-  details.append(node("summary", "Device details"));
+  const summary = node("summary", "Device details");
+  summary.dataset.recordAction = "device-details";
+  details.append(summary);
   let playlist: HTMLElement | string = "Not reported";
   if (device.health?.applied_playlist_id) {
     playlist = node("span", undefined, "device-details__playlist");
@@ -840,6 +859,7 @@ function deviceDetails(device, activePlaylist) {
 }
 
 function renderDevices(devices, activePlaylist) {
+  const focusSnapshot = deviceRecordFocusManager.capture();
   renderResponsiveRecords({
     tableSelector: "#devices",
     cardsSelector: "#devices-mobile",
@@ -868,7 +888,9 @@ function renderDevices(devices, activePlaylist) {
     },
     cardTitleField: "Device",
     cardStatusField: "Status",
+    recordKey: (device) => device.device_id,
   });
+  deviceRecordFocusManager.restore(focusSnapshot);
 }
 
 function pendingRequestActions(request, layout) {

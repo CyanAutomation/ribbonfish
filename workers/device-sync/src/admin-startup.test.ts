@@ -763,6 +763,103 @@ test("site and device deletion send explicit requests", async () => {
   }
 });
 
+test("device refresh restores focus to the same action in desktop rows and mobile cards", async () => {
+  for (const { smallScreen, selector } of [
+    { smallScreen: false, selector: "#devices" },
+    { smallScreen: true, selector: "#devices-mobile" },
+  ]) {
+    const { dom, window, overview, requests } = openConsole([], { smallScreen });
+    try {
+      await settle();
+      await navigate(window, () => { window.location.hash = "#device-section"; });
+      const refreshWithoutMovingFocus = () => window.document.querySelector("#reload")
+        .dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
+      overview.active_playlist = { playlist_id: "operations", revision: "r1", effective_revision: "r1" };
+      overview.devices = [
+        { device_id: "pi-office", enabled: true, auth_type: "legacy", health: { status: "stale", sync_status: "warning" } },
+        { device_id: "pi-lobby", enabled: true, auth_type: "key", health: {
+          status: "healthy", sync_status: "ok", applied_playlist_id: "operations", applied_revision: "r1",
+        } },
+      ];
+      refreshWithoutMovingFocus();
+      await settle();
+
+      const container = window.document.querySelector<HTMLElement>(selector);
+      assert.ok(container);
+      const recordOrder = () => [...container.querySelectorAll("[data-record-id]")]
+        .map((record) => record.getAttribute("data-record-id"));
+      const initialOrder = recordOrder();
+      const selected = container.querySelector<HTMLButtonElement>("[data-record-id='pi-office'] [data-record-action='delete']");
+      assert.ok(selected, `the ${smallScreen ? "mobile" : "desktop"} view exposes the fake device's delete action`);
+      const selectedDisclosure = selected.closest<HTMLDetailsElement>("details");
+      assert.ok(selectedDisclosure);
+      selectedDisclosure.open = true;
+      selected.focus();
+      assert.equal(window.document.activeElement, selected, "the fake device action owns focus before refresh starts");
+      const previousRequestCount = requests.length;
+
+      overview.devices[0].health = {
+        status: "healthy", sync_status: "ok", applied_playlist_id: "operations", applied_revision: "r1",
+      };
+      overview.devices[1].health = { status: "stale", sync_status: "warning" };
+      overview.devices.reverse();
+      refreshWithoutMovingFocus();
+      assert.equal(window.document.activeElement, selected, "the synthetic refresh event leaves device focus in place");
+      await settle();
+
+      const replacement = container.querySelector<HTMLButtonElement>("[data-record-id='pi-office'] [data-record-action='delete']");
+      assert.ok(replacement);
+      assert.notEqual(replacement, selected, "refresh replaces the rendered action node");
+      assert.notDeepEqual(recordOrder(), initialOrder, "the fake device changes move the focused record to a new position");
+      assert.equal(window.document.activeElement, replacement);
+      assert.equal(replacement.closest<HTMLDetailsElement>("details")?.open, true);
+      assert.deepEqual(requests.slice(previousRequestCount).filter(({ options }) =>
+        ["POST", "PATCH", "DELETE"].includes((options.method ?? "GET").toUpperCase())), []);
+    } finally {
+      dom.window.close();
+    }
+  }
+});
+
+test("device refresh uses deliberate focus fallbacks when an action or device disappears", async () => {
+  const { dom, window, overview, requests } = openConsole();
+  try {
+    await settle();
+    await navigate(window, () => { window.location.hash = "#device-section"; });
+    const refreshWithoutMovingFocus = () => window.document.querySelector("#reload")
+      .dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
+    overview.devices = [{ device_id: "pi-office", enabled: true, auth_type: "legacy", health: { status: "healthy" } }];
+    refreshWithoutMovingFocus();
+    await settle();
+
+    const rotate = window.document.querySelector<HTMLButtonElement>("#devices [data-record-id='pi-office'] [data-record-action='rotate-token']");
+    assert.ok(rotate);
+    const rotateDisclosure = rotate.closest<HTMLDetailsElement>("details");
+    assert.ok(rotateDisclosure);
+    rotateDisclosure.open = true;
+    rotate.focus();
+    const beforeActionDisappears = requests.length;
+    overview.devices[0].auth_type = "key";
+    refreshWithoutMovingFocus();
+    await settle();
+    assert.equal(window.document.activeElement?.getAttribute("data-record-action"), "toggle-enabled");
+    assert.equal(window.document.activeElement?.closest("[data-record-id]")?.getAttribute("data-record-id"), "pi-office");
+
+    const toggle = window.document.activeElement;
+    assert.equal(window.document.querySelector("#device-section").hidden, false);
+    assert.equal(window.document.querySelector("#device-title").tabIndex, -1);
+    overview.devices = [];
+    refreshWithoutMovingFocus();
+    await settle();
+    assert.notEqual(window.document.activeElement, toggle);
+    assert.equal(window.document.activeElement.id, "device-title");
+    assert.deepEqual(requests.slice(beforeActionDisappears).filter(({ options }) =>
+      ["POST", "PATCH", "DELETE"].includes((options.method ?? "GET").toUpperCase())), []);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("playlist revisions stay grouped and refresh errors can be dismissed", async () => {
   const { dom, window, overview, setFailure } = openConsole();
   try {
