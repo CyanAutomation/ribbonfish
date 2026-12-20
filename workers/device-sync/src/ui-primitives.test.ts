@@ -24,6 +24,7 @@ import {
   createToolbar,
   createPlaylistSyncStatus,
   setPageHeaderMetadata,
+  createRecordFocusManager,
 } from "../public/admin/ui-components.ts";
 import { createSingleFlight } from "../public/admin/single-flight.ts";
 import { requiredElement, requiredElements, requiredFormControl } from "../public/admin/dom.ts";
@@ -33,6 +34,121 @@ function requiredMatch<T extends Element>(root: ParentNode, selector: string): T
   if (!match) throw new Error(`Expected test markup matching ${selector}`);
   return match;
 }
+
+test("record focus manager restores the same action in a rebuilt record and reopens its disclosure", () => {
+  const dom = new JSDOM("<!doctype html><html><body><h2 id=heading tabindex=-1>Device fleet</h2><div id=records></div></body></html>");
+  const { document } = dom.window;
+  const records = requiredMatch<HTMLElement>(document, "#records");
+  const makeRecord = (id: string, includeDelete = true) => {
+    const record = document.createElement("article");
+    record.dataset.recordId = id;
+    const toggle = document.createElement("button");
+    toggle.dataset.recordAction = "toggle-enabled";
+    toggle.textContent = "Disable";
+    record.append(toggle);
+    const disclosure = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.dataset.recordAction = "more-actions";
+    summary.textContent = `More actions for ${id}`;
+    disclosure.append(summary);
+    if (includeDelete) {
+      const remove = document.createElement("button");
+      remove.dataset.recordAction = "delete";
+      remove.textContent = "Delete";
+      disclosure.append(remove);
+    }
+    record.append(disclosure);
+    return record;
+  };
+  records.append(makeRecord("pi-office"));
+  const selected = requiredMatch<HTMLButtonElement>(records, "[data-record-id='pi-office'] [data-record-action='delete']");
+  const disclosure = selected.closest<HTMLDetailsElement>("details");
+  assert.ok(disclosure);
+  disclosure.open = true;
+  selected.focus();
+  const manager = createRecordFocusManager({
+    containers: [records],
+    fallbackTarget: requiredMatch<HTMLElement>(document, "#heading"),
+    fallbackActionId: "toggle-enabled",
+  });
+  const snapshot = manager.capture();
+
+  records.replaceChildren(makeRecord("pi-lobby"), makeRecord("pi-office"));
+  assert.equal(manager.restore(snapshot), true);
+  assert.equal(document.activeElement?.getAttribute("data-record-action"), "delete");
+  assert.equal(document.activeElement?.closest("[data-record-id]")?.getAttribute("data-record-id"), "pi-office");
+  assert.equal(document.activeElement?.closest("details")?.hasAttribute("open"), true);
+  dom.window.close();
+});
+
+test("record focus manager falls back to the record primary action or stable heading", () => {
+  const dom = new JSDOM("<!doctype html><html><body><h2 id=heading tabindex=-1>Device fleet</h2><div id=records></div></body></html>");
+  const { document } = dom.window;
+  const records = requiredMatch<HTMLElement>(document, "#records");
+  const makeRecord = (id: string, includeDelete = true) => {
+    const record = document.createElement("article");
+    record.dataset.recordId = id;
+    const toggle = document.createElement("button");
+    toggle.dataset.recordAction = "toggle-enabled";
+    toggle.textContent = "Disable";
+    record.append(toggle);
+    if (includeDelete) {
+      const remove = document.createElement("button");
+      remove.dataset.recordAction = "delete";
+      remove.textContent = "Delete";
+      record.append(remove);
+    }
+    return record;
+  };
+  const heading = requiredMatch<HTMLElement>(document, "#heading");
+  const manager = createRecordFocusManager({
+    containers: [records],
+    fallbackTarget: heading,
+    fallbackActionId: "toggle-enabled",
+  });
+  records.append(makeRecord("pi-office"));
+  requiredMatch<HTMLButtonElement>(records, "[data-record-action='delete']").focus();
+  const snapshot = manager.capture();
+
+  records.replaceChildren(makeRecord("pi-office", false));
+  assert.equal(manager.restore(snapshot), true);
+  assert.equal(document.activeElement?.getAttribute("data-record-action"), "toggle-enabled");
+
+  records.replaceChildren(makeRecord("pi-lobby"));
+  assert.equal(manager.restore(snapshot), true);
+  assert.equal(document.activeElement, heading);
+  dom.window.close();
+});
+
+test("record focus manager restores the same action in the alternate responsive surface", () => {
+  const dom = new JSDOM("<!doctype html><html><body><h2 id=heading>Device fleet</h2><div id=desktop></div><div id=mobile hidden></div></body></html>");
+  const { document } = dom.window;
+  const desktop = requiredMatch<HTMLElement>(document, "#desktop");
+  const mobile = requiredMatch<HTMLElement>(document, "#mobile");
+  const makeRecord = () => {
+    const record = document.createElement("article");
+    record.dataset.recordId = "pi-office";
+    const remove = document.createElement("button");
+    remove.dataset.recordAction = "delete";
+    remove.textContent = "Delete";
+    record.append(remove);
+    return record;
+  };
+  desktop.append(makeRecord());
+  const selected = requiredMatch<HTMLButtonElement>(desktop, "[data-record-action='delete']");
+  selected.focus();
+  const manager = createRecordFocusManager({ containers: [desktop, mobile] });
+  const snapshot = manager.capture();
+
+  desktop.replaceChildren(makeRecord());
+  mobile.replaceChildren(makeRecord());
+  desktop.hidden = true;
+  mobile.hidden = false;
+  assert.equal(manager.restore(snapshot), true);
+  assert.equal(mobile.contains(document.activeElement), true);
+  assert.equal(document.activeElement?.getAttribute("data-record-action"), "delete");
+  dom.window.close();
+});
 
 test("definition lists render reusable, semantic label and value pairs", () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>");
