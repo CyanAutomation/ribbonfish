@@ -13,7 +13,7 @@ Use this skill when reviewing changed JavaScript or TypeScript, finding unused c
 
 - Fallow is installed as a dev dependency in `workers/device-sync/`; run it from that directory so it reads the package manifest, TypeScript projects, and installed dependencies.
 - Fallow analyzes JavaScript and TypeScript. It does not analyze the Go agent or Python deployment tools. Use the Go and Raspberry Pi skills for those areas.
-- The repository root has no `package.json`. A broader scan can use `npx fallow --root ../..`, but package resolution may be incomplete there. Treat the Worker package scan as authoritative for Worker dependencies.
+- The repository root has no `package.json`. The four repository-level TypeScript files in `.github/scripts/` are not part of the Worker audit; the workflow-lint and skill-validation jobs test those scripts separately. Do not treat the Worker scan as proof of root-script coverage or create a second dependency installation merely for those scripts.
 - The Worker requires Node 26. Use the repository's Node 26 runtime for npm commands and tests.
 
 ## Choose the right analysis
@@ -21,13 +21,13 @@ Use this skill when reviewing changed JavaScript or TypeScript, finding unused c
 From `workers/device-sync/`:
 
 ```sh
-npx fallow --format json --quiet
-npx fallow health --report-only --format json --quiet
+./node_modules/.bin/fallow --format json --quiet
+./node_modules/.bin/fallow health --report-only --format json --quiet
 npm run fallow:audit -- --base origin/main --format json --quiet
-npx fallow dead-code --format json --quiet
-npx fallow dupes --format json --quiet
-npx fallow architecture --format json --quiet
-npx fallow health --hotspots --targets --format json --quiet
+./node_modules/.bin/fallow dead-code --format json --quiet
+./node_modules/.bin/fallow dupes --format json --quiet
+./node_modules/.bin/fallow architecture --format json --quiet
+./node_modules/.bin/fallow health --hotspots --targets --format json --quiet
 ```
 
 For a coverage-aware audit, collect Node's V8 coverage while running the tests and pass that directory to Fallow:
@@ -35,7 +35,7 @@ For a coverage-aware audit, collect Node's V8 coverage while running the tests a
 ```sh
 coverage_dir=$(mktemp -d)
 NODE_V8_COVERAGE="$coverage_dir" npm test
-npx fallow audit --base origin/main --coverage "$coverage_dir"
+./node_modules/.bin/fallow audit --base origin/main --coverage "$coverage_dir"
 ```
 
 - The default `fallow` run combines dead-code, architecture, duplication, and health analysis across the package.
@@ -47,7 +47,7 @@ npx fallow audit --base origin/main --coverage "$coverage_dir"
 ## Fix findings safely
 
 - Treat unused files, exports, types, and dependencies as candidates. Check package scripts, Worker entry points, generated admin assets, HTML route paths, tests, documentation, and dynamic references before removing them.
-- For a specific candidate, run `npx fallow dead-code --trace <path>:<symbol> --format json --quiet`. For dependencies, use `npx fallow dead-code --trace-dependency <name> --format json --quiet`.
+- For a specific candidate, run `./node_modules/.bin/fallow dead-code --trace <path>:<symbol> --format json --quiet`. For dependencies, use `./node_modules/.bin/fallow dead-code --trace-dependency <name> --format json --quiet`.
 - The Worker admin panel is built from `public/admin/app.ts` into generated assets. A root-relative asset URL such as `/admin/app.js` is resolved by the Worker at runtime and can look unresolved to a source-only scan.
 - Add a dependency only when source imports it directly and the package needs it at build or runtime. A transitive install is not a substitute for a direct manifest entry.
 - Refactor complexity findings by extracting cohesive helpers and preserving observable behavior. Do not lower a score by moving branching into unrelated functions or suppressing a finding without a documented reason.

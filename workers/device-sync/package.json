@@ -29,7 +29,7 @@
     "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "fallow": "^3.57.0",
+    "fallow": "3.59.1",
     "jsdom": "^31.2.0",
     "parse5": "^8.1.1",
     "postcss": "^8.5.35",
