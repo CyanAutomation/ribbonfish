@@ -443,11 +443,11 @@ export function summarize(result) {
 
 function hasUniqueHead(prefix, expected) {
   try {
-    // Fallow reports abbreviated heads. Resolve that prefix to exactly the
-    // checked-out commit instead of accepting a textual prefix match alone.
-    const matches = execFileSync('git', ['rev-parse', '--disambiguate=' + prefix],
+    // Fallow reports abbreviated heads. Resolve the prefix as a commit so
+    // non-commit objects with the same prefix do not create false ambiguity.
+    const resolved = execFileSync('git', ['rev-parse', '--verify', prefix + '^{commit}'],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    return matches === expected;
+    return resolved === expected;
   } catch {
     return false;
   }

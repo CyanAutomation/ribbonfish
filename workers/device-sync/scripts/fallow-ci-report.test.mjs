@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -338,6 +338,41 @@ test('CLI logs captured tool diagnostics with workflow commands disabled', () =>
     const missing = spawnSync(process.execPath, [script, input, '0', currentHead, currentHead, join(dir, 'missing-output.json'), join(dir, 'missing-stderr'), '3.59.1'], { encoding: 'utf8', env });
     assert.equal(missing.status, 2);
     assert.equal(existsSync(join(dir, 'missing-output.json')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('head prefix verification ignores non-commit objects that share the prefix', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fallow-head-prefix-'));
+  const script = fileURLToPath(new URL('./fallow-ci-report.mjs', import.meta.url));
+  const currentHead = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const prefix = currentHead.slice(0, 7);
+  const realGit = process.env.PATH.split(':').map(path => join(path, 'git')).find(existsSync);
+  assert.ok(realGit);
+  const input = join(dir, 'audit.json');
+  const proxy = join(dir, 'git');
+  try {
+    writeFileSync(input, JSON.stringify({ ...sample('pass'), base_ref: currentHead, head_sha: prefix }));
+    writeFileSync(proxy, [
+      '#!/bin/sh',
+      `if [ "$1" = "rev-parse" ] && [ "$2" = "--disambiguate=${prefix}" ]; then`,
+      `  printf '%s\\n%s\\n' '${currentHead}' '0000000000000000000000000000000000000000'`,
+      '  exit 0',
+      'fi',
+      `if [ "$1" = "rev-parse" ] && [ "$2" = "--verify" ] && [ "$3" = '${prefix}^{commit}' ]; then`,
+      `  printf '%s\\n' '${currentHead}'`,
+      '  exit 0',
+      'fi',
+      `exec '${realGit}' "$@"`,
+      '',
+    ].join('\n'));
+    chmodSync(proxy, 0o755);
+    const run = spawnSync(process.execPath,
+      [script, input, '0', currentHead, currentHead, '', '', '3.59.1'],
+      { encoding: 'utf8', env: { ...process.env, PATH: dir + ':' + process.env.PATH } });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, /## Fallow: Clean/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
