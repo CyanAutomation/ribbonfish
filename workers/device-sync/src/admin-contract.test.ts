@@ -127,6 +127,19 @@ test("JSON request operations document body size and media type errors", async (
   }
 });
 
+test("management asset responses declare the complete private cache policy", async () => {
+  const specification = await loadContract();
+  const assetRead = specification.paths!["/admin/api/assets/{sha256}"]!.get as {
+    responses: Record<string, {
+      headers?: Record<string, { schema?: { const?: string } }>;
+    }>;
+  };
+  assert.equal(
+    assetRead.responses["200"]?.headers?.["Cache-Control"]?.schema?.const,
+    "private, no-store",
+  );
+});
+
 test("declared methods match the Worker method guards", async () => {
   const specification = await loadContract();
   const paths = Object.entries(specification.paths!);
