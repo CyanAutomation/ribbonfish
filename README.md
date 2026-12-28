@@ -125,13 +125,17 @@ legacy credentials, uploads content-addressed PNGs, stages playlist revisions,
 activates or rolls back to an existing revision, and shows recent audit events.
 `GET /healthz` returns a minimal status for external uptime checks.
 
-Cloudflare Access restricts the production Worker to members of the Cloudflare
-account. Its admin routes also require the authenticated Access identity in
-the Worker runtime, and management audit events store that identity as the
-actor. No public development Worker is deployed. The default device-sync
+Cloudflare Access restricts the production Worker to the configured operator
+policy. The management Worker also requires the authenticated Access identity
+to match `ADMIN_ALLOWED_EMAILS`; management audit events store that identity as
+the actor. No public development Worker is deployed. The default device-sync
 `wrangler.toml` configuration keeps `ADMIN_ENABLED` set to `false`. The panel is
 read from fixed keys in the private production R2 bucket; local development uses
-Wrangler's local D1/R2 emulation.
+Wrangler's local D1/R2 emulation. The privileged API contract and its route
+inventory are in
+[`workers/device-sync/openapi.management.yaml`](workers/device-sync/openapi.management.yaml).
+Device enrollment, telemetry, playlist, and asset routes have separate
+per-device authentication and are documented in the worker README.
 See [`workers/device-sync/README.md`](workers/device-sync/README.md) for
 deployment and API details.
 

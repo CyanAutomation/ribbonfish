@@ -279,39 +279,130 @@ after two missed intervals and shows pending recovery attempts.
 
 ## Management API
 
-All management routes require the management surface to be enabled and an
-authorized identity from the configured access provider. Restrict that policy
-to intended administrators. Local development bypasses the external identity
-check only in Wrangler's local mode.
+The browser panel at `/admin/` and the JSON routes share the same production
+authorization boundary. The complete privileged API contract is
+[`openapi.management.yaml`](openapi.management.yaml). It records request and
+response shapes, status codes, validation limits, pagination, side effects, and
+retry guidance. It covers only `/admin/api` on the separate management Worker;
+it is not a public device API specification.
+
+In production, Cloudflare Access must admit the request and the Worker must
+read an identity whose email exactly matches `ADMIN_ALLOWED_EMAILS`
+(case-insensitive). The administrator surface has no independent API token or
+per-route OAuth scopes. Missing Access identity returns plain-text 401, and an
+identity outside the allowlist returns plain-text 403. Local development
+bypasses the external identity check only in Wrangler's local mode. The main
+device-sync Worker keeps `ADMIN_ENABLED=false`, so its `/admin` paths return
+404.
+
+JSON application errors are `{ "error": "..." }`; Access and method errors
+are plain text. API responses use private, no-store headers. There is no
+`Idempotency-Key` support: GETs are safe to retry, but check current state or
+the audit trail before replaying a state-changing request after a timeout.
+Uploading identical PNG bytes is content-addressed and returns the existing
+digest with 200.
 
 | Method and path | Behavior |
 | --- | --- |
-| `GET /admin/` | Browser management panel |
 | `GET /admin/api/overview` | Devices, playlist revisions, current pointer, missing active assets, unresolved asset integrity issues, recent audit events, and capture usage forecast |
 | `GET /admin/api/capture-forecast` | Current daily Ribbonfish Browser Run usage, free-plan quota, and per-site forecast; read-only |
+| `GET /admin/api/intervals` | Supported capture and rotation values and defaults |
+| `GET /admin/api/capture-decisions` | Latest non-pending decision for enabled capture targets; at most 1,000 rows |
+| `POST /admin/api/jev/capture-assessment` | Request an advisory assessment for `{capture_id}`; rate limited and recorded, with no schedule mutation |
+| `POST /admin/api/jev/playlist-readiness-assessment` | Record an advisory assessment for `{playlist_id, revision}`; deterministic blockers still control activation |
+| `GET /admin/api/enrollment-requests` | List unexpired pending device requests, including the physical fingerprint |
+| `POST /admin/api/enrollment-requests/{request_id}/approve` | Approve the exact pending public key; body `{}` |
+| `POST /admin/api/enrollment-requests/{request_id}/reject` | Reject the exact pending request; body `{}` |
+| `POST /admin/api/enrollment-codes` | Create a legacy one-time code with `{"expires_in_minutes":30}`; returned once |
+| `GET /admin/api/api-dashboards` | List at most 100 API-rendered dashboards and bounded recent metrics |
+| `POST /admin/api/api-dashboards` | Create an API-rendered dashboard from a name, source configuration, viewport, and optional 60/300-second interval |
+| `PATCH /admin/api/api-dashboards/{dashboard_id}` | Update dashboard name, enabled state, interval, viewport, or sources |
+| `POST /admin/api/capture-sites` | Register or restore a URL/viewport target; a new target starts at 24 hours pending schedule review |
 | `GET /admin/api/captures/{capture_id}/duration-samples` | Bounded per-attempt Browser Run duration samples and source-separated summary; read-only |
-| `GET /admin/api/intervals` | Supported screenshot and rotation interval values and defaults |
+| `POST /admin/api/captures/{capture_id}/quality-review` | Upsert a retained screenshot quality label, optionally with a reason for `incomplete` |
+| `POST /admin/api/captures/{capture_id}/skip-once` | Confirm an eligible screenshot skip bound to the exact due timestamp; returns 202. Do not use on API-dashboard targets: the current dispatcher ignores their skip approvals |
+| `PATCH /admin/api/captures/{capture_id}/name` | Set or clear a site's optional display name |
+| `PATCH /admin/api/captures/{capture_id}/readiness` | Set or clear an optional CSS readiness selector without changing schedule |
+| `PATCH /admin/api/captures/{capture_id}` | Review or change a target schedule; body `{"capture_interval_seconds":21600}` |
+| `DELETE /admin/api/captures/{capture_id}` | Disable a screenshot site or API dashboard and cancel queued work; existing playlist images and history remain |
+| `POST /admin/api/captures/{capture_id}/run` | Queue a screenshot or dashboard render now; response confirms acceptance only and queue/rate/budget controls still apply |
+| `POST /admin/api/assets` | Upload one PNG body with `Content-Type: image/png`; returns SHA-256 and byte size |
+| `GET /admin/api/assets/{sha256}` | Read a private PNG referenced by a playlist, target, or retained capture history |
+| `POST /admin/api/playlists` | Stage an immutable revision from PNG assets and/or reviewed capture site IDs |
+| `GET /admin/api/playlists/{playlist_id}/{revision}/readiness` | Read deterministic activation blockers, device update needs, and stored assessment |
+| `GET /admin/api/playlists/{playlist_id}/{revision}` | Read a revision and its ordered image and capture references |
+| `DELETE /admin/api/playlists/{playlist_id}` | Delete every revision of an inactive playlist and its D1 references; active playlist is protected |
+| `PUT /admin/api/active-playlist` | Activate or roll back to an existing revision; readiness is checked again |
 | `GET /admin/api/devices/{device_id}/health` | Latest validated report, current derived health status, and up to 50 recent health transitions |
 | `GET /admin/api/devices/{device_id}/health-history?limit=100&since={unix_ms}` | Five-minute health samples and health transitions; default window is 30 days, maximum 500 rows per stream |
-| `GET /admin/api/enrollment-requests` | List unexpired pending device requests, including the physical fingerprint |
-| `POST /admin/api/enrollment-requests/{request_id}/approve` | Approve the exact pending public key; body: `{}` |
-| `POST /admin/api/enrollment-requests/{request_id}/reject` | Reject the exact pending request; body: `{}` |
-| `POST /admin/api/enrollment-codes` | Legacy provisioning API; create a one-time code with `{"expires_in_minutes":30}` |
+| `POST /admin/api/devices/{device_id}/rotate` | Replace a legacy token and return it once; key-based devices need a new approval |
 | `PATCH /admin/api/devices/{device_id}` | Enable or disable a device; body: `{"enabled":false}` |
-| `DELETE /admin/api/devices/{device_id}` | Permanently remove a device and its health history; pending enrollment requests for its ID are rejected |
-| `POST /admin/api/devices/{device_id}/rotate` | Replace a legacy device token and return it once; key-based devices use a new approval to change identity |
-| `POST /admin/api/assets` | Upload one PNG body with `Content-Type: image/png`; returns its SHA-256 and byte size |
-| `GET /admin/api/assets/{sha256}` | Preview a PNG that is referenced by a playlist revision |
-| `POST /admin/api/capture-sites` | Register a URL and viewport independently; new sites start with the default daily schedule pending review |
-| `DELETE /admin/api/captures/{capture_id}` | Remove a site from management and stop queued or future screenshots; existing playlist images and capture history remain |
-| `POST /admin/api/playlists` | Stage an immutable playlist revision with PNG assets and/or reviewed capture site IDs |
-| `POST /admin/api/captures/{capture_id}/run` | Queue a capture now; normal queue, rate, and budget controls still apply |
-| `PATCH /admin/api/captures/{capture_id}` | Review or change a target schedule; body: `{"capture_interval_seconds":21600}` |
-| `PATCH /admin/api/captures/{capture_id}/readiness` | Set or clear an optional CSS readiness selector without changing its schedule; body: `{"wait_for_selector":"main .ready"}` |
-| `GET /admin/api/playlists/{playlist_id}/{revision}` | Read a revision and its ordered image and capture references for editing |
-| `DELETE /admin/api/playlists/{playlist_id}` | Delete all revisions of an inactive playlist and its D1 image references; the active playlist is protected |
-| `PUT /admin/api/active-playlist` | Activate or roll back to an existing revision; body: `{"playlist_id":"operations","revision":"r-…"}` |
-| `GET /healthz` | Minimal readiness check; returns 503 if the active playlist or any referenced R2 object is missing |
+| `DELETE /admin/api/devices/{device_id}` | Permanently remove a device and health history; pending enrollment requests for its ID are rejected |
+
+The browser panel uses these same routes and server-side validators:
+
+| UI flow | Programmatic routes |
+| --- | --- |
+| Fleet overview, forecast summary, recent decisions, enrollment queue, and dashboard list | `GET /admin/api/overview`, `/admin/api/capture-decisions`, `/admin/api/enrollment-requests`, `/admin/api/api-dashboards`, `/admin/api/intervals` |
+| Site registration and settings | `POST /admin/api/capture-sites`; `PATCH /admin/api/captures/{capture_id}`, `/name`, and `/readiness`; `DELETE /admin/api/captures/{capture_id}` |
+| Capture workbench | `POST /admin/api/captures/{capture_id}/run`, `/quality-review`, and `/skip-once`; `POST /admin/api/jev/capture-assessment` |
+| Playlist editing and activation | `POST /admin/api/assets`, `POST /admin/api/playlists`, `GET /admin/api/playlists/{playlist_id}/{revision}`, `GET .../readiness`, `GET /admin/api/assets/{sha256}`, `POST /admin/api/jev/playlist-readiness-assessment`, `PUT /admin/api/active-playlist`, `DELETE /admin/api/playlists/{playlist_id}` |
+| Device health and administration | `GET /admin/api/devices/{device_id}/health` and `/health-history`; `PATCH` or `DELETE /admin/api/devices/{device_id}`; `POST /admin/api/devices/{device_id}/rotate` |
+| API dashboard setup and maintenance | `GET` and `POST /admin/api/api-dashboards`; `PATCH /admin/api/api-dashboards/{dashboard_id}`; `POST /admin/api/captures/{capture_id}/run`; `DELETE /admin/api/captures/{capture_id}` |
+| Enrollment decisions | `GET /admin/api/enrollment-requests`; `POST /admin/api/enrollment-requests/{request_id}/approve` or `/reject`; legacy provisioning through `POST /admin/api/enrollment-codes` |
+
+Tabs, selected rows, expanded panels, image zoom, confirmation dialogs, and
+unsaved form drafts are browser presentation state; they do not represent
+server-side domain changes. The UI consumes the forecast projection from the
+overview, so the standalone `GET /admin/api/capture-forecast` is also useful
+for API clients. The detailed cursor-based `GET
+/admin/api/captures/{capture_id}/duration-samples` is API-only; the panel shows
+its bounded summary through the overview instead. These are presentation/read
+choices, not missing management actions.
+
+Confirmed follow-up proposal, outside this documentation-only contract change:
+thread the authenticated operator through manual capture queue requests and
+append an audit event for `POST /admin/api/captures/{capture_id}/run` (also used
+by API dashboard Quick Actions). The current handler creates or reuses a
+queued job but does not attribute that request in `audit_events`. The route
+exists and is Access-protected; only the audit trail needs a separately scoped
+change.
+
+Also scope a follow-up to reject API-dashboard targets in
+`POST /admin/api/captures/{capture_id}/skip-once` (or deliberately implement
+dashboard skip consumption). The current route can accept and audit a
+qualifying API-dashboard approval, but the dispatcher consumes skip approvals
+only for browser-screenshot targets; API-dashboard renders therefore continue
+on schedule. The browser UI only offers this action for screenshot targets.
+
+The router applies `ADMIN_ENABLED`, Access identity, and
+`ADMIN_ALLOWED_EMAILS` checks in `src/admin.ts` before dispatch. Request size
+and JSON parsing are shared through `src/admin-request.ts`; capture URL,
+viewport, selector, and interval validation live in the shared capture and
+interval modules. Playlist payloads, dashboard sources, and device signatures
+are validated by their server modules. Browser controls do not replace those
+checks.
+
+### Device synchronization boundary
+
+The separate Worker configured by `wrangler.toml` serves the device protocol;
+it keeps `/admin` disabled. `GET /healthz` is an existing minimal readiness
+check and is unauthenticated. The device data routes use enrollment credentials
+or per-device authentication:
+
+- `POST /v1/enroll` consumes a legacy one-time provisioning code.
+- `POST /v1/enrollment-requests` verifies an Ed25519-signed device request;
+  it grants no content access until an administrator approves the exact key.
+- `POST /v1/telemetry`, `GET /v2/playlist`, and `GET /v3/playlist` authenticate
+  each enabled device using its Ed25519 signature or legacy bearer token.
+- `GET /v2/assets/{sha256}` applies the same per-device authentication and only
+  serves assets assigned to the active playlist. R2 is not public.
+
+The management `GET /admin/api/assets/{sha256}` has a separate Access and
+allowlist boundary and only returns an asset that is referenced by a playlist,
+capture target, or retained capture history. Neither route grants direct R2
+access. `GET /healthz` reports only `{ "status": "ok" }` or
+`{ "status": "degraded" }`; a degraded response has status 503.
 
 `GET /admin/api/capture-forecast` returns `generated_at`, `plan`, `quota_scope`,
 `other_account_usage_included`, `daily_usage`, and a `forecast` object. The
