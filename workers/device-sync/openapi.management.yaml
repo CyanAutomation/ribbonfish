@@ -1,0 +1,1527 @@
+openapi: 3.1.0
+info:
+  title: Ribbonfish Privileged Management API
+  version: 1.0.0
+  description: |
+    Contract for the privileged `/admin/api` routes served by the separate
+    `ribbonfish-mgmt` Worker. This contract is for authorized administrators;
+    it is not the public device synchronization API.
+
+    Production requests must pass the Cloudflare Access policy and the Worker
+    must obtain an Access identity whose email exactly matches an entry in
+    `ADMIN_ALLOWED_EMAILS` (case-insensitive comparison). The API has one
+    administrator capability and no per-route OAuth scopes or standalone
+    bearer token. The Worker requires an Access identity with an allowlisted
+    email. A service-token-only request has not been verified to provide that
+    identity and is not documented as a supported alternate credential.
+    Missing identity returns plain-text 401; an identity outside the allowlist
+    returns plain-text 403. Operations that append an audit event store the
+    authenticated operator. Assessment records are separate evidence and do
+    not imply that every request has an audit row.
+
+    `wrangler.management.toml` enables these routes with
+    `ADMIN_ENABLED=true` and `ADMIN_ACCESS_REQUIRED=true`. The separate
+    device-sync Worker configured by `wrangler.toml` keeps
+    `ADMIN_ENABLED=false`; its `/admin` routes return plain-text 404. Device
+    routes remain separate: enrollment and telemetry are device/provisioning
+    operations, playlist and asset reads use per-device authentication, and
+    `GET /v2/assets/{sha256}` only serves assets assigned to the active
+    playlist. R2 is private; this contract does not grant direct bucket access.
+
+    JSON request bodies are limited to 64 KiB; PNG uploads are limited to 32
+    MiB. JSON success and application-error responses use private, no-store
+    headers. Application errors have `{ "error": "..." }`. Access and method
+    errors are plain text. There is no `Idempotency-Key` support. GET requests
+    are safe to retry. Do not blindly replay a state-changing request after a
+    timeout; first check the current domain state or audit trail. Uploading the
+    same PNG bytes again is content-addressed and returns the existing digest
+    with 200 rather than creating a second object.
+x-contract-boundary:
+  privileged-worker: ribbonfish-mgmt
+  device-sync-admin-enabled: false
+  access-controls:
+    - Cloudflare Access policy
+    - ADMIN_ALLOWED_EMAILS exact email allowlist
+  storage:
+    - D1 is accessed only by the Worker bindings
+    - R2 assets are private and accessed through authorized Worker routes
+  device-asset-scope: Active playlist assignments and current or placeholder capture assets only
+tags:
+  - name: Management
+    description: Access-protected operator and domain actions.
+paths:
+  /admin/api/overview:
+    get:
+      tags: [Management]
+      operationId: getManagementOverview
+      summary: Read fleet and management overview
+      description: Read-only snapshot of devices, playlist revisions, active assets, audit events, capture targets, and bounded capture-efficiency summaries. Collections are bounded by the implementation; this endpoint has no cursor pagination.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Overview snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Overview' }
+  /admin/api/capture-forecast:
+    get:
+      tags: [Management]
+      operationId: getCaptureForecast
+      summary: Read the current screenshot usage forecast
+      description: >-
+        Read-only forecast for Ribbonfish captures. `daily_usage` and the
+        projection cover this service's captures, not other Browser Run
+        workloads in the Cloudflare account.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Current usage and forecast.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureForecast' }
+  /admin/api/intervals:
+    get:
+      tags: [Management]
+      operationId: getIntervalCatalog
+      summary: Read supported capture and playlist intervals
+      description: Read-only catalog used by the panel's schedule and rotation controls; the Worker validates updates against the same interval definitions.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Supported values and defaults.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IntervalCatalog' }
+  /admin/api/capture-decisions:
+    get:
+      tags: [Management]
+      operationId: listCaptureDecisions
+      summary: Read the latest non-pending decision per enabled capture target
+      description: Returns at most 1,000 rows. No cursor is provided.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Latest capture decisions.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/CaptureDecision' }
+  /admin/api/jev/capture-assessment:
+    post:
+      tags: [Management]
+      operationId: assessCapture
+      summary: Request an on-demand capture assessment
+      description: Advisory assessment only. Records a bounded attempt result and applies a per-operator rate limit; it does not change the capture schedule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [capture_id]
+              properties:
+                capture_id: { type: string, format: uuid }
+            example: { capture_id: '00000000-0000-4000-8000-000000000000' }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Assessment and operator-confirmation eligibility.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureAssessment' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/UpstreamFailure' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/api/jev/playlist-readiness-assessment:
+    post:
+      tags: [Management]
+      operationId: assessPlaylistReadiness
+      summary: Request a playlist-readiness assessment
+      description: Stores advisory assessment evidence for a revision. Deterministic readiness blockers remain authoritative for activation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [playlist_id, revision]
+              properties:
+                playlist_id: { $ref: '#/components/schemas/Identifier' }
+                revision: { $ref: '#/components/schemas/Identifier' }
+            example: { playlist_id: sample, revision: r-sample }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Deterministic readiness with the latest stored assessment, if any.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistReadiness' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/UpstreamFailure' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/api/enrollment-requests:
+    get:
+      tags: [Management]
+      operationId: listEnrollmentRequests
+      summary: List unexpired pending enrollment requests
+      description: Returns pending requests, ordered by creation time and device ID. Each request includes its physical-key fingerprint; no pagination cursor is implemented.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Pending enrollment requests.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/EnrollmentRequest' }
+  /admin/api/enrollment-requests/{request_id}/approve:
+    parameters:
+      - $ref: '#/components/parameters/RequestID'
+    post:
+      tags: [Management]
+      operationId: approveEnrollmentRequest
+      summary: Approve the exact pending device public key
+      description: Enables or updates the device identity associated with the pending request and records the operator. Approval is one-time; a repeated or expired decision returns 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false }
+            example: {}
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Enrollment decision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnrollmentDecision' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/enrollment-requests/{request_id}/reject:
+    parameters:
+      - $ref: '#/components/parameters/RequestID'
+    post:
+      tags: [Management]
+      operationId: rejectEnrollmentRequest
+      summary: Reject the exact pending enrollment request
+      description: Records an operator decision. A repeated or expired decision returns 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false }
+            example: {}
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Enrollment decision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnrollmentDecision' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/enrollment-codes:
+    post:
+      tags: [Management]
+      operationId: createEnrollmentCode
+      summary: Create a legacy one-time provisioning code
+      description: Returns the code once and stores only its hash. Each request creates a new code; this operation has no idempotency key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expires_in_minutes]
+              properties:
+                expires_in_minutes: { type: integer, minimum: 1, maximum: 1440 }
+            example: { expires_in_minutes: 30 }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '201':
+          description: >-
+            Newly created code. Treat `code` as a one-time secret.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnrollmentCode' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+  /admin/api/api-dashboards:
+    get:
+      tags: [Management]
+      operationId: listApiDashboards
+      summary: List configured API dashboards
+      description: Returns at most 100 dashboards with normalized configuration, source status, and bounded recent metrics. No pagination cursor is implemented.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Configured API dashboards.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ApiDashboard' }
+    post:
+      tags: [Management]
+      operationId: createApiDashboard
+      summary: Create an API-rendered dashboard
+      description: >-
+        Creates an enabled dashboard capture target with a private placeholder
+        asset and an audit event. Source host validation uses
+        `API_STATUS_ALLOWED_HOSTS` when configured.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApiDashboardCreate' }
+            example:
+              name: Operations status
+              capture_interval_seconds: 300
+              width: 1920
+              height: 1080
+              sources:
+                - id: status
+                  provider: atlassian-statuspage
+                  display_name: Service status
+                  enabled: true
+                  hostname: status.example
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '201':
+          description: Dashboard created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiDashboardCreated' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/api/api-dashboards/{dashboard_id}:
+    parameters:
+      - $ref: '#/components/parameters/DashboardID'
+    patch:
+      tags: [Management]
+      operationId: updateApiDashboard
+      summary: Update an API dashboard
+      description: Applies one or more supplied fields and records the operator. The body must contain at least one supported field; no field is changed when validation fails.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApiDashboardUpdate' }
+            example: { enabled: true, capture_interval_seconds: 300 }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Dashboard updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capture_id, updated]
+                properties:
+                  capture_id: { type: string, format: uuid }
+                  updated: { const: true }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/capture-sites:
+    post:
+      tags: [Management]
+      operationId: createCaptureSite
+      summary: Register a webpage capture site
+      description: Registers or restores a canonical URL and viewport target. A new target starts at the default 24-hour interval and is not schedule-reviewed; it is not scheduled until referenced by the active playlist. Repeating a registration may restore a previously removed matching target.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [url, viewport]
+              properties:
+                url: { type: string, format: uri, maxLength: 2048, description: Public HTTPS URL without embedded credentials, private hosts, or non-standard ports. }
+                viewport: { $ref: '#/components/schemas/Viewport' }
+            example:
+              url: https://status.example/
+              viewport: { width: 1280, height: 720 }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Existing matching target restored or returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureSite' }
+        '201':
+          description: New target registered.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureSite' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/api/captures/{capture_id}/duration-samples:
+    parameters:
+      - $ref: '#/components/parameters/CaptureID'
+    get:
+      tags: [Management]
+      operationId: getCaptureDurationSamples
+      summary: Read retained per-attempt Browser Run duration samples
+      description: >-
+        `since` is Unix milliseconds and is clamped to 90-day retention. `limit`
+        defaults to 50 and is 1–100. `before` and `before_sample_id` must be
+        supplied together as the next-page cursor. The summary reads at most
+        50,000 rows and reports `summary_truncated`.
+      parameters:
+        - name: since
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: Inclusive Unix timestamp in milliseconds; future values are rejected.
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: before
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: >-
+            Sample timestamp cursor; pair with `before_sample_id`.
+        - name: before_sample_id
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 128 }
+          description: >-
+            Sample ID cursor; pair with `before`.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Duration summary and one bounded page of samples.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureDurationPage' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/captures/{capture_id}/quality-review:
+    parameters:
+      - $ref: '#/components/parameters/CaptureID'
+    post:
+      tags: [Management]
+      operationId: reviewCaptureQuality
+      summary: Label a retained screenshot's quality
+      description: >-
+        Upserts a review for one retained browser-screenshot job and records the
+        reviewer. A reason is accepted only for `incomplete`; this does not
+        alter capture scheduling.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id, quality]
+              properties:
+                job_id: { type: string, format: uuid }
+                quality: { type: string, enum: [complete, incomplete, uncertain] }
+                reason: { type: [string, 'null'], enum: [loading, missing_content, authentication, layout, other, null] }
+            example: { job_id: '00000000-0000-4000-8000-000000000001', quality: incomplete, reason: missing_content }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Stored quality label.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureQualityReview' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/captures/{capture_id}/skip-once:
+    parameters:
+      - $ref: '#/components/parameters/CaptureID'
+    post:
+      tags: [Management]
+      operationId: confirmCaptureSkipOnce
+      summary: Confirm one eligible screenshot skip
+      description: >-
+        Confirms the exact due-time-bound skip after the server rechecks
+        eligibility. Advances that due opportunity only; it does not change the
+        persistent interval. This action is for browser-screenshot targets. The
+        current route can accept a qualifying API-dashboard target, but the
+        dispatcher does not consume skip approvals for API dashboards; do not
+        use it for them. No idempotency key is accepted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [due_at]
+              properties:
+                due_at: { type: integer, minimum: 0, description: Unix timestamp in milliseconds. }
+            example: { due_at: 2000000000000 }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '202':
+          description: One-time skip confirmed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SkipConfirmation' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/captures/{capture_id}/name:
+    parameters:
+      - $ref: '#/components/parameters/CaptureID'
+    patch:
+      tags: [Management]
+      operationId: updateCaptureName
+      summary: Set or clear a capture site's display name
+      description: >-
+        Empty or whitespace-only `name` clears the optional display name. The
+        accepted single-line value is at most 120 characters.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 120 }
+            example: { name: Operations status }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Updated display name; null means cleared.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capture_id, name]
+                properties:
+                  capture_id: { type: string, format: uuid }
+                  name: { type: [string, 'null'], maxLength: 120 }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/captures/{capture_id}/readiness:
+    parameters:
+      - $ref: '#/components/parameters/CaptureID'
+    patch:
+      tags: [Management]
+      operationId: updateCaptureReadinessSelector
+      summary: Set or clear a screenshot readiness selector
+      description: >-
+        Set a CSS selector to wait for before capture, or send null/empty text
+        to restore the existing `domcontentloaded` behavior. This does not
+        change the screenshot schedule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [wait_for_selector]
+              properties:
+                wait_for_selector: { type: [string, 'null'], maxLength: 256 }
+            example: { wait_for_selector: 'main .ready' }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Effective selector; null means the default readiness mode.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capture_id, wait_for_selector]
+                properties:
+                  capture_id: { type: string, format: uuid }
+                  wait_for_selector: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/captures/{capture_id}:
+    parameters:
+      - $ref: '#/components/parameters/CaptureID'
+    patch:
+      tags: [Management]
+      operationId: updateCaptureInterval
+      summary: Review or change a screenshot site's interval
+      description: Sets the shared target interval and marks the schedule reviewed. Supported values are 900, 1800, 3600, 10800, 21600, 43200, and 86400 seconds. Targets can be shared by playlist revisions.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [capture_interval_seconds]
+              properties:
+                capture_interval_seconds: { type: integer, enum: [900, 1800, 3600, 10800, 21600, 43200, 86400] }
+            example: { capture_interval_seconds: 21600 }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: New target interval.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capture_id, capture_interval_seconds]
+                properties:
+                  capture_id: { type: string, format: uuid }
+                  capture_interval_seconds: { type: integer }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Management]
+      operationId: removeCaptureSite
+      summary: Disable a capture site or API dashboard
+      description: >-
+        Disables the capture target and cancels its queued job; future capture
+        or dashboard-render work stops. Existing playlist images and capture
+        history are retained. A repeated removal returns the current removed
+        state when the row still exists.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Removal result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capture_id, removed]
+                properties:
+                  capture_id: { type: string, format: uuid }
+                  removed: { type: boolean }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/captures/{capture_id}/run:
+    parameters:
+      - $ref: '#/components/parameters/CaptureID'
+    post:
+      tags: [Management]
+      operationId: requestCaptureRun
+      summary: Queue one capture or dashboard render now
+      description: >-
+        Queues a screenshot or API-dashboard render job subject to normal queue,
+        rate, and budget controls.
+        The response confirms queue acceptance, not capture completion. No
+        idempotency key is accepted; check job state before retrying after an
+        uncertain timeout. The current handler does not append an
+        actor-attributed audit event for this request; see the separately scoped
+        auditability follow-up in the worker README.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '202':
+          description: Capture job accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureJobAccepted' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/api/assets:
+    post:
+      tags: [Management]
+      operationId: uploadPngAsset
+      summary: Upload a PNG asset
+      description: >-
+        Send the PNG bytes as the request body with `Content-Type: image/png`.
+        Assets are content-addressed in private R2. A new object returns 201;
+        an already stored identical object returns 200.
+      requestBody:
+        required: true
+        content:
+          image/png:
+            schema: { type: string, format: binary }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Identical content already existed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetUploaded' }
+        '201':
+          description: New content stored.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetUploaded' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+  /admin/api/assets/{sha256}:
+    parameters:
+      - $ref: '#/components/parameters/SHA256'
+    get:
+      tags: [Management]
+      operationId: getPlaylistAsset
+      summary: Read a referenced PNG asset through management
+      description: Returns a private PNG only when the digest is referenced by a playlist, capture target, or retained capture history. This route does not expose the R2 bucket.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: PNG content.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: "private, no-store" }
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/playlists:
+    post:
+      tags: [Management]
+      operationId: stagePlaylistRevision
+      summary: Stage an immutable playlist revision
+      description: >-
+        Creates a new revision from ordered image digests and/or reviewed
+        capture site IDs. It verifies PNG objects and does not activate the
+        revision. Up to 256 items are accepted; omitted `rotation_interval`
+        defaults to `90s`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlaylistCreate' }
+            example:
+              id: sample
+              rotation_interval: 90s
+              assets:
+                - { sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', size: 1234 }
+              captures: []
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '201':
+          description: New immutable revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistRevisionCreated' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+  /admin/api/playlists/{playlist_id}/{revision}/readiness:
+    parameters:
+      - $ref: '#/components/parameters/PlaylistID'
+      - $ref: '#/components/parameters/Revision'
+    get:
+      tags: [Management]
+      operationId: getPlaylistReadiness
+      summary: Read deterministic readiness before activation
+      description: Reports missing assets, disabled or unreviewed capture items, enabled devices that would need the revision, and any stored advisory assessment. The activation route independently checks blockers again.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Playlist readiness assessment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistReadiness' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/playlists/{playlist_id}/{revision}:
+    parameters:
+      - $ref: '#/components/parameters/PlaylistID'
+      - $ref: '#/components/parameters/Revision'
+    get:
+      tags: [Management]
+      operationId: getPlaylistRevision
+      summary: Read an immutable playlist revision
+      description: Returns ordered image and capture references for editing. This is not a paginated endpoint; a revision contains at most 256 items.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Revision and ordered content references.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaylistRevision' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/playlists/{playlist_id}:
+    parameters:
+      - $ref: '#/components/parameters/PlaylistID'
+    delete:
+      tags: [Management]
+      operationId: deleteInactivePlaylist
+      summary: Delete an inactive playlist and its revisions
+      description: Deletes every revision and its D1 references; it does not delete R2 bytes immediately. The active playlist is protected and returns 409. The action is audited.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Deleted playlist count.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [playlist_id, deleted_revisions]
+                properties:
+                  playlist_id: { $ref: '#/components/schemas/Identifier' }
+                  deleted_revisions: { type: integer, minimum: 1 }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/active-playlist:
+    put:
+      tags: [Management]
+      operationId: activatePlaylistRevision
+      summary: Activate or roll back to a playlist revision
+      description: Changes the active playlist pointer after checking deterministic readiness and records the previous pointer in the audit event. The path has no idempotency key; activating an already active revision still represents an operator action.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [playlist_id, revision]
+              properties:
+                playlist_id: { $ref: '#/components/schemas/Identifier' }
+                revision: { $ref: '#/components/schemas/Identifier' }
+            example: { playlist_id: sample, revision: r-sample }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: New active pointer.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActivePlaylist' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/devices/{device_id}/health-history:
+    parameters:
+      - $ref: '#/components/parameters/DeviceID'
+    get:
+      tags: [Management]
+      operationId: getDeviceHealthHistory
+      summary: Read bounded device health history
+      description: >-
+        Returns health samples and transitions independently limited to `limit`
+        rows each. `since` defaults to the trailing 30-day retention window and
+        is clamped to that window. No cursor is implemented.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - name: since
+          in: query
+          schema: { type: integer, minimum: 0 }
+          description: Unix timestamp in milliseconds; future values are rejected.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Bounded health samples and events.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceHealthHistory' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/devices/{device_id}/health:
+    parameters:
+      - $ref: '#/components/parameters/DeviceID'
+    get:
+      tags: [Management]
+      operationId: getDeviceHealth
+      summary: Read current device health and recent transitions
+      description: Returns the latest validated report and up to 50 health events.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Current health state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceHealth' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/api/devices/{device_id}/rotate:
+    parameters:
+      - $ref: '#/components/parameters/DeviceID'
+    post:
+      tags: [Management]
+      operationId: rotateLegacyDeviceCredential
+      summary: Rotate a legacy device bearer credential
+      description: Invalidates the prior legacy token and returns the replacement once. Key-based devices must use a new enrollment approval and receive 409. No idempotency key is accepted; do not replay after an uncertain timeout.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false }
+            example: {}
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: New credential; store it securely because it is not returned again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceCredentialRotated' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/devices/{device_id}:
+    parameters:
+      - $ref: '#/components/parameters/DeviceID'
+    patch:
+      tags: [Management]
+      operationId: setDeviceEnabled
+      summary: Enable or disable one device
+      description: Sets device enrollment state and records the operator. Disabled devices cannot authenticate to device-sync routes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+            example: { enabled: false }
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: New device state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceState' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Management]
+      operationId: deleteDevice
+      summary: Permanently remove a device
+      description: Deletes the device and its health history and rejects pending enrollment requests for that device ID. This operation is audited.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '200':
+          description: Device removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, deleted]
+                properties:
+                  device_id: { $ref: '#/components/schemas/Identifier' }
+                  deleted: { const: true }
+        '404': { $ref: '#/components/responses/NotFound' }
+components:
+  parameters:
+    CaptureID:
+      name: capture_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid, pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' }
+      example: '00000000-0000-4000-8000-000000000000'
+    DashboardID:
+      name: dashboard_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 36, maxLength: 36, pattern: '^[0-9a-fA-F-]{36}$' }
+      example: '00000000-0000-4000-8000-000000000000'
+    DeviceID:
+      name: device_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' }
+      example: contract-device
+    PlaylistID:
+      name: playlist_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+      example: contract-playlist
+    RequestID:
+      name: request_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 64, maxLength: 64, pattern: '^[a-f0-9]{64}$' }
+      example: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    Revision:
+      name: revision
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Identifier' }
+      example: contract-revision
+    SHA256:
+      name: sha256
+      in: path
+      required: true
+      schema: { type: string, minLength: 64, maxLength: 64, pattern: '^[a-f0-9]{64}$' }
+      example: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  responses:
+    AccessRequired:
+      description: Cloudflare Access identity is missing or could not be read. This is plain text.
+      content:
+        text/plain:
+          schema: { type: string, const: access required }
+    AdminNotAllowed:
+      description: >-
+        Access identity email is not in `ADMIN_ALLOWED_EMAILS`. This is plain
+        text.
+      content:
+        text/plain:
+          schema: { type: string, const: admin access required }
+    MethodNotAllowed:
+      description: Method is not implemented for this path. This is plain text.
+      headers:
+        Allow:
+          description: Comma-separated methods implemented for this path.
+          schema: { type: string }
+      content:
+        text/plain:
+          schema: { type: string, const: method not allowed }
+    InternalError:
+      description: Unexpected internal failure.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: internal error }
+    InvalidRequest:
+      description: Invalid JSON body, unsupported field, invalid path identifier, query, or content type.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: request body is invalid }
+    NotFound:
+      description: Requested domain record or referenced asset does not exist.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: resource not found }
+    Conflict:
+      description: Current state or an invariant prevents the requested action.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: action conflicts with current state }
+    RateLimited:
+      description: Per-operator on-demand assessment limit was reached.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: too many requests }
+    PayloadTooLarge:
+      description: Request body exceeds the route's byte limit.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: request body too large }
+    UnsupportedMediaType:
+      description: Content-Type does not match the required request body.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: unsupported media type }
+    Unavailable:
+      description: Required queue, built-in asset, or dependent service is temporarily unavailable.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: service temporarily unavailable }
+    UpstreamFailure:
+      description: Assessment provider failed; provider details are sanitized.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: analysis is temporarily unavailable }
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: { type: string }
+    Identifier:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+    Viewport:
+      type: object
+      additionalProperties: false
+      required: [width, height]
+      description: Width and height are also bounded by a total of 3840 × 2160 pixels.
+      properties:
+        width: { type: integer, minimum: 320, maximum: 3840 }
+        height: { type: integer, minimum: 240, maximum: 2160 }
+    Overview:
+      type: object
+      required: [generated_at, environment, devices, playlists, active_playlist, capture_targets, capture_efficiency, asset_health, audit]
+      properties:
+        generated_at: { type: integer, description: Unix milliseconds. }
+        environment: { type: string, enum: [production, development] }
+        devices: { type: array, items: { type: object, additionalProperties: true } }
+        playlists: { type: array, items: { type: object, additionalProperties: true } }
+        active_playlist: { type: [object, 'null'], additionalProperties: true }
+        capture_targets: { type: array, items: { type: object, additionalProperties: true } }
+        capture_efficiency: { type: object, additionalProperties: true }
+        asset_health: { type: object, additionalProperties: true }
+        audit: { type: array, items: { type: object, additionalProperties: true } }
+    CaptureForecast:
+      type: object
+      required: [generated_at, plan, quota_scope, other_account_usage_included, daily_usage, forecast]
+      properties:
+        generated_at: { type: integer, description: Unix milliseconds. }
+        plan: { type: string }
+        quota_scope: { type: string }
+        other_account_usage_included: { type: boolean }
+        daily_usage: { type: object, additionalProperties: true }
+        forecast: { type: object, additionalProperties: true }
+    IntervalCatalog:
+      type: object
+      required: [capture, rotation]
+      properties:
+        capture:
+          type: object
+          required: [unit, default, options]
+          properties:
+            unit: { const: seconds }
+            default: { type: integer, const: 86400 }
+            options: { type: array, items: { type: object, required: [value, label], properties: { value: { type: integer }, label: { type: string } } } }
+        rotation:
+          type: object
+          required: [unit, default, options]
+          properties:
+            unit: { const: duration }
+            default: { type: string, const: 90s }
+            options: { type: array, items: { type: object, required: [value, label], properties: { value: { type: string }, label: { type: string } } } }
+    CaptureDecision:
+      type: object
+      required: [capture_id, due_at, assessed_at, action, reason, policy_version, execution_status]
+      properties:
+        capture_id: { type: string, format: uuid }
+        due_at: { type: integer }
+        assessed_at: { type: integer }
+        action: { type: string }
+        reason: { type: string }
+        policy_version: { type: string }
+        execution_status: { type: [string, 'null'] }
+        suggestion: { type: [string, 'null'] }
+        suggestion_confidence: { type: [number, 'null'] }
+        risk: { type: [object, 'null'], additionalProperties: true }
+        duration_review: { type: [object, 'null'], additionalProperties: true }
+    CaptureAssessment:
+      type: object
+      required: [policy_version, suggestion, suggestion_confidence, risk, duration_review, skip_eligibility]
+      properties:
+        policy_version: { type: string }
+        suggestion: { type: [string, 'null'] }
+        suggestion_confidence: { type: [number, 'null'], minimum: 0, maximum: 1 }
+        risk: { type: [object, 'null'], additionalProperties: true }
+        duration_review: { type: [object, 'null'], additionalProperties: true }
+        skip_eligibility:
+          type: object
+          required: [eligible, reason, due_at]
+          properties:
+            eligible: { type: boolean }
+            reason: { type: [string, 'null'] }
+            due_at: { type: [integer, 'null'] }
+    PlaylistReadiness:
+      type: object
+      required: [status, blockers, devices_to_update, latest_assessment]
+      properties:
+        status: { type: string }
+        blockers: { type: array, items: { type: object, additionalProperties: true } }
+        devices_to_update: { type: array, items: { type: object, additionalProperties: true } }
+        latest_assessment: { type: [object, 'null'], additionalProperties: true }
+      additionalProperties: true
+    EnrollmentRequest:
+      type: object
+      required: [request_id, device_id, fingerprint, created_at, last_seen_at, expires_at, replaces_existing]
+      properties:
+        request_id: { type: string, pattern: '^[a-f0-9]{64}$' }
+        device_id: { $ref: '#/components/schemas/Identifier' }
+        fingerprint: { type: [string, 'null'] }
+        created_at: { type: integer }
+        last_seen_at: { type: integer }
+        expires_at: { type: integer }
+        replaces_existing: { type: boolean }
+    EnrollmentDecision:
+      type: object
+      required: [device_id, status]
+      properties:
+        device_id: { $ref: '#/components/schemas/Identifier' }
+        status: { type: string, enum: [approved, rejected] }
+    EnrollmentCode:
+      type: object
+      required: [code, expires_at]
+      properties:
+        code: { type: string, description: One-time provisioning secret; response only. }
+        expires_at: { type: integer, description: Unix milliseconds. }
+    ApiDashboardSource:
+      type: object
+      required: [id, provider, display_name, enabled, hostname]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 63, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }
+        provider: { type: string, enum: [uptime-kuma, atlassian-statuspage] }
+        display_name: { type: string, minLength: 1, maxLength: 100 }
+        enabled: { type: boolean }
+        hostname: { type: string, pattern: '^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' }
+        slug: { type: string, minLength: 1, maxLength: 64, description: Required when provider is uptime-kuma. }
+        poll_interval_seconds: { type: integer, enum: [60, 300] }
+      allOf:
+        - if:
+            properties:
+              provider: { const: uptime-kuma }
+          then: { required: [slug] }
+    ApiDashboardCreate:
+      type: object
+      additionalProperties: false
+      required: [name, sources]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        capture_interval_seconds: { type: integer, enum: [60, 300], default: 300 }
+        width: { type: integer, minimum: 640, maximum: 3840, default: 1920 }
+        height: { type: integer, minimum: 360, maximum: 2160, default: 1080 }
+        sources:
+          type: array
+          minItems: 1
+          maxItems: 30
+          items: { $ref: '#/components/schemas/ApiDashboardSource' }
+          description: Validated provider source configuration; see docs/api-driven-dashboards.md for provider details.
+    ApiDashboardUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        enabled: { type: boolean }
+        capture_interval_seconds: { type: integer, enum: [60, 300] }
+        width: { type: integer, minimum: 640, maximum: 3840 }
+        height: { type: integer, minimum: 360, maximum: 2160 }
+        sources: { type: array, minItems: 1, maxItems: 30, items: { $ref: '#/components/schemas/ApiDashboardSource' } }
+    ApiDashboardCreated:
+      type: object
+      required: [capture_id, name, capture_interval_seconds, width, height, created]
+      properties:
+        capture_id: { type: string, format: uuid }
+        name: { type: string }
+        capture_interval_seconds: { type: integer, enum: [60, 300] }
+        width: { type: integer }
+        height: { type: integer }
+        created: { const: true }
+    ApiDashboard:
+      type: object
+      required: [capture_id, name, enabled, capture_interval_seconds, viewport_width, viewport_height, stale, configuration, sources, recent_metrics]
+      properties:
+        capture_id: { type: string, format: uuid }
+        name: { type: string }
+        enabled: { type: integer, enum: [0, 1] }
+        capture_interval_seconds: { type: integer, enum: [60, 300] }
+        viewport_width: { type: integer }
+        viewport_height: { type: integer }
+        stale: { type: boolean }
+        current_image: { type: [string, 'null'] }
+        configuration: { type: object, additionalProperties: true }
+        sources: { type: array, items: { type: object, additionalProperties: true } }
+        recent_metrics: { type: object, additionalProperties: true }
+      additionalProperties: true
+    CaptureSite:
+      type: object
+      required: [capture_id, url, capture_interval_seconds, viewport, placeholder_sha256, placeholder_size, schedule_reviewed]
+      properties:
+        capture_id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        capture_interval_seconds: { type: integer }
+        viewport: { $ref: '#/components/schemas/Viewport' }
+        placeholder_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        placeholder_size: { type: integer, minimum: 1 }
+        schedule_reviewed: { type: boolean }
+    CaptureTargetResult:
+      type: object
+      required: [capture_id, url, capture_interval_seconds, viewport, placeholder_sha256, placeholder_size, created, schedule_reviewed_at]
+      properties:
+        capture_id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        capture_interval_seconds: { type: integer }
+        viewport: { $ref: '#/components/schemas/Viewport' }
+        placeholder_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        placeholder_size: { type: integer, minimum: 1 }
+        created: { type: boolean }
+        schedule_reviewed_at: { type: [integer, 'null'] }
+    CaptureDurationPage:
+      type: object
+      required: [capture_id, retained_since, configured_reserve_ms, summary_sample_limit, summary_truncated, summary, samples, next_before, next_before_sample_id]
+      properties:
+        capture_id: { type: string, format: uuid }
+        retained_since: { type: integer }
+        configured_reserve_ms: { type: integer }
+        summary_sample_limit: { type: integer, const: 50000 }
+        summary_truncated: { type: boolean }
+        summary: { type: object, additionalProperties: true }
+        samples: { type: array, maxItems: 100, items: { type: object, additionalProperties: true } }
+        next_before: { type: [integer, 'null'] }
+        next_before_sample_id: { type: [string, 'null'] }
+    CaptureQualityReview:
+      type: object
+      required: [capture_id, job_id, quality, reason, reviewed_at]
+      properties:
+        capture_id: { type: string, format: uuid }
+        job_id: { type: string, format: uuid }
+        quality: { type: string, enum: [complete, incomplete, uncertain] }
+        reason: { type: [string, 'null'], enum: [loading, missing_content, authentication, layout, other, null] }
+        reviewed_at: { type: integer }
+    SkipConfirmation:
+      type: object
+      required: [confirmed, due_at]
+      properties:
+        confirmed: { const: true }
+        due_at: { type: integer }
+    CaptureJobAccepted:
+      type: object
+      required: [job_id, status]
+      properties:
+        job_id: { type: string, format: uuid }
+        status: { type: string }
+    AssetUploaded:
+      type: object
+      required: [sha256, size]
+      properties:
+        sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        size: { type: integer, minimum: 1, maximum: 33554432 }
+    PlaylistCreate:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id: { $ref: '#/components/schemas/Identifier' }
+        rotation_interval: { type: string, enum: [30s, 60s, 90s, 120s, 5m], default: 90s }
+        assets:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [sha256, size]
+            properties:
+              sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+              size: { type: integer, minimum: 1, maximum: 33554432 }
+        captures:
+          type: array
+          maxItems: 256
+          items:
+            type: object
+            additionalProperties: false
+            required: [capture_id]
+            properties:
+              capture_id: { type: string, format: uuid }
+      description: At least one asset or capture is required; combined item count cannot exceed 256.
+    PlaylistRevisionCreated:
+      type: object
+      required: [id, revision, rotation_interval, asset_count, capture_count]
+      properties:
+        id: { $ref: '#/components/schemas/Identifier' }
+        revision: { type: string, pattern: '^r-[a-f0-9]{32}$' }
+        rotation_interval: { type: string, enum: [30s, 60s, 90s, 120s, 5m] }
+        asset_count: { type: integer, minimum: 0 }
+        capture_count: { type: integer, minimum: 0 }
+        captures: { type: array, items: { $ref: '#/components/schemas/CaptureTargetResult' } }
+    PlaylistRevision:
+      type: object
+      required: [playlist_id, revision, rotation_interval, assets]
+      properties:
+        playlist_id: { $ref: '#/components/schemas/Identifier' }
+        revision: { $ref: '#/components/schemas/Identifier' }
+        rotation_interval: { type: string, enum: [30s, 60s, 90s, 120s, 5m] }
+        assets: { type: array, items: { $ref: '#/components/schemas/AssetReference' } }
+        captures: { type: array, items: { $ref: '#/components/schemas/PlaylistCaptureReference' } }
+    AssetReference:
+      type: object
+      required: [sha256, size]
+      properties:
+        sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        size: { type: integer, minimum: 1 }
+    PlaylistCaptureReference:
+      type: object
+      required: [capture_id, url, capture_interval_seconds, viewport, sha256, size, last_success_at, last_error]
+      properties:
+        capture_id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        capture_interval_seconds: { type: integer }
+        viewport: { $ref: '#/components/schemas/Viewport' }
+        sha256: { type: [string, 'null'] }
+        size: { type: [integer, 'null'] }
+        last_success_at: { type: [integer, 'null'] }
+        last_error: { type: [string, 'null'] }
+    ActivePlaylist:
+      type: object
+      required: [active_playlist]
+      properties:
+        active_playlist:
+          type: object
+          required: [playlist_id, revision]
+          properties:
+            playlist_id: { $ref: '#/components/schemas/Identifier' }
+            revision: { $ref: '#/components/schemas/Identifier' }
+    DeviceHealth:
+      type: object
+      required: [device_id, enabled, health_status, received_at, latest, events]
+      properties:
+        device_id: { $ref: '#/components/schemas/Identifier' }
+        enabled: { type: boolean }
+        health_status: { type: string }
+        received_at: { type: [integer, 'null'] }
+        latest: { type: [object, 'null'], additionalProperties: true }
+        events: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/DeviceHealthEvent' } }
+    DeviceHealthHistory:
+      type: object
+      required: [device_id, enabled, since, samples, events]
+      properties:
+        device_id: { $ref: '#/components/schemas/Identifier' }
+        enabled: { type: boolean }
+        since: { type: integer }
+        samples: { type: array, maxItems: 500, items: { type: object, required: [bucket_at, received_at, report], properties: { bucket_at: { type: integer }, received_at: { type: integer }, report: { type: [object, 'null'], additionalProperties: true } } } }
+        events: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/DeviceHealthEvent' } }
+    DeviceHealthEvent:
+      type: object
+      required: [event_id, received_at, event_type, reported_state, error_code, metadata]
+      properties:
+        event_id: { type: string }
+        received_at: { type: integer }
+        event_type: { type: string }
+        reported_state: { type: [string, 'null'] }
+        error_code: { type: [string, 'null'] }
+        metadata: { type: [object, 'null'], additionalProperties: true }
+    DeviceCredentialRotated:
+      type: object
+      required: [device_token]
+      properties:
+        device_token: { type: string, description: One-time replacement credential; response only. }
+    DeviceState:
+      type: object
+      required: [device_id, enabled]
+      properties:
+        device_id: { $ref: '#/components/schemas/Identifier' }
+        enabled: { type: boolean }
