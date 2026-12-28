@@ -253,8 +253,21 @@ test('captured CLI reports keep measured zeros distinct from missing legacy cate
   assert.match(summarize(v3), /Architecture \| Not reported \| Not reported/);
   const v4 = classifyAudit(v4Fixture.report, v4Fixture.process_status,
     v4Fixture.expected_base_sha, v4Fixture.expected_head_sha, '4.0.1', 'enabled');
-  assert.match(summarize(v4), /Architecture \| 0 \| 0/);
+  assert.match(summarize(v4), /Architecture \| Not reported \| Not reported/);
   assert.match(summarize(v4), /Styling \| 0 \| 0/);
+  const artifact = artifactReport(v4, v4Fixture.expected_base_sha, v4Fixture.expected_head_sha);
+  assert.equal(Object.hasOwn(artifact.attribution, 'architecture_introduced'), false);
+  assert.equal(Object.hasOwn(artifact.attribution, 'architecture_inherited'), false);
+});
+
+test('unconfigured architecture checks remain unreported without degrading the audit', () => {
+  const report = sampleV4('pass');
+  report.workspace_diagnostics.push({ kind: 'boundaries-not-configured' });
+  report.workspace_diagnostics.push({ kind: 'rule-packs-not-configured' });
+  const result = classifyAudit(report, 0, base, head, '4.0.1');
+  assert.equal(result.exit, 0, result.reason);
+  assert.match(summarize(result), /Architecture \| Not reported \| Not reported/);
+  assert.equal(Object.hasOwn(artifactReport(result, base, head).attribution, 'architecture_introduced'), false);
 });
 
 test('CLI keeps verdict on summary write failure and isolates raw JSON from workflow commands', () => {

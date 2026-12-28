@@ -12,6 +12,7 @@ const rows = value => Array.isArray(value) && value.every(record);
 const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string');
 const sha = /^[0-9a-f]{40}$/;
 const supportedVersions = new Set(['3.59.1', '4.0.1']);
+const unmeasuredArchitectureDiagnostics = new Set(['boundaries-not-configured', 'rule-packs-not-configured']);
 const maxExamples = 10;
 const maxArtifactFindings = 200;
 
@@ -323,6 +324,8 @@ function isV4Inherited(finding, details) {
 }
 
 function v4ArchitectureAttribution(report) {
+  if (list(report.workspace_diagnostics).some(diagnostic =>
+    unmeasuredArchitectureDiagnostics.has(diagnostic?.kind))) return null;
   const findings = list(report.architecture?.findings);
   let introduced = 0;
   let inherited = 0;
