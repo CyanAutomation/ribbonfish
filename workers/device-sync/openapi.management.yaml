@@ -11,11 +11,13 @@ info:
     must obtain an Access identity whose email exactly matches an entry in
     `ADMIN_ALLOWED_EMAILS` (case-insensitive comparison). The API has one
     administrator capability and no per-route OAuth scopes or standalone
-    bearer token. Use the deployment's configured Cloudflare Access session or
-    service-token flow. Missing identity returns plain-text 401; an identity
-    outside the allowlist returns plain-text 403. Operations that append an
-    audit event store the authenticated operator. Assessment records are
-    separate evidence and do not imply that every request has an audit row.
+    bearer token. The Worker requires an Access identity with an allowlisted
+    email. A service-token-only request has not been verified to provide that
+    identity and is not documented as a supported alternate credential.
+    Missing identity returns plain-text 401; an identity outside the allowlist
+    returns plain-text 403. Operations that append an audit event store the
+    authenticated operator. Assessment records are separate evidence and do
+    not imply that every request has an audit row.
 
     `wrangler.management.toml` enables these routes with
     `ADMIN_ENABLED=true` and `ADMIN_ACCESS_REQUIRED=true`. The separate

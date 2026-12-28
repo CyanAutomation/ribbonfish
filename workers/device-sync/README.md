@@ -295,6 +295,10 @@ bypasses the external identity check only in Wrangler's local mode. The main
 device-sync Worker keeps `ADMIN_ENABLED=false`, so its `/admin` paths return
 404.
 
+A service-token-only request has not been verified to provide the Access
+identity email required by the Worker, so it is not a documented alternate
+credential.
+
 JSON application errors are `{ "error": "..." }`; Access and method errors
 are plain text. API responses use private, no-store headers. There is no
 `Idempotency-Key` support: GETs are safe to retry, but check current state or

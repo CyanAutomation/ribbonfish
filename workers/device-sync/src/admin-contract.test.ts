@@ -5,6 +5,7 @@ import { parse } from "yaml";
 import { handleAdminRequest } from "./admin.ts";
 
 const contractURL = new URL("../openapi.management.yaml", import.meta.url);
+const adminSourceURL = new URL("./admin.ts", import.meta.url);
 const pathParameterExamples: Record<string, string> = {
   capture_id: "00000000-0000-4000-8000-000000000000",
   dashboard_id: "00000000-0000-4000-8000-000000000000",
@@ -14,45 +15,6 @@ const pathParameterExamples: Record<string, string> = {
   revision: "contract-revision",
   sha256: "b".repeat(64),
 };
-
-// Snapshot of the route declarations in admin.ts. The runtime probe below also
-// checks the method guards that the Worker actually dispatches.
-const implementedOperations = [
-  ["get", "/admin/api/overview"],
-  ["get", "/admin/api/capture-forecast"],
-  ["get", "/admin/api/intervals"],
-  ["get", "/admin/api/capture-decisions"],
-  ["post", "/admin/api/jev/capture-assessment"],
-  ["post", "/admin/api/jev/playlist-readiness-assessment"],
-  ["get", "/admin/api/enrollment-requests"],
-  ["post", "/admin/api/enrollment-requests/{request_id}/approve"],
-  ["post", "/admin/api/enrollment-requests/{request_id}/reject"],
-  ["post", "/admin/api/enrollment-codes"],
-  ["get", "/admin/api/api-dashboards"],
-  ["post", "/admin/api/api-dashboards"],
-  ["patch", "/admin/api/api-dashboards/{dashboard_id}"],
-  ["post", "/admin/api/capture-sites"],
-  ["get", "/admin/api/captures/{capture_id}/duration-samples"],
-  ["post", "/admin/api/captures/{capture_id}/quality-review"],
-  ["post", "/admin/api/captures/{capture_id}/skip-once"],
-  ["patch", "/admin/api/captures/{capture_id}/name"],
-  ["patch", "/admin/api/captures/{capture_id}/readiness"],
-  ["patch", "/admin/api/captures/{capture_id}"],
-  ["delete", "/admin/api/captures/{capture_id}"],
-  ["post", "/admin/api/captures/{capture_id}/run"],
-  ["post", "/admin/api/assets"],
-  ["get", "/admin/api/assets/{sha256}"],
-  ["post", "/admin/api/playlists"],
-  ["get", "/admin/api/playlists/{playlist_id}/{revision}/readiness"],
-  ["get", "/admin/api/playlists/{playlist_id}/{revision}"],
-  ["delete", "/admin/api/playlists/{playlist_id}"],
-  ["put", "/admin/api/active-playlist"],
-  ["get", "/admin/api/devices/{device_id}/health-history"],
-  ["get", "/admin/api/devices/{device_id}/health"],
-  ["post", "/admin/api/devices/{device_id}/rotate"],
-  ["patch", "/admin/api/devices/{device_id}"],
-  ["delete", "/admin/api/devices/{device_id}"],
-].map(([method, path]) => `${method} ${path}`);
 
 function concretePath(path: string) {
   return path.replace(/\{([^}]+)\}/g, (_match, name: string) => {
@@ -92,15 +54,106 @@ function operationEntries(paths: Record<string, Record<string, unknown>>): Contr
   );
 }
 
-test("privileged OpenAPI contract declares the implemented admin operations", async () => {
+function normalizeRoutePath(path: string) {
+  return path.replace(/\{[^/{}]+\}/g, "{}");
+}
+
+function pathFromRouteRegex(literal: string) {
+  const match = literal.match(/^\/\^(.*)\$\/[a-z]*$/i);
+  assert.ok(match, `admin route regex must be anchored: ${literal}`);
+  const pattern = match[1]!.replace(/\\\//g, "/");
+  let paths = [""];
+  let cursor = 0;
+  for (const group of pattern.matchAll(/\(([^()]*)\)/g)) {
+    const index = group.index!;
+    const prefix = pattern.slice(cursor, index);
+    paths = paths.map((path) => `${path}${prefix}`);
+    const alternatives = group[1]!.split("|");
+    if (alternatives.every((value) => /^[A-Za-z0-9._-]+$/.test(value))) {
+      paths = paths.flatMap((path) => alternatives.map((value) => `${path}${value}`));
+    } else {
+      paths = paths.map((path) => `${path}{}`);
+    }
+    cursor = index + group[0].length;
+  }
+  paths = paths.map((path) => `${path}${pattern.slice(cursor)}`);
+  for (const path of paths) {
+    const segments = path.split("/").slice(1);
+    assert.ok(path.startsWith("/admin/api/"), `admin route regex must target /admin/api: ${literal}`);
+    assert.ok(segments.every((segment) => segment === "{}" || /^[A-Za-z0-9._-]+$/.test(segment)),
+      `unsupported admin route regex pattern: ${literal}`);
+  }
+  return paths;
+}
+
+function adminApiRoutePaths(sourceText: string) {
+  const paths = new Set<string>();
+  const addPath = (path: string) => {
+    if (path === "/admin/api" || path.startsWith("/admin/api/")) paths.add(normalizeRoutePath(path));
+  };
+
+  for (const match of sourceText.matchAll(/\bcase\s*(["'])(\/admin\/api\/[^"'\\]*)\1\s*:/g)) {
+    addPath(match[2]!);
+  }
+  for (const match of sourceText.matchAll(/\burl\.pathname\s*===?\s*(["'])([^"'\\]*)\1/g)) {
+    addPath(match[2]!);
+  }
+  for (const match of sourceText.matchAll(/\burl\.pathname\.match\((\/.*?\/[a-z]*)\)/g)) {
+    const literal = match[1]!;
+    for (const path of pathFromRouteRegex(literal)) addPath(path);
+  }
+
+  const pathReads = [...sourceText.matchAll(/\burl\.pathname\b/g)].length;
+  const recognizedPathReads = [
+    /\burl\.pathname\s*===?\s*(["'])/g,
+    /\burl\.pathname\.match\((\/.*?\/[a-z]*)\)/g,
+    /\bswitch\s*\(\s*url\.pathname\s*\)/g,
+    /\burl\.pathname\.startsWith\s*\(\s*(["'])/g,
+    /fetchAdminAsset\([^)]*\burl\.pathname\b/g,
+  ].reduce((count, expression) => count + [...sourceText.matchAll(expression)].length, 0);
+  assert.equal(pathReads, recognizedPathReads, "admin.ts contains an unsupported url.pathname route declaration");
+
+  return [...paths].sort();
+}
+
+function assertRoutePathsMatch(documentedPaths: string[], sourcePaths: string[]) {
+  assert.deepEqual(
+    sourcePaths.map(normalizeRoutePath).sort(),
+    documentedPaths.map(normalizeRoutePath).sort(),
+    "OpenAPI paths must match admin.ts route declarations",
+  );
+}
+
+/*
+ * Route source forms are intentionally kept small and explicit here: literal
+ * equality and switch cases, plus anchored regexes whose capture groups map to
+ * one OpenAPI path parameter each. Unknown url.pathname uses fail closed so a
+ * newly introduced routing form cannot silently escape the contract check.
+ */
+
+test("privileged OpenAPI contract paths match literal and regex routes in admin.ts", async () => {
   const specification = await loadContract();
-  const paths = specification.paths!;
   assert.match(specification.info?.description ?? "", /ADMIN_ALLOWED_EMAILS/);
   assert.match(specification.info?.description ?? "", /ADMIN_ENABLED=false/);
-  const declaredOperations = operationEntries(paths)
-    .map(({ method, path }) => `${method} ${path}`)
-    .sort();
-  assert.deepEqual(declaredOperations, [...implementedOperations].sort());
+  const source = await readFile(adminSourceURL, "utf8");
+  assertRoutePathsMatch(Object.keys(specification.paths!), adminApiRoutePaths(source));
+});
+
+test("service-token-only Access authentication is documented as unverified", async () => {
+  const specification = await loadContract();
+  const description = specification.info?.description ?? "";
+  assert.match(description, /service-token-only request has not been verified/i);
+  assert.doesNotMatch(description, /service-token flow/i);
+});
+
+test("an added admin route fails the source-derived contract completeness check", async () => {
+  const specification = await loadContract();
+  const source = await readFile(adminSourceURL, "utf8");
+  const addedRouteSource = `${source}\nfunction undocumentedRoute(url: URL) {\n  if (url.pathname === "/admin/api/contract-probe") return null;\n}\n`;
+  assert.throws(
+    () => assertRoutePathsMatch(Object.keys(specification.paths!), adminApiRoutePaths(addedRouteSource)),
+    /OpenAPI paths must match admin\.ts route declarations/,
+  );
 });
 
 test("every declared operation has a summary, behavior, and common error responses", async () => {
