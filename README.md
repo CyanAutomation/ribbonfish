@@ -583,3 +583,10 @@ The repository should ultimately include:
     authenticated operator in audit events. Local management runs use Wrangler's
     local data emulators; the device-sync Worker keeps admin routes disabled,
     and device asset requests remain authenticated per device.
+
+## Programmatic capability parity
+
+- Every meaningful user-visible data read or domain action should have a documented, typed, tested programmatic equivalent where appropriate. Keep UI, CLI, and API callers on shared domain logic and existing validation and authorization.
+- Do not weaken authorization or expose privileged operations outside the existing trust boundary.
+- Keep management actions on the separate `ribbonfish-mgmt` Worker behind Cloudflare Access and `ADMIN_ALLOWED_EMAILS`; keep device-sync admin routes disabled. Preserve per-device authentication and enrollment approval, plus private asset and R2 access scoping.
+- New features should demonstrate parity or document a concise rationale; do not add endpoints for presentation-only behavior.
