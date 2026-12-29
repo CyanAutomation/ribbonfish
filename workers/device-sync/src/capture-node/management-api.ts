@@ -31,7 +31,7 @@ export type CaptureProviderUpdateResult = "updated" | "capture_not_found" | "api
 export interface CaptureNodeManagementStore {
   listNodes(now: number): Promise<CaptureNodeManagementSummary[]>;
   listPendingEnrollments(now: number): Promise<PendingCaptureNodeEnrollment[]>;
-  decideEnrollment(requestID: string, decision: "approve" | "reject", actorID: string, now: number): Promise<"approved" | "rejected" | "not_pending" | "expired" | "not_found">;
+  decideEnrollment(requestID: string, decision: "approve" | "reject", actorID: string, now: number): Promise<"approved" | "rejected" | "not_pending" | "expired" | "not_found" | "identity_conflict">;
   updateNodeStatus(nodeID: string, action: "pause" | "resume" | "revoke", actorID: string, now: number): Promise<"updated" | "not_found" | "invalid_transition">;
   setCaptureProvider(captureID: string, selection: CaptureProviderSelection, actorID: string, now: number): Promise<CaptureProviderUpdateResult>;
 }
@@ -47,12 +47,11 @@ export function createCaptureNodeManagementApi(options: CaptureNodeManagementApi
   const now = options.now ?? Date.now;
   return async (request) => {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith("/admin/api/capture-nodes") && !url.pathname.includes("/provider")) return null;
+    const route = captureNodeManagementRoute(url.pathname);
+    if (!route) return null;
     if (!options.enabled) return response({ error: "not found" }, 404);
     const actorID = await options.resolveAccessIdentity(request);
     if (!actorID?.trim()) return response({ error: "access required" }, 401);
-    const route = captureNodeManagementRoute(url.pathname);
-    if (!route) return response({ error: "not found" }, 404);
     return dispatchManagementRoute(request, route, options.store, actorID.trim(), now());
   };
 }

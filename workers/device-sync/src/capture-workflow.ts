@@ -786,37 +786,59 @@ export async function completeCaptureNodeScreenshot(
   if (!target) return false;
   if (target.viewport_width !== input.rendered.width || target.viewport_height !== input.rendered.height) return false;
 
-  const published = await publishCaptureRenderResult(input.rendered, env);
-  const capturedAt = Math.max(now, published.captured_at);
+  const published = await publishCaptureRenderResult(input.rendered, env, { registerAsset: false });
+  const capturedAt = Math.max(now, published.captured_at, Date.now());
+  const completionAttemptID = crypto.randomUUID();
   const completed = await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE capture_node_job_leases SET status = 'completed', finished_at = ?, completion_attempt_id = ?, completion_sha256 = ? " +
+      "WHERE job_id = ? AND node_id = ? AND generation = ? AND status = 'leased' AND lease_until > ? " +
+      "AND EXISTS (SELECT 1 FROM capture_jobs j JOIN capture_nodes n ON n.node_id = capture_node_job_leases.node_id " +
+      "JOIN capture_targets t ON t.capture_id = j.capture_id JOIN capture_execution_slot s ON s.singleton = 1 " +
+      "WHERE j.job_id = capture_node_job_leases.job_id AND j.status = 'running' " +
+      "AND j.execution_generation = capture_node_job_leases.generation AND j.lease_until > ? " +
+      "AND n.status = 'approved' AND t.capture_provider = 'capture_node' AND t.capture_node_id = capture_node_job_leases.node_id " +
+      "AND t.capture_provider_scope = ? AND s.owner_type = 'capture_node' AND s.owner_id = j.job_id " +
+      "AND s.generation = j.execution_generation AND s.lease_until > ?) " +
+      "AND NOT EXISTS (SELECT 1 FROM managed_assets a WHERE a.sha256 = ? AND a.state = 'deleting')",
+    ).bind(capturedAt, completionAttemptID, published.sha256, input.jobID, input.nodeID, input.generation,
+      capturedAt, capturedAt, target.capture_provider_scope, capturedAt, published.sha256),
     env.DB.prepare(
       "UPDATE capture_jobs SET status = 'succeeded', finished_at = ?, lease_until = NULL, error = NULL " +
       "WHERE job_id = ? AND status = 'running' AND execution_generation = ? AND lease_until > ? " +
       "AND EXISTS (SELECT 1 FROM capture_node_job_leases l JOIN capture_nodes n ON n.node_id = l.node_id " +
       "JOIN capture_execution_slot s ON s.singleton = 1 JOIN capture_targets t ON t.capture_id = capture_jobs.capture_id " +
       "WHERE l.job_id = capture_jobs.job_id AND l.node_id = ? AND l.generation = capture_jobs.execution_generation " +
-      "AND l.status = 'leased' AND l.lease_until > ? AND n.status = 'approved' " +
+      "AND l.status = 'completed' AND l.completion_attempt_id = ? AND l.completion_sha256 = ? " +
+      "AND l.lease_until > ? AND n.status = 'approved' " +
       "AND s.owner_type = 'capture_node' AND s.owner_id = capture_jobs.job_id AND s.generation = capture_jobs.execution_generation " +
       "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id " +
       "AND t.capture_provider_scope = ?)",
-    ).bind(capturedAt, input.jobID, input.generation, capturedAt, input.nodeID, capturedAt, capturedAt, target.capture_provider_scope),
-    markCaptureAssetLiveStatement(env.DB, published.sha256, published.size, capturedAt, input.jobID, input.generation),
+    ).bind(capturedAt, input.jobID, input.generation, capturedAt, input.nodeID, completionAttemptID, published.sha256,
+      capturedAt, capturedAt, target.capture_provider_scope),
+    markCaptureAssetLiveStatement(env.DB, published.sha256, published.size, capturedAt,
+      input.jobID, input.generation, completionAttemptID),
     env.DB.prepare(
       "INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source, " +
       "capture_provider, capture_node_id, capture_provider_scope, provider_elapsed_ms, provider_elapsed_source) " +
       "SELECT ?, ?, ?, ?, ?, 0, 'unknown', 'capture_node', ?, ?, ?, 'capture_node' " +
-      "WHERE EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)",
+      "WHERE EXISTS (SELECT 1 FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
+      "WHERE j.job_id = ? AND j.status = 'succeeded' AND j.execution_generation = ? AND l.generation = j.execution_generation " +
+      "AND l.status = 'completed' AND l.completion_attempt_id = ? AND l.completion_sha256 = ?)",
     ).bind(target.capture_id, input.jobID, published.sha256, published.size, capturedAt, input.nodeID,
-      target.capture_provider_scope, input.rendered.elapsed_ms, input.jobID, input.generation),
+      target.capture_provider_scope, input.rendered.elapsed_ms, input.jobID, input.generation, completionAttemptID, published.sha256),
     env.DB.prepare(
       "UPDATE capture_targets SET current_sha256 = ?, current_size = ?, last_attempt_at = ?, last_success_at = ?, " +
       "last_error = NULL, failure_count = 0, next_due_at = ?, validator_etag = NULL, validator_last_modified = NULL " +
       "WHERE capture_id = ? AND capture_provider = 'capture_node' AND capture_node_id = ? " +
-      "AND EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)",
-    ).bind(published.sha256, published.size, now, capturedAt,
-      capturedAt + target.capture_interval_seconds * 1000, target.capture_id, input.nodeID, input.jobID, input.generation),
+      "AND EXISTS (SELECT 1 FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
+      "WHERE j.job_id = ? AND j.status = 'succeeded' AND j.execution_generation = ? AND l.generation = j.execution_generation " +
+      "AND l.status = 'completed' AND l.completion_attempt_id = ? AND l.completion_sha256 = ?)",
+    ).bind(published.sha256, published.size, capturedAt, capturedAt,
+      capturedAt + target.capture_interval_seconds * 1000, target.capture_id, input.nodeID, input.jobID, input.generation,
+      completionAttemptID, published.sha256),
   ]);
-  if (completed[0]?.meta?.changes !== 1) return false;
+  if (completed[1]?.meta?.changes !== 1) return false;
   await env.DB.prepare(
     "UPDATE capture_decisions SET observed_at = ?, observed_result = ?, observed_delay_ms = MAX(0, ? - due_at) " +
     "WHERE capture_id = ? AND observed_result IS NULL AND (due_at = ? OR (execution_status = 'applied' AND action_next_due_at = ?))",
@@ -826,15 +848,21 @@ export async function completeCaptureNodeScreenshot(
   return true;
 }
 
-function markCaptureAssetLiveStatement(db: D1Database, sha256: string, size: number, now: number, jobID: string, generation: number) {
-  const guard = "EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)";
+function markCaptureAssetLiveStatement(db: D1Database, sha256: string, size: number, now: number,
+  jobID: string, generation: number, completionAttemptID?: string) {
+  const guard = completionAttemptID
+    ? "EXISTS (SELECT 1 FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
+      "WHERE j.job_id = ? AND j.status = 'succeeded' AND j.execution_generation = ? AND l.generation = j.execution_generation " +
+      "AND l.status = 'completed' AND l.completion_attempt_id = ? AND l.completion_sha256 = ?)"
+    : "EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)";
+  const witness = completionAttemptID ? [jobID, generation, completionAttemptID, sha256] : [jobID, generation];
   return db.prepare(
     `INSERT INTO managed_assets (sha256, size, state, expires_at, updated_at)
      SELECT ?, ?, 'live', NULL, ? WHERE ${guard}
      ON CONFLICT(sha256) DO UPDATE SET size = excluded.size, state = 'live', expires_at = NULL,
        write_lease_until = NULL, updated_at = excluded.updated_at
      WHERE managed_assets.state != 'deleting' AND ${guard}`,
-  ).bind(sha256, size, now, jobID, generation, jobID, generation);
+  ).bind(sha256, size, now, ...witness, ...witness);
 }
 
 async function processApiDashboardCapture(message: CaptureMessage, job: CaptureJob, env: CaptureEnv, now: number) {

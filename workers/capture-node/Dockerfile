@@ -6,7 +6,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
 
 WORKDIR /opt/ribbonfish/archerfish-agent
 COPY workers/capture-node/package.json workers/capture-node/package-lock.json ./
-RUN npm ci --omit=dev && npx playwright install --with-deps chromium
+RUN npm ci --omit=dev && PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=120000 npx playwright install --with-deps chromium
 
 COPY workers/capture-node/src ./src
 COPY workers/device-sync/src/capture-node /opt/ribbonfish/workers/device-sync/src/capture-node

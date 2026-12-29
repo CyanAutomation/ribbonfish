@@ -28,7 +28,7 @@ export interface CaptureNodeApiStore extends CaptureNodeNonceStore {
   }): Promise<{ status: "pending" | "approved" | "rejected"; requestID: string; expiresAt: number }>;
   heartbeat(nodeID: string, request: CaptureNodeHeartbeatRequest, now: number): Promise<boolean>;
   claimNextJob(nodeID: string, now: number): Promise<AssignedCaptureJob | null>;
-  readOwnedJob(jobID: string, nodeID: string, generation: number): Promise<AssignedCaptureJob | null>;
+  readOwnedJob(jobID: string, nodeID: string, generation: number, now: number): Promise<AssignedCaptureJob | null>;
   complete(jobID: string, nodeID: string, generation: number, bytes: Uint8Array, digest: string, elapsedMs: number, now: number): Promise<"published" | "stale" | "not_owned" | "node_unavailable">;
   fail(jobID: string, nodeID: string, request: CaptureNodeFailureRequest, now: number): Promise<"recorded" | "stale" | "not_owned" | "node_unavailable">;
 }
@@ -157,14 +157,15 @@ async function handleComplete(request: Request, bytes: Uint8Array, route: Extrac
   const elapsedMs = parseNonNegativeInteger(route.elapsedMs);
   if (generation === null) return json({ error: "invalid capture generation" }, 400);
   if (elapsedMs === null || elapsedMs > 120_000) return json({ error: "invalid provider elapsed time" }, 400);
-  const job = await store.readOwnedJob(route.jobID, principal.nodeID, generation);
+  const completionStartedAt = now();
+  const job = await store.readOwnedJob(route.jobID, principal.nodeID, generation, completionStartedAt);
   if (!job) return json({ error: "capture assignment is no longer active" }, 409);
   const png = validateCapturePng(bytes, {
     width: job.render.viewport.width, height: job.render.viewport.height, maxBytes: CAPTURE_NODE_MAX_PNG_BYTES,
   });
   if (png.ok === false) return json({ error: png.reason }, png.reason === "payload_too_large" ? 413 : 400);
   const digest = await captureNodeBodyDigest(bytes);
-  return completionResponse(await store.complete(route.jobID, principal.nodeID, generation, bytes, digest, elapsedMs, now()));
+  return completionResponse(await store.complete(route.jobID, principal.nodeID, generation, bytes, digest, elapsedMs, completionStartedAt));
 }
 
 async function handleFailure(request: Request, bytes: Uint8Array, jobID: string, principal: CaptureNodeAuthRecord,

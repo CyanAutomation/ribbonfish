@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 const migration = await readFile(new URL("../migrations/0030_capture_nodes.sql", import.meta.url), "utf8");
+const completionMigration = await readFile(new URL("../migrations/0031_capture_node_completion_witness.sql", import.meta.url), "utf8");
 
 function migrationDatabase() {
   const database = new DatabaseSync(":memory:");
@@ -30,6 +31,7 @@ function migrationDatabase() {
     INSERT INTO capture_jobs (job_id, capture_id) VALUES ('job-1', 'browser-1');
     INSERT INTO capture_history VALUES ('browser-1', 'job-1', 'a', 10, 20);
     ${migration}
+    ${completionMigration}
   `);
   database.prepare(`INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version,
     created_at, approved_at, approved_by, last_heartbeat_at, available) VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, 1)`).run(
@@ -112,5 +114,21 @@ test("capture-node migration persists the global slot and fences stale node leas
     assert.equal(database.prepare("SELECT status FROM capture_node_job_leases WHERE job_id = 'job-3'").get()?.status, "expired");
     assert.equal(database.prepare("SELECT lease_until FROM capture_jobs WHERE job_id = 'job-3'").get()?.lease_until, 0);
     assert.equal(database.prepare("SELECT owner_id FROM capture_execution_slot WHERE singleton = 1").get()?.owner_id, "job-4");
+  } finally { database.close(); }
+});
+
+test("capture-node completion witness is one-shot and cleared only for a new lease generation", () => {
+  const database = migrationDatabase();
+  try {
+    selectCaptureNode(database);
+    database.prepare("UPDATE capture_nodes SET available = 1, last_heartbeat_at = 1000 WHERE node_id = 'node-1'").run();
+    database.prepare("UPDATE capture_jobs SET status = 'running', started_at = 1000, lease_until = 200000 WHERE job_id = 'job-1'").run();
+    database.prepare("UPDATE capture_node_job_leases SET status = 'completed', finished_at = 1001, completion_attempt_id = 'attempt-1', completion_sha256 = ? WHERE job_id = 'job-1'")
+      .run("a".repeat(64));
+    assert.equal(database.prepare("SELECT completion_attempt_id FROM capture_node_job_leases WHERE job_id = 'job-1'").get()?.completion_attempt_id, "attempt-1");
+    database.prepare("UPDATE capture_jobs SET status = 'queued', lease_until = NULL WHERE job_id = 'job-1'").run();
+    database.prepare("UPDATE capture_jobs SET status = 'running', started_at = 1002, lease_until = 200002 WHERE job_id = 'job-1'").run();
+    const lease = database.prepare("SELECT generation, status, completion_attempt_id, completion_sha256 FROM capture_node_job_leases WHERE job_id = 'job-1'").get();
+    assert.deepEqual({ ...lease }, { generation: 2, status: "leased", completion_attempt_id: null, completion_sha256: null });
   } finally { database.close(); }
 });

@@ -53,6 +53,16 @@ test("management controls stay default-off and preserve the Cloudflare Access id
   assert.equal((await unauthenticated(new Request("https://worker.example.test/admin/api/capture-nodes")))?.status, 401);
 });
 
+test("management middleware leaves unrelated paths containing provider text to the main router", async () => {
+  const store = new MemoryManagementStore();
+  let identityReads = 0;
+  const api = createCaptureNodeManagementApi({ enabled: true, store,
+    resolveAccessIdentity: async () => { identityReads += 1; return null; }, now: () => NOW });
+  assert.equal(await api(new Request("https://worker.example.test/internal/provider-probe")), null);
+  assert.equal(await api(new Request("https://worker.example.test/admin/api/captures/browser-1/provider-extra")), null);
+  assert.equal(identityReads, 0);
+});
+
 test("authorized management API lists health and records approve, pause, resume, and revoke actions", async () => {
   const store = new MemoryManagementStore();
   const api = createCaptureNodeManagementApi({ enabled: true, store,

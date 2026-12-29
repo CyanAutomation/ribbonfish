@@ -122,15 +122,14 @@ export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManag
     return row ? this.assignment(row) : null;
   }
 
-  async readOwnedJob(jobID: string, nodeID: string, generation: number): Promise<AssignedCaptureJob | null> {
-    const now = Date.now();
+  async readOwnedJob(jobID: string, nodeID: string, generation: number, now: number): Promise<AssignedCaptureJob | null> {
     const row = await this.ownedJobQuery().bind(jobID, nodeID, generation, now, now).first<OwnedJobRow>();
     return row ? this.assignment(row) : null;
   }
 
   async complete(jobID: string, nodeID: string, generation: number, bytes: Uint8Array, digest: string, elapsedMs: number, now: number) {
     if (await captureNodeBodyDigest(bytes) !== digest) return "stale" as const;
-    const assignment = await this.readOwnedJob(jobID, nodeID, generation);
+    const assignment = await this.readOwnedJob(jobID, nodeID, generation, now);
     if (!assignment) return "stale" as const;
     const published = await completeCaptureNodeScreenshot(this.env, {
       jobID,
@@ -340,23 +339,40 @@ export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManag
   private async approveEnrollment(request: {
     request_id: string; node_id: string; public_key: string; fingerprint: string; software_version: string;
   }, actorID: string, now: number) {
+    const collision = await this.env.DB.prepare(
+      "SELECT node_id FROM capture_nodes WHERE node_id = ? OR public_key = ? LIMIT 1",
+    ).bind(request.node_id, request.public_key).first();
+    if (collision) return "identity_conflict" as const;
+    const decisionID = crypto.randomUUID();
     const results = await this.env.DB.batch([
       this.env.DB.prepare(
-        "INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at, approved_by) " +
-        "SELECT node_id, public_key, fingerprint, 'approved', software_version, created_at, ?, ? " +
-        "FROM capture_node_enrollment_requests WHERE request_id = ? AND status = 'pending' AND expires_at > ? " +
-        "ON CONFLICT(node_id) DO NOTHING",
+        "INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at, approved_by, approval_request_id) " +
+        "SELECT r.node_id, r.public_key, r.fingerprint, 'approved', r.software_version, r.created_at, ?, ?, r.request_id " +
+        "FROM capture_node_enrollment_requests r " +
+        "WHERE r.request_id = ? AND r.status = 'pending' AND r.expires_at > ? " +
+        "AND NOT EXISTS (SELECT 1 FROM capture_nodes n WHERE n.node_id = r.node_id OR n.public_key = r.public_key) " +
+        "ON CONFLICT DO NOTHING",
       ).bind(now, actorID, request.request_id, now),
       this.env.DB.prepare(
         "UPDATE capture_node_enrollment_requests SET status = 'approved', decided_at = ?, actor_id = ?, decision_id = ? " +
         "WHERE request_id = ? AND status = 'pending' AND expires_at > ? AND EXISTS (" +
-        "SELECT 1 FROM capture_nodes WHERE node_id = capture_node_enrollment_requests.node_id " +
-        "AND public_key = capture_node_enrollment_requests.public_key)",
-      ).bind(now, actorID, crypto.randomUUID(), request.request_id, now),
-      this.auditStatement(actorID, "capture_node.enrollment_approved", "capture_node", request.node_id,
-        { fingerprint: request.fingerprint }, now),
+        "SELECT 1 FROM capture_nodes WHERE approval_request_id = capture_node_enrollment_requests.request_id " +
+        "AND node_id = capture_node_enrollment_requests.node_id AND public_key = capture_node_enrollment_requests.public_key " +
+        "AND status = 'approved')",
+      ).bind(now, actorID, decisionID, request.request_id, now),
+      this.env.DB.prepare(
+        "INSERT INTO audit_events (event_id, actor_id, event_type, subject_type, subject_id, occurred_at, metadata_json) " +
+        "SELECT ?, ?, 'capture_node.enrollment_approved', 'capture_node', ?, ?, ? " +
+        "WHERE EXISTS (SELECT 1 FROM capture_node_enrollment_requests r JOIN capture_nodes n " +
+        "ON n.approval_request_id = r.request_id WHERE r.request_id = ? AND r.status = 'approved' " +
+        "AND r.decision_id = ? AND n.node_id = r.node_id AND n.public_key = r.public_key AND n.status = 'approved')",
+      ).bind(crypto.randomUUID(), actorID, request.node_id, now, JSON.stringify({ fingerprint: request.fingerprint }),
+        request.request_id, decisionID),
     ]);
-    return results[1]?.meta?.changes === 1 ? "approved" as const : "not_pending" as const;
+    if (results[1]?.meta?.changes === 1) return "approved" as const;
+    const racedIdentity = await this.env.DB.prepare("SELECT node_id FROM capture_nodes WHERE node_id = ? OR public_key = ? LIMIT 1")
+      .bind(request.node_id, request.public_key).first();
+    return racedIdentity ? "identity_conflict" as const : "not_pending" as const;
   }
 
   private async rejectEnrollment(requestID: string, actorID: string, now: number) {
@@ -412,8 +428,9 @@ function isHealthyCaptureNode(node: {
 
 function captureNodeFailurePlan(attempts: number, code: CaptureNodeFailureRequest["code"], now: number,
   captureIntervalSeconds: number): CaptureNodeFailurePlan {
-  const retry = !PERMANENT_FAILURES.has(code) && attempts < MAX_CAPTURE_ATTEMPTS;
-  const delay = retry ? RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)] : 0;
+  const boundedAttempts = Number.isSafeInteger(attempts) ? Math.max(1, attempts) : MAX_CAPTURE_ATTEMPTS;
+  const retry = !PERMANENT_FAILURES.has(code) && boundedAttempts < MAX_CAPTURE_ATTEMPTS;
+  const delay = retry ? RETRY_DELAYS_MS[Math.min(boundedAttempts - 1, RETRY_DELAYS_MS.length - 1)] : 0;
   return {
     retry,
     status: retry ? "queued" : "failed",

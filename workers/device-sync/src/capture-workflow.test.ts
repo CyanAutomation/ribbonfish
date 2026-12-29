@@ -2886,6 +2886,66 @@ test("multiple approved Archerfish agents coexist but only the explicitly assign
   } finally { sqlite.close(); }
 });
 
+test("capture-node failure planning clamps the post-claim attempts invariant", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { store, jobID, assignment } = await prepareCaptureNodeAssignment(sqlite);
+    sqlite.prepare("UPDATE capture_jobs SET retry_cycle_attempts = 0 WHERE job_id = ?").run(jobID);
+    const failedAt = Date.now();
+    assert.equal(await store.fail(jobID, "capture-node-fence", { generation: assignment!.generation, code: "internal_error" }, failedAt), "recorded");
+    const retry = sqlite.prepare("SELECT status, retry_after_at FROM capture_jobs WHERE job_id = ?").get(jobID);
+    assert.equal(retry.status, "queued");
+    assert.ok(Number.isSafeInteger(retry.retry_after_at) && retry.retry_after_at > failedAt,
+      "attempts=0 must still produce a finite bounded retry time");
+  } finally { sqlite.close(); }
+});
+
+test("enrollment approval records exactly one audit only for the newly approved identity", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env } = environment(sqlite);
+    const store = new D1CaptureNodeStore(env);
+    const now = Date.now();
+    const requestID = "c".repeat(64);
+    sqlite.prepare("INSERT INTO capture_node_enrollment_requests (request_id, node_id, public_key, fingerprint, software_version, created_at, last_seen_at, expires_at, status) " +
+      "VALUES (?, ?, ?, ?, '1.0.0', ?, ?, ?, 'pending')")
+      .run(requestID, "node-approved-once", "public-key-approved-once", "fingerprint-approved-once", now, now, now + 60_000);
+    assert.equal(await store.decideEnrollment(requestID, "approve", "operator@example.test", now), "approved");
+    assert.equal(await store.decideEnrollment(requestID, "approve", "operator@example.test", now), "not_pending");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE event_type = 'capture_node.enrollment_approved'").get().count, 1);
+    assert.equal(sqlite.prepare("SELECT approval_request_id FROM capture_nodes WHERE node_id = 'node-approved-once'").get().approval_request_id, requestID);
+  } finally { sqlite.close(); }
+});
+
+test("enrollment approval rejects duplicate node IDs and never restores paused or revoked keys", async () => {
+  for (const existing of [
+    { nodeID: "node-key-conflict", key: "existing-key", status: "approved" },
+    { nodeID: "node-paused-key", key: "paused-key", status: "paused" },
+    { nodeID: "node-revoked-key", key: "revoked-key", status: "revoked" },
+  ]) {
+    const sqlite = await freshDatabase();
+    try {
+      const { env } = environment(sqlite);
+      const store = new D1CaptureNodeStore(env);
+      const now = Date.now();
+      sqlite.prepare("INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at, approved_by, available, revoked_at, revoked_by) " +
+        "VALUES (?, ?, ?, ?, '1.0.0', ?, ?, 'operator@example.test', 0, ?, ?)")
+        .run(existing.nodeID, existing.key, `${existing.nodeID}-fingerprint`, existing.status, now, now,
+          existing.status === "revoked" ? now : null, existing.status === "revoked" ? "operator@example.test" : null);
+      const requestID = (existing.status === "approved" ? "d" : existing.status === "paused" ? "e" : "f").repeat(64);
+      const requestedKey = existing.status === "approved" ? "replacement-key" : existing.key;
+      sqlite.prepare("INSERT INTO capture_node_enrollment_requests (request_id, node_id, public_key, fingerprint, software_version, created_at, last_seen_at, expires_at, status) " +
+        "VALUES (?, ?, ?, ?, '1.1.0', ?, ?, ?, 'pending')")
+        .run(requestID, existing.nodeID, requestedKey, "new-fingerprint", now, now, now + 60_000);
+      assert.equal(await store.decideEnrollment(requestID, "approve", "operator@example.test", now), "identity_conflict");
+      assert.equal(sqlite.prepare("SELECT status FROM capture_node_enrollment_requests WHERE request_id = ?").get(requestID).status, "pending");
+      assert.equal(sqlite.prepare("SELECT status, public_key FROM capture_nodes WHERE node_id = ?").get(existing.nodeID).status, existing.status);
+      assert.equal(sqlite.prepare("SELECT public_key FROM capture_nodes WHERE node_id = ?").get(existing.nodeID).public_key, existing.key);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE event_type = 'capture_node.enrollment_approved'").get().count, 0);
+    } finally { sqlite.close(); }
+  }
+});
+
 test("pausing or revoking a node expires its durable lease and fences a late PNG result", async () => {
   for (const action of ["pause", "revoke"] as const) {
     const sqlite = await freshDatabase();
@@ -2918,3 +2978,85 @@ test("expired node and global leases reject a late PNG without replacing the las
     assert.equal(objects.has(`assets/${digest}`), false);
   } finally { sqlite.close(); }
 });
+
+test("a completion that expires while its PNG is staged cannot publish or update history", async () => {
+  const sqlite = await freshDatabase();
+  const originalNow = Date.now;
+  const start = originalNow();
+  try {
+    const { store, nodeID, jobID, assignment, objects, env } = await prepareCaptureNodeAssignment(sqlite);
+    const leaseUntil = start + 10_000;
+    const lastGood = "9".repeat(64);
+    sqlite.prepare("UPDATE capture_targets SET current_sha256 = ?, current_size = 17, last_success_at = ? WHERE capture_id = ?")
+      .run(lastGood, start - 1, assignment!.capture_id);
+    sqlite.prepare("UPDATE capture_jobs SET lease_until = ? WHERE job_id = ?").run(leaseUntil, jobID);
+    sqlite.prepare("UPDATE capture_node_job_leases SET lease_until = ? WHERE job_id = ?").run(leaseUntil, jobID);
+    sqlite.prepare("UPDATE capture_execution_slot SET lease_until = ? WHERE owner_id = ?").run(leaseUntil, jobID);
+    const digest = createHash("sha256").update(screenshot).digest("hex");
+    let now = start + 1;
+    Date.now = () => now;
+    const originalPut = env.ASSETS.put;
+    env.ASSETS.put = async (...args) => {
+      await originalPut(...args);
+      now = leaseUntil + 1;
+    };
+
+    assert.equal(await store.complete(jobID, nodeID, assignment!.generation, screenshot, digest, 1234, start + 1), "stale");
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID).status, "running");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history WHERE job_id = ?").get(jobID).count, 0);
+    assert.equal(sqlite.prepare("SELECT current_sha256 FROM capture_targets WHERE capture_id = ?").get(assignment!.capture_id).current_sha256, lastGood,
+      "an expired completion preserves the last good screenshot pointer");
+    assert.equal(sqlite.prepare("SELECT state FROM managed_assets WHERE sha256 = ?").get(digest)?.state, undefined,
+      "a late result leaves no managed asset registry mutation after common R2 staging");
+    assert.ok(objects.has(`assets/${digest}`));
+  } finally {
+    Date.now = originalNow;
+    sqlite.close();
+  }
+});
+
+test("simultaneous different PNG completions have one commit witness and one visible result", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { store, nodeID, jobID, assignment, objects } = await prepareCaptureNodeAssignment(sqlite);
+    const first = screenshot;
+    const second = makeDistinctPNG(screenshot, "second-result");
+    const firstDigest = createHash("sha256").update(first).digest("hex");
+    const secondDigest = createHash("sha256").update(second).digest("hex");
+    const results = await Promise.all([
+      store.complete(jobID, nodeID, assignment!.generation, first, firstDigest, 1200, Date.now()),
+      store.complete(jobID, nodeID, assignment!.generation, second, secondDigest, 1300, Date.now()),
+    ]);
+    assert.equal(results.filter((result) => result === "published").length, 1);
+    assert.equal(results.filter((result) => result === "stale").length, 1);
+    const winner = sqlite.prepare("SELECT sha256 FROM capture_history WHERE job_id = ?").get(jobID)?.sha256;
+    assert.ok(winner === firstDigest || winner === secondDigest);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history WHERE job_id = ?").get(jobID).count, 1);
+    assert.equal(sqlite.prepare("SELECT current_sha256 FROM capture_targets WHERE capture_id = ?").get(assignment!.capture_id).current_sha256, winner);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM managed_assets WHERE state = 'live' AND sha256 IN (?, ?)")
+      .get(firstDigest, secondDigest).count, 1);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM managed_assets WHERE sha256 IN (?, ?)")
+      .get(firstDigest, secondDigest).count, 1, "the losing payload never enters the managed asset registry");
+    assert.equal(objects.has(`assets/${winner}`), true);
+    assert.equal(sqlite.prepare("SELECT completion_sha256 FROM capture_node_job_leases WHERE job_id = ?").get(jobID).completion_sha256, winner);
+  } finally { sqlite.close(); }
+});
+
+function makeDistinctPNG(input: Uint8Array, text: string): Uint8Array {
+  const nameAndText = Buffer.from(`Comment\0${text}`);
+  const type = Buffer.from("tEXt");
+  const crcInput = Buffer.concat([type, nameAndText]);
+  let crc = 0xffffffff;
+  for (const byte of crcInput) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  crc = (crc ^ 0xffffffff) >>> 0;
+  const chunk = Buffer.alloc(12 + nameAndText.byteLength);
+  chunk.writeUInt32BE(nameAndText.byteLength, 0);
+  type.copy(chunk, 4);
+  nameAndText.copy(chunk, 8);
+  chunk.writeUInt32BE(crc, 8 + nameAndText.byteLength);
+  return Uint8Array.from(Buffer.concat([Buffer.from(input.subarray(0, input.byteLength - 12)), chunk,
+    Buffer.from(input.subarray(input.byteLength - 12))]));
+}

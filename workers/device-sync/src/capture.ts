@@ -170,11 +170,12 @@ export function createCaptureRenderSpec(
 export async function publishCaptureRenderResult(
   rendered: CaptureRenderResult,
   env: Pick<ManagementBindings, "ASSETS" | "DB">,
+  options: { registerAsset?: boolean } = {},
 ) {
   const completedRequest = completedCaptureRequest(rendered);
   validateProviderRender(rendered, completedRequest);
   const capturedAt = Date.now();
-  const asset = await publishCapturePNG(rendered.png, env, completedRequest);
+  const asset = await publishCapturePNG(rendered.png, env, completedRequest, options.registerAsset !== false);
   return { sha256: asset.sha256, size: asset.size, captured_at: capturedAt, ...completedRequest, providerElapsedMs: rendered.elapsed_ms };
 }
 
@@ -218,10 +219,11 @@ function validateProviderRender(
   }
 }
 
-async function publishCapturePNG(png: Uint8Array, env: Pick<ManagementBindings, "ASSETS" | "DB">, completedRequest: CaptureErrorOptions) {
+async function publishCapturePNG(png: Uint8Array, env: Pick<ManagementBindings, "ASSETS" | "DB">,
+  completedRequest: CaptureErrorOptions, registerAsset = true) {
   try {
     return await storePngAsset(png, env.ASSETS, {
-      db: env.DB,
+      ...(registerAsset ? { db: env.DB } : {}),
       stagingMs: ASSET_WRITE_LEASE_MS,
     });
   } catch (error) {

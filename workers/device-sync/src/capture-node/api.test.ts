@@ -31,6 +31,8 @@ class MemoryApiStore implements CaptureNodeApiStore {
   completed = false;
   completionCount = 0;
   completionElapsedMs = 0;
+  completionNow = 0;
+  readonly ownershipChecks: number[] = [];
   heartbeatCount = 0;
   enrollment: Record<string, unknown> | null = null;
 
@@ -50,15 +52,17 @@ class MemoryApiStore implements CaptureNodeApiStore {
   }
   async heartbeat() { this.heartbeatCount += 1; return true; }
   async claimNextJob() { return this.job; }
-  async readOwnedJob(jobID: string, nodeID: string, generation: number) {
+  async readOwnedJob(jobID: string, nodeID: string, generation: number, now: number) {
+    this.ownershipChecks.push(now);
     return jobID === this.job.job_id && nodeID === NODE_ID && generation === this.job.generation && !this.completed ? this.job : null;
   }
-  async complete(jobID: string, nodeID: string, generation: number, _bytes: Uint8Array, _digest: string, elapsedMs: number) {
+  async complete(jobID: string, nodeID: string, generation: number, _bytes: Uint8Array, _digest: string, elapsedMs: number, now: number) {
     if (this.completed) return "stale" as const;
     if (jobID !== this.job.job_id || nodeID !== NODE_ID || generation !== this.job.generation) return "not_owned" as const;
     this.completed = true;
     this.completionCount += 1;
     this.completionElapsedMs = elapsedMs;
+    this.completionNow = now;
     return "published" as const;
   }
   async fail(jobID: string, nodeID: string, request: { generation: number }) {
@@ -144,6 +148,8 @@ test("complete validates signature, generation, digest, dimensions, and replay b
   assert.equal(response?.status, 200);
   assert.equal(store.completionCount, 1);
   assert.equal(store.completionElapsedMs, 1200);
+  assert.deepEqual(store.ownershipChecks, [NOW, NOW]);
+  assert.equal(store.completionNow, NOW, "the initial ownership check and completion use the same injected server time");
   assert.equal((await api(request()))?.status, 401);
   assert.equal(store.completionCount, 1);
 });

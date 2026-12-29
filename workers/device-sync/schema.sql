@@ -319,10 +319,13 @@ CREATE TABLE IF NOT EXISTS capture_nodes (
   last_heartbeat_at INTEGER,
   available INTEGER NOT NULL DEFAULT 0 CHECK (available IN (0, 1)),
   active_job_id TEXT,
+  approval_request_id TEXT REFERENCES capture_node_enrollment_requests(request_id),
   CHECK ((status = 'revoked' AND available = 0) OR status != 'revoked'),
   CHECK ((revoked_at IS NULL AND revoked_by IS NULL) OR (revoked_at IS NOT NULL AND revoked_by IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS capture_nodes_status_heartbeat_idx ON capture_nodes(status, available, last_heartbeat_at);
+CREATE UNIQUE INDEX IF NOT EXISTS capture_nodes_approval_request_idx
+  ON capture_nodes(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS capture_node_request_nonces (
   node_id TEXT NOT NULL,
@@ -385,6 +388,8 @@ CREATE TABLE IF NOT EXISTS capture_node_job_leases (
   assigned_at INTEGER NOT NULL,
   lease_until INTEGER NOT NULL,
   finished_at INTEGER,
+  completion_attempt_id TEXT,
+  completion_sha256 TEXT CHECK (completion_sha256 IS NULL OR length(completion_sha256) = 64),
   failure_code TEXT CHECK (failure_code IS NULL OR failure_code IN (
     'browser_launch_failed', 'navigation_failed', 'selector_timeout', 'capture_timeout', 'egress_denied', 'payload_invalid', 'internal_error'
   )),
@@ -395,6 +400,8 @@ CREATE TABLE IF NOT EXISTS capture_node_job_leases (
 );
 CREATE INDEX IF NOT EXISTS capture_node_job_leases_node_status_idx ON capture_node_job_leases(node_id, status, lease_until);
 CREATE INDEX IF NOT EXISTS capture_node_job_leases_capture_idx ON capture_node_job_leases(capture_id, assigned_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS capture_node_job_completion_attempt_idx
+  ON capture_node_job_leases(completion_attempt_id) WHERE completion_attempt_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS capture_execution_slot (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -443,7 +450,8 @@ BEGIN
     WHERE t.capture_id = NEW.capture_id AND t.capture_provider = 'capture_node'
   ON CONFLICT(job_id) DO UPDATE SET capture_id = excluded.capture_id, node_id = excluded.node_id,
     generation = excluded.generation, status = 'leased', assigned_at = excluded.assigned_at,
-    lease_until = excluded.lease_until, finished_at = NULL, failure_code = NULL;
+    lease_until = excluded.lease_until, finished_at = NULL, failure_code = NULL,
+    completion_attempt_id = NULL, completion_sha256 = NULL;
 END;
 
 CREATE TRIGGER IF NOT EXISTS capture_jobs_release_execution_slot

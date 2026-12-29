@@ -24,16 +24,52 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: workers/capture-node/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           push: false
+          load: true
+          tags: cyanautomation/archerfish:ci-${{ matrix.architecture }}
+      - name: Run sandboxed nonroot headless Chromium smoke
+        run: |
+          docker run --rm --init --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --security-opt seccomp=workers/capture-node/archerfish-seccomp-profile.json \
+            --memory 2g --cpus 2 --pids-limit 128 \
+            --tmpfs /tmp:rw,nosuid,size=128m --tmpfs /dev/shm:rw,nosuid,nodev,size=256m \
+            --env HOME=/tmp/archerfish-home \
+            --entrypoint node cyanautomation/archerfish:ci-${{ matrix.architecture }} \
+            --input-type=module -e '
+              import assert from "node:assert/strict";
+              import { chromium } from "playwright";
+              assert.equal(process.getuid(), 1000, "browser must run as the image nonroot user");
+              const browser = await chromium.launch({ headless: true, args: ["--disable-dev-shm-usage"] });
+              try {
+                const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
+                await page.setContent("<!doctype html><main>Archerfish offline smoke</main>");
+                const png = await page.screenshot({ type: "png" });
+                assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+                assert.equal(png.readUInt32BE(16), 320);
+                assert.equal(png.readUInt32BE(20), 240);
+              } finally {
+                await browser.close();
+              }
+            '
