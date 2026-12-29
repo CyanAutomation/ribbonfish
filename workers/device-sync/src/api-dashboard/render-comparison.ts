@@ -109,8 +109,9 @@ export function renderComparisonGrid(input: {
   if (sourceWidth < minimumSourceWidth || rowHeight < minimumRowHeight) return undefined;
 
   const titleSize = Math.max(16, 19 * scale);
-  const cellSize = Math.max(14, 17 * scale);
-  const groupSize = Math.max(14, 16 * scale);
+  const cellSize = Math.max(14, Math.min(32 * scale, rowHeight * 0.42));
+  const groupSize = Math.max(14, Math.min(24 * scale, rowHeight * 0.32));
+  const groupMetaSize = Math.max(12, Math.min(20 * scale, rowHeight * 0.26));
   const padX = 12 * scale;
   const top = y;
   let result = `<g role="group" aria-label="Comparison grid" data-layout="comparison">`;
@@ -135,25 +136,27 @@ export function renderComparisonGrid(input: {
   const strokeWidth = Math.max(1, scale);
   groups.forEach((group) => {
     result += `<rect x="${x}" y="${rowTop}" width="${width}" height="${rowHeight}" fill="${dashboardLayoutTokens.group}"/>`;
-    result += `<text x="${x + padX}" y="${rowTop + rowHeight * 0.68}" fill="${foreground}" font-size="${groupSize}" font-weight="700">${svgText(truncateAtWidth(group.name, labelWidth - padX * 2, groupSize))}</text>`;
-    result += `<text x="${x + labelWidth - padX}" y="${rowTop + rowHeight * 0.68}" fill="${muted}" text-anchor="end" font-size="${Math.max(12, 13 * scale)}">${group.rows.length} ${group.rows.length === 1 ? "service" : "services"}</text>`;
+    const groupBaseline = rowTop + rowHeight * 0.5 + groupSize * 0.35;
+    result += `<text x="${x + padX}" y="${groupBaseline}" fill="${foreground}" font-size="${groupSize}" font-weight="700">${svgText(truncateAtWidth(group.name, labelWidth - padX * 2, groupSize))}</text>`;
+    result += `<text x="${x + labelWidth - padX}" y="${rowTop + rowHeight * 0.5 + groupMetaSize * 0.35}" fill="${muted}" text-anchor="end" font-size="${groupMetaSize}">${group.rows.length} ${group.rows.length === 1 ? "service" : "services"}</text>`;
     result += `<path d="M ${x} ${rowTop + rowHeight} H ${x + width}" stroke="${cellBorder}" stroke-width="${strokeWidth}"/>`;
     rowTop += rowHeight;
     group.rows.forEach((row) => {
       const background = rowNumber++ % 2 === 0 ? cellSurface : dashboardLayoutTokens.rowAlternate;
       result += `<rect x="${x}" y="${rowTop}" width="${width}" height="${rowHeight}" fill="${background}"/>`;
-      result += `<text x="${x + padX}" y="${rowTop + rowHeight * 0.68}" fill="${foreground}" font-size="${cellSize}">${svgText(truncateAtWidth(row.label, labelWidth - padX * 2, cellSize))}</text>`;
+      const cellBaseline = rowTop + rowHeight * 0.5 + cellSize * 0.35;
+      result += `<text x="${x + padX}" y="${cellBaseline}" data-comparison-service-label="true" fill="${foreground}" font-size="${cellSize}">${svgText(truncateAtWidth(row.label, labelWidth - padX * 2, cellSize))}</text>`;
       sources.forEach((source, sourceIndex) => {
         const columnX = x + labelWidth + sourceIndex * sourceWidth;
         const componentID = Object.hasOwn(row.component_ids, source.id) ? row.component_ids[source.id] : undefined;
         const state = cellState(source, componentID);
         const iconX = columnX + padX + 5 * scale;
         const iconY = rowTop + rowHeight * 0.5;
-        const circleSize = Math.max(4, 5 * scale);
+        const circleSize = Math.max(5, Math.min(cellSize * 0.24, 8 * scale));
         const cellTextWidth = sourceWidth - padX * 2 - 22 * scale;
         const label = truncateAtWidth(state.label, cellTextWidth, cellSize);
-        result += `<circle cx="${iconX}" cy="${iconY}" r="${circleSize}" fill="${state.color}"/>`;
-        result += `<text x="${columnX + padX + 16 * scale}" y="${rowTop + rowHeight * 0.68}" fill="${state.color}" font-size="${cellSize}" font-weight="700">${svgText(label)}</text>`;
+        result += `<circle cx="${iconX}" cy="${iconY}" r="${circleSize}" data-comparison-status-dot="true" fill="${state.color}"/>`;
+        result += `<text x="${columnX + padX + 16 * scale}" y="${cellBaseline}" data-comparison-cell-status="true" fill="${state.color}" font-size="${cellSize}" font-weight="700">${svgText(label)}</text>`;
       });
       result += `<path d="M ${x} ${rowTop + rowHeight} H ${x + width}" stroke="${cellBorder}" stroke-width="${strokeWidth}"/>`;
       rowTop += rowHeight;

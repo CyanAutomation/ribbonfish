@@ -1,0 +1,48 @@
+{
+  "reference_at": "2026-01-01T12:00:00.000Z",
+  "regions": [
+    {
+      "id": "north-demo",
+      "provider": "uptime-kuma",
+      "display_name": "North synthetic region",
+      "hostname": "monitor-north.example.org",
+      "service_count": 51
+    },
+    {
+      "id": "west-demo",
+      "provider": "atlassian-statuspage",
+      "display_name": "West synthetic region",
+      "hostname": "status-west.example.org",
+      "service_count": 9
+    }
+  ],
+  "comparison": {
+    "group_id": "shared-services",
+    "group_name": "Synthetic shared services",
+    "row_order": ["search", "public-api", "identity", "billing", "messaging", "notifications"],
+    "regions": [
+      {
+        "id": "west",
+        "provider": "atlassian-statuspage",
+        "display_name": "West synthetic region",
+        "hostname": "status-west.example.org",
+        "component_order": ["search", "public-api", "identity", "billing", "messaging", "notifications"]
+      },
+      {
+        "id": "north",
+        "provider": "uptime-kuma",
+        "display_name": "North synthetic region",
+        "hostname": "monitor-north.example.org",
+        "component_order": ["notifications", "messaging", "billing", "identity", "public-api", "search"]
+      }
+    ],
+    "services": [
+      { "id": "search", "label": "Search" },
+      { "id": "public-api", "label": "Public API" },
+      { "id": "identity", "label": "Identity" },
+      { "id": "billing", "label": "Billing" },
+      { "id": "messaging", "label": "Messaging" },
+      { "id": "notifications", "label": "Notifications" }
+    ]
+  }
+}

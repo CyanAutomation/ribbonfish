@@ -88,7 +88,12 @@ when a comparison cannot fit the viewport or has fewer than two
 active sources, keeping heterogeneous sets readable. At the minimum 640 by 360
 viewport, a dense grid falls back to cards to preserve the minimum cell height.
 The admin source-health section exposes provider component IDs in a collapsed
-list for mapping edits.
+list for mapping edits. In the dashboard editor, select **Service comparison
+grid**, expand that ID list for each source, and enter one comparison row per
+logical service. Copy each exact provider ID into that row's `component_ids`
+map under the configured source ID. Saving and re-opening the editor uses the
+same `layout` and `comparison` values that the create and patch APIs accept.
+Service names are never used as an implicit mapping.
 
 Comparison layout is configured through the existing authenticated
 `POST /admin/api/api-dashboards` and `PATCH /admin/api/api-dashboards/{dashboard_id}`
@@ -127,7 +132,9 @@ one row. Every row must explicitly map at least one source, while mappings may
 be partial; omitted source cells are shown as **Not mapped**. IDs, labels,
 groups and mapping references are validated by the Worker on create and update.
 The admin editor exposes the same JSON configuration and saves it through the
-same PATCH route. To return to cards, PATCH
+same PATCH route; the API and admin configuration models have the same layout
+and mapping fields. No API or storage schema change is needed for comparison.
+To return to cards, PATCH
 `{"layout":"cards","comparison":null}`. Existing stored configurations
 without a `layout` field are interpreted as cards, so no migration is needed.
 
@@ -216,16 +223,25 @@ The header uses a large operational summary, e.g. `All systems operational ·
 neutral surfaces and stronger text contrast for large displays. Stale and
 unavailable inputs have explicit text labels and never contribute to a healthy
 headline. Active incidents and maintenance get prominent event treatment, with
-severity ordering before normal source order. The headline keeps every source
-count available, while cards and the grid preserve individual-service
-visibility and source freshness.
+severity ordering before normal source order. The headline keeps confirmed
+source totals available and calls out unknown source totals. Cards and the grid
+preserve individual-service visibility and source freshness.
 
 Source cards share the available vertical space and center an incomplete final
-row. The header separates confirmed service health from monitoring freshness:
+row. Sparse cards enlarge service and status text within the available card
+height; dense cards keep a bounded text size and reserve room for an explicit
+overflow summary. The header separates confirmed service health from monitoring freshness:
 unconfirmed readings are counted as stale data, stale feeds and unavailable
 feeds have separate counts, and the overall badge says when monitoring data is
-delayed or unavailable. Cached service states from a non-fresh source are shown
+delayed or unavailable. Each source card shows its operational count against
+that source's monitored-service total (for example, `51/51 operational` or
+`49/51 operational · 1 down · 1 unknown`). A stale feed says how many services
+are unconfirmed, and an unavailable feed is labelled separately. Cached service
+states from a non-fresh source are shown
 as unconfirmed with their last known state, rather than as current health.
+Unavailable sources report the number of cached records and say their source
+total is unknown; the dashboard aggregate counts only known records and names
+unavailable sources with unknown totals.
 Unavailable sources show a reusable notice with the feed error, the last
 successful cached-data time when available, and an explanation that service
 health cannot be confirmed; feed failures use the stale-data accent,
@@ -234,24 +250,34 @@ their sample time and age. Narrow source cards put the freshness label on its
 own line so it does not crowd the source hostname. The complete status key
 remains available at lower visual weight. Statuspage
 groups list affected components first and show healthy component names when
-they fit; groups list up to eight components before summarizing healthy
-overflow. Healthy Kuma groups list each monitor with its state when there are
-at most 16 monitors; larger groups list the first 16 and summarize the
-remainder. Kuma rows do not include response times. Rows for down, degraded, or
+the card has room; overflow is calculated from rows that actually fit. Healthy
+Kuma groups list each monitor with
+its state when there are at most 16 monitors; larger groups list the first 16
+and mark healthy overflow as `N more operational`. If omitted rows contain
+exceptions, the overflow shows the exact hidden count and status breakdown. A
+stale or unavailable source labels hidden rows as unconfirmed. These summaries
+never fold exceptions into healthy overflow. Kuma rows do not include response
+times. Rows for down, degraded, or
 maintenance states show their last transition time when heartbeat history
 contains one. Pending, unknown, and stale rows show their latest sample time.
-Group summaries can show a 24-hour check strip from available Kuma heartbeats;
-missing two-hour buckets are shown as unknown, and the strip does not claim an
-uptime percentage. Wide, fresh Kuma cards also show a 24-hour strip on each
+Group summaries can show a 24-hour check strip from available Kuma heartbeats.
+The key distinguishes observed unknown status from a no-data window, and the
+text summary counts observed and missing windows when the card has room; the
+strip does not claim an uptime percentage. Wide, fresh Kuma cards also show a 24-hour strip on each
 monitor row when that monitor has heartbeat history; narrower cards keep the
-group summary to preserve room for service names and status text. Groups with
-the most severe current service state appear first, while ties retain their
-configured order. Shared SVG components in
+group summary to preserve room for service names and status text. Service rows
+prioritize exceptions, then use configured component order; ties without a
+provider order use service name and component ID for deterministic display.
+Groups also prioritize the most severe current service state, then use
+configured group order and stable name/ID ties. Comparison row, group, and
+source-column order remains the explicit administrator order. Shared SVG
+components in
 `src/api-dashboard/render-components.ts` provide escaped status dots, badges,
-panels, service rows, group summaries, event panels, a named status key, and
-check-history strips, and source-freshness notices. The status key names each
-health color, and history strips show their 24-hour-to-now direction and mark
-missing history windows as unknown.
+panels, service rows, group summaries, event panels, a named status key,
+check-history strips, source-freshness notices, and exception-overflow
+summaries. The status key names each health color. History strips show their
+24-hour-to-now direction; a pale circle means no observation and an `Unknown`
+square means an observed check whose state could not be confirmed.
 Incidents have a dedicated high-contrast area on each source card. Fresh
 scheduled maintenance is de-duplicated across sources into a shared agenda
 below the source cards. Its cards show status, countdown, start and end times,
@@ -272,8 +298,11 @@ hostnames are synthetic.
 
 `npm test` also runs a `wrangler dev --local` integration test against
 Wrangler’s Cloudflare Workers runtime. It initializes the bundled Wasm module
-and font, rasterizes both existing card states and the comparison layout at the
-six supported viewport examples above, and validates PNG format and dimensions.
+and font, rasterizes synthetic 51-service and 9-service Uptime Kuma cards,
+healthy and many-exception/mixed-history states, and explicitly mapped
+Statuspage-to-Statuspage and six-service comparison cases at 1920 by 1080,
+1280 by 720, and compact 640 by 360 sizes. It validates PNG format and
+dimensions.
 This verifies the real Worker renderer rather than a mocked SVG component. The
 Node tests also check deterministic output and SVG escaping. Synthetic visual
 evidence includes a 72-service large monitor group with the overall badge in
@@ -281,6 +310,28 @@ evidence includes a 72-service large monitor group with the overall badge in
 the earlier blue office baseline in
 [`office-statuspage-before.png`](../examples/api-dashboard/visual-samples/office-statuspage-before.png),
 and the restored blue card and comparison renders below.
+
+`npm run render:wallboard-followup-samples` writes twelve PNGs from
+[`wallboard-followup.json`](../workers/device-sync/src/api-dashboard/fixtures/wallboard-followup.json).
+That fixture uses synthetic `.example.org` hosts, a Uptime Kuma 51/9 pair,
+Statuspage cards with many exceptions, mixed observed and missing history, and
+two explicitly mapped Statuspage regions whose provider orders differ. It does
+not read customer or office data.
+
+| Follow-up synthetic sample | Image |
+| --- | --- |
+| 51-service cards at 1080p | [`wallboard-followup-healthy-cards-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-healthy-cards-1920x1080.png) |
+| 51-service cards at 720p | [`wallboard-followup-healthy-cards-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-healthy-cards-1280x720.png) |
+| Compact 360p cards | [`wallboard-followup-healthy-cards-640x360.png`](../examples/api-dashboard/visual-samples/wallboard-followup-healthy-cards-640x360.png) |
+| Kuma 51/9 at 1080p | [`wallboard-followup-kuma-51-9-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-kuma-51-9-1920x1080.png) |
+| Kuma 51/9 at 720p | [`wallboard-followup-kuma-51-9-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-kuma-51-9-1280x720.png) |
+| Many exceptions and mixed history | [`wallboard-followup-many-exceptions-mixed-history-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-many-exceptions-mixed-history-1280x720.png) |
+| Stale and unavailable feeds | [`wallboard-followup-stale-unavailable-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-stale-unavailable-1280x720.png) |
+| Explicit Statuspage comparison at 1080p | [`wallboard-followup-statuspage-comparison-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-statuspage-comparison-1920x1080.png) |
+| Explicit Statuspage comparison at 720p | [`wallboard-followup-statuspage-comparison-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-statuspage-comparison-1280x720.png) |
+| Explicit six-service comparison at 1080p | [`wallboard-followup-symmetric-comparison-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-symmetric-comparison-1920x1080.png) |
+| Explicit six-service comparison at 720p | [`wallboard-followup-symmetric-comparison-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-symmetric-comparison-1280x720.png) |
+| Explicit six-service comparison at 360p | [`wallboard-followup-symmetric-comparison-640x360.png`](../examples/api-dashboard/visual-samples/wallboard-followup-symmetric-comparison-640x360.png) |
 
 | Synthetic layout | 1920 × 1080 | 1280 × 720 |
 | --- | --- | --- |
@@ -308,8 +359,8 @@ Before these changes, the local baseline for one fixture was about 246 ms for
 Node rendering and 1.8 seconds for Wrangler Worker startup plus rendering. These
 are local wall-clock timings and include Wasm initialization; they are not
 Cloudflare CPU time or production resource measurements. The runtime test
-renders eight Worker responses in one process to verify compatibility across
-the card and comparison scenarios. It does not claim a production CPU or
+renders synthetic Worker responses in one process to verify compatibility
+across the card and comparison scenarios. It does not claim a production CPU or
 peak-memory improvement.
 No production deployment was performed.
 
