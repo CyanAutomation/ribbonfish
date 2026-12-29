@@ -7,7 +7,7 @@ import {
   svgProviderIdentity,
   svgServiceRow,
   svgSourceNotice,
-  svgStatusDot,
+  svgStatusLabel,
   svgText,
   truncateText,
   svgHealthOverflow,
@@ -129,10 +129,8 @@ function serviceTally(source: DashboardSource): string {
   const total = services.length;
   const plural = total === 1 ? "service" : "services";
   if (source.disabled) return `Disabled · ${total} ${plural}`;
-  if (source.freshness !== "fresh") {
-    const state = source.freshness === "stale" ? "Stale" : "Feed unavailable";
-    return `${state} · ${total} ${plural} unconfirmed`;
-  }
+  if (source.freshness === "unavailable") return `Feed unavailable · ${total} cached ${plural} · total unknown`;
+  if (source.freshness === "stale") return `Stale · ${total} ${plural} unconfirmed`;
   if (!total) return "No service data";
   return confirmedServiceTally(source, services, total);
 }
@@ -153,11 +151,12 @@ function groupOverflowLabel(hiddenGroups: number): string {
   return hiddenGroups ? `${hiddenGroups} more ${hiddenGroups === 1 ? "group" : "groups"}` : "";
 }
 
-function unconfirmedOverflowLines(source: DashboardSource, hidden: DashboardSource["components"]): string[] {
+function unconfirmedOverflowLines(source: DashboardSource, hidden: DashboardSource["components"], groupLabel: string): string[] {
   const total = hidden.length;
   const noun = total === 1 ? "service" : "services";
   const context = source.disabled ? "Source disabled; health unconfirmed" : "Service health unconfirmed";
-  return [`${total} ${noun} omitted`, context];
+  const title = [groupLabel, `${total} ${noun} omitted`].filter(Boolean).join(" · ");
+  return [title, context];
 }
 
 function overflowStatusDetails(counts: Record<Health, number>, source: DashboardSource): string[] {
@@ -185,7 +184,7 @@ function wrappedOverflowDetails(details: string[], width: number, scale: number)
 function overflowLines(source: DashboardSource, hidden: DashboardSource["components"], hiddenGroups: number, width: number, scale: number): string[] {
   const groupLabel = groupOverflowLabel(hiddenGroups);
   if (!hidden.length) return groupLabel ? [groupLabel] : [];
-  if (source.freshness !== "fresh" || source.disabled) return unconfirmedOverflowLines(source, hidden);
+  if (source.freshness !== "fresh" || source.disabled) return unconfirmedOverflowLines(source, hidden, groupLabel);
   const counts = statusCounts(hidden);
   const allOperational = counts.operational === hidden.length && source.status === "operational";
   if (allOperational) return [`${groupLabel ? `${groupLabel} · ` : ""}${hidden.length} more operational`];
@@ -235,10 +234,7 @@ function addGroupRows(
   const operationalCount = components.length - issues.length;
   const operationalComponents = components.filter((component) => component.status === "operational");
   if (source.provider === "atlassian-statuspage") {
-    const visible = components.slice(0, 8);
-    for (const component of visible) rows.push({ kind: "service", component });
-    const operationalOverflow = components.slice(8).filter((component) => component.status === "operational");
-    if (operationalOverflow.length) rows.push({ kind: "summary", count: operationalOverflow.length, components: operationalOverflow, history: [] });
+    for (const component of components) rows.push({ kind: "service", component });
   } else if (issues.length) {
     issues.sort((a, b) => healthOrder(a.status) - healthOrder(b.status) || (a.componentOrder ?? 0) - (b.componentOrder ?? 0) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     for (const component of issues) rows.push({ kind: "service", component });
@@ -377,8 +373,10 @@ function buildCardLayout(props: CardProps): CardLayout {
   const contentY = y + s(fit.contentOffset) + s(8);
   const sourceStatusLabel = serviceTally(source);
   const statusTextWidth = sourceStatusLabel.length * (compact ? Math.max(7.5, s(7.5)) : Math.max(7.5, s(8.5)));
-  const statusTextX = compact ? x + width - pad - statusTextWidth : left + s(14);
-  const statusDotX = compact ? statusTextX - s(14) : left + s(7);
+  const statusDotRadius = Math.max(4, s(7));
+  const statusGap = Math.max(6, s(6));
+  const statusTextX = compact ? x + width - pad - statusTextWidth : left + statusDotRadius + statusGap;
+  const statusDotX = compact ? statusTextX - statusDotRadius - statusGap : left + statusDotRadius;
   const titleMaxChars = compact
     ? Math.max(8, Math.floor((statusDotX - left - s(14)) / s(10)))
     : Math.max(8, Math.floor((width - pad * 2 - s(16)) / s(17)));
@@ -405,8 +403,8 @@ function renderFullCardHeader(layout: CardLayout): string {
   const statusDotY = y + s(stacked ? 110 : 90);
   let svg = svgProviderIdentity(left, y + s(70), scale, sourceProvider, truncateText(sourceIdentity, Math.max(8, identityMax - sourceProvider.length - 3)));
   svg += svgFreshnessBadge(stacked ? left : freshnessX, freshnessY, scale, freshnessText, freshnessColor(source));
-  svg += svgStatusDot(statusDotX, statusDotY, s(7), colors[health]);
-  svg += `<text x="${statusTextX}" y="${statusY}" fill="${svgText(colors[health])}" font-size="${Math.max(13, s(16))}" font-weight="700">${svgText(layout.sourceStatusLabel)}</text>`;
+  svg += svgStatusLabel({ dotX: statusDotX, dotY: statusDotY, radius: Math.max(4, s(7)), gap: Math.max(6, s(6)), y: statusY,
+    color: colors[health], fontSize: Math.max(13, s(16)), label: layout.sourceStatusLabel });
   return svg;
 }
 
@@ -415,8 +413,8 @@ function renderCardHeader(layout: CardLayout): string {
   const s = (n: number) => n * scale;
   let svg = `<text x="${left}" y="${y + s(compact ? 25 : 42)}" fill="#f5f8fc" font-size="${s(compact ? 17 : 32)}" font-weight="700">${svgText(truncateText(source.displayName, titleMaxChars))}</text>`;
   if (compact) {
-    svg += svgStatusDot(statusDotX, y + s(20), s(7), colors[health]);
-    svg += `<text x="${statusTextX}" y="${y + s(26)}" fill="${svgText(colors[health])}" font-size="${Math.max(12, s(13))}" font-weight="700">${svgText(layout.sourceStatusLabel)}</text>`;
+    svg += svgStatusLabel({ dotX: statusDotX, dotY: y + s(20), radius: Math.max(4, s(7)), gap: Math.max(6, s(6)),
+      y: y + s(26), color: colors[health], fontSize: Math.max(12, s(13)), label: layout.sourceStatusLabel });
     return svg;
   }
   return svg + renderFullCardHeader(layout);

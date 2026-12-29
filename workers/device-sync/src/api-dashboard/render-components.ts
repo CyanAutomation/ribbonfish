@@ -35,6 +35,11 @@ export function svgStatusDot(cx: number, cy: number, radius: number, color: stri
   return `<circle cx="${cx}" cy="${cy}" r="${radius}" fill="${svgText(color)}"/>`;
 }
 
+export function svgStatusLabel(input: { dotX: number; dotY: number; radius: number; gap: number; y: number; color: string; fontSize: number; label: string }): string {
+  const { dotX, dotY, radius, gap, y, color, fontSize, label } = input;
+  return `<g data-status-label="source" data-dot-gap="${gap}">${svgStatusDot(dotX, dotY, radius, color)}<text x="${dotX + radius + gap}" y="${y}" fill="${svgText(color)}" font-size="${fontSize}" font-weight="700">${svgText(label)}</text></g>`;
+}
+
 export interface SvgHealthCount {
   label: string;
   count: number;
@@ -168,7 +173,7 @@ export function historyLegendMetrics(width: number, scale: number) {
 export function svgHistoryLegend(input: { x: number; y: number; scale: number; width?: number }): string {
   const { x, y, scale, width = 0 } = input;
   const metrics = historyLegendMetrics(width, scale);
-  let result = `<g role="group" aria-label="History key" data-rows="${metrics.rows}">`;
+  let result = `<g role="group" aria-label="History key" data-history-legend="true" data-rows="${metrics.rows}">`;
   historyLegendItems.forEach((item, index) => {
     const placement = metrics.positions[index];
     const cursor = x + placement.offset;
@@ -187,19 +192,29 @@ export function svgGroupSummary(input: { x: number; y: number; right: number; sc
   const { x, y, right, scale, label, count, history = [] } = input;
   const textScale = input.textScale ?? scale;
   const summaryLabel = count ? `${count} ${label}` : "";
-  const summaryWidth = right - x - (history.length ? scale * 212 : 0);
+  const historyWidth = scale * 174;
+  const nowFontSize = Math.max(11, scale * 12);
+  const nowTextWidth = "Now".length * nowFontSize * 0.58;
+  const nowGap = Math.max(8, scale * 10);
+  const historyRight = right - nowTextWidth - nowGap;
+  const historyX = historyRight - historyWidth;
+  const historyLabelFontSize = Math.max(11, scale * 14);
+  const historyLabelGap = Math.max(6, scale * 8);
+  const historyLabelWidth = "24h".length * historyLabelFontSize * 0.58;
+  const historyReserve = right - historyX + historyLabelGap + historyLabelWidth;
+  const summaryWidth = right - x - (history.length ? historyReserve : 0);
   const summaryFontSize = summaryLabel
     ? Math.min(textScale * 17, Math.max(12, summaryWidth / (summaryLabel.length * 0.58)))
     : textScale * 17;
   let result = summaryLabel ? `<text x="${x}" y="${y}" fill="#d0dbea" font-size="${summaryFontSize}" font-weight="700">${svgText(summaryLabel)}</text>` : "";
   if (history.length) {
-    result += `<text x="${right - scale * 216}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${Math.max(11, scale * 14)}">24h</text>`;
-    result += svgCheckHistory({ x: right - scale * 204, y: y - scale * 14, width: scale * 174, height: Math.max(9, scale * 13), states: history, scale });
-    result += `<text x="${right}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${Math.max(11, scale * 12)}">Now</text>`;
+    result += `<text x="${historyX - historyLabelGap}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${historyLabelFontSize}">24h</text>`;
+    result += svgCheckHistory({ x: historyX, y: y - scale * 14, width: historyWidth, height: Math.max(9, scale * 13), states: history, scale });
+    result += `<text x="${right}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${nowFontSize}">Now</text>`;
     const withData = history.filter((state) => state !== null).length;
     const noData = history.length - withData;
-    const coverage = `${withData}/12 windows observed · ${noData} no data`;
-    const coverageWidth = right - x - scale * 238;
+    const coverage = `${withData}/${history.length} windows observed · ${noData} no data`;
+    const coverageWidth = Math.max(0, right - x - historyReserve);
     const coverageChars = Math.max(8, Math.floor(coverageWidth / (Math.max(10, scale * 12) * 0.58)));
     const coverageFontSize = Math.max(10, scale * 12);
     const coverageOffset = Math.max(scale * 15, summaryFontSize * 1.25);
@@ -378,12 +393,14 @@ export function svgCheckHistory(input: { x: number; y: number; width: number; he
   const gap = scale * 2;
   const cellWidth = (width - gap * (states.length - 1)) / states.length;
   const labels: Record<string, string> = { operational: "Operational", degraded: "Degraded", down: "Down", maintenance: "Maintenance", pending: "Pending", unknown: "Unknown", stale: "Stale" };
+  const hoursPerWindow = 24 / states.length;
+  const windowSize = hoursPerWindow === 2 ? "two" : String(Number(hoursPerWindow.toFixed(1)));
   const describe = (state: string | null, index: number) => {
-    const from = 24 - (index + 1) * 2;
-    const to = 24 - index * 2;
+    const from = Number((24 - (index + 1) * hoursPerWindow).toFixed(1));
+    const to = Number((24 - index * hoursPerWindow).toFixed(1));
     return `${from}–${to} hours ago: ${state === null ? "No data" : labels[state] ?? "Unknown"}`;
   };
-  const historyDescription = `24-hour history${subject ? ` for ${subject}` : ""} in 12 two-hour windows, oldest to newest: ${states.map(describe).join("; ")}`;
+  const historyDescription = `24-hour history${subject ? ` for ${subject}` : ""} in ${states.length} ${windowSize}-hour windows, oldest to newest: ${states.map(describe).join("; ")}`;
   return `<g role="img" aria-label="${svgText(historyDescription)}"><title>${svgText(historyDescription)}</title>${states.map((state, index) => {
     const title = describe(state, index);
     const cellX = x + index * (cellWidth + gap);

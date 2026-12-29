@@ -223,9 +223,9 @@ The header uses a large operational summary, e.g. `All systems operational ·
 neutral surfaces and stronger text contrast for large displays. Stale and
 unavailable inputs have explicit text labels and never contribute to a healthy
 headline. Active incidents and maintenance get prominent event treatment, with
-severity ordering before normal source order. The headline keeps every source
-count available, while cards and the grid preserve individual-service
-visibility and source freshness.
+severity ordering before normal source order. The headline keeps confirmed
+source totals available and calls out unknown source totals. Cards and the grid
+preserve individual-service visibility and source freshness.
 
 Source cards share the available vertical space and center an incomplete final
 row. Sparse cards enlarge service and status text within the available card
@@ -239,6 +239,9 @@ that source's monitored-service total (for example, `51/51 operational` or
 are unconfirmed, and an unavailable feed is labelled separately. Cached service
 states from a non-fresh source are shown
 as unconfirmed with their last known state, rather than as current health.
+Unavailable sources report the number of cached records and say their source
+total is unknown; the dashboard aggregate counts only known records and names
+unavailable sources with unknown totals.
 Unavailable sources show a reusable notice with the feed error, the last
 successful cached-data time when available, and an explanation that service
 health cannot be confirmed; feed failures use the stale-data accent,
@@ -247,8 +250,8 @@ their sample time and age. Narrow source cards put the freshness label on its
 own line so it does not crowd the source hostname. The complete status key
 remains available at lower visual weight. Statuspage
 groups list affected components first and show healthy component names when
-they fit; groups list up to eight components before summarizing healthy
-overflow as `N more operational`. Healthy Kuma groups list each monitor with
+the card has room; overflow is calculated from rows that actually fit. Healthy
+Kuma groups list each monitor with
 its state when there are at most 16 monitors; larger groups list the first 16
 and mark healthy overflow as `N more operational`. If omitted rows contain
 exceptions, the overflow shows the exact hidden count and status breakdown. A
@@ -295,10 +298,11 @@ hostnames are synthetic.
 
 `npm test` also runs a `wrangler dev --local` integration test against
 Wrangler’s Cloudflare Workers runtime. It initializes the bundled Wasm module
-and font, rasterizes synthetic 51-service and 9-service provider cards, healthy
-and exception/freshness states, and an explicitly mapped six-service comparison
-at 1920 by 1080, 1280 by 720, and compact 640 by 360 sizes. It validates PNG
-format and dimensions.
+and font, rasterizes synthetic 51-service and 9-service Uptime Kuma cards,
+healthy and many-exception/mixed-history states, and explicitly mapped
+Statuspage-to-Statuspage and six-service comparison cases at 1920 by 1080,
+1280 by 720, and compact 640 by 360 sizes. It validates PNG format and
+dimensions.
 This verifies the real Worker renderer rather than a mocked SVG component. The
 Node tests also check deterministic output and SVG escaping. Synthetic visual
 evidence includes a 72-service large monitor group with the overall badge in
@@ -307,20 +311,27 @@ the earlier blue office baseline in
 [`office-statuspage-before.png`](../examples/api-dashboard/visual-samples/office-statuspage-before.png),
 and the restored blue card and comparison renders below.
 
-`npm run render:wallboard-followup-samples` writes eight additional PNGs from
+`npm run render:wallboard-followup-samples` writes twelve PNGs from
 [`wallboard-followup.json`](../workers/device-sync/src/api-dashboard/fixtures/wallboard-followup.json).
-That fixture uses synthetic `.example.org` hosts, 51 and 9 service records, and
-six explicitly mapped services whose two provider orders differ. It does not
-read customer or office data.
+That fixture uses synthetic `.example.org` hosts, a Uptime Kuma 51/9 pair,
+Statuspage cards with many exceptions, mixed observed and missing history, and
+two explicitly mapped Statuspage regions whose provider orders differ. It does
+not read customer or office data.
 
 | Follow-up synthetic sample | Image |
 | --- | --- |
 | 51-service cards at 1080p | [`wallboard-followup-healthy-cards-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-healthy-cards-1920x1080.png) |
 | 51-service cards at 720p | [`wallboard-followup-healthy-cards-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-healthy-cards-1280x720.png) |
-| Dense 720p exceptions | [`wallboard-followup-dense-exceptions-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-dense-exceptions-1280x720.png) |
+| Compact 360p cards | [`wallboard-followup-healthy-cards-640x360.png`](../examples/api-dashboard/visual-samples/wallboard-followup-healthy-cards-640x360.png) |
+| Kuma 51/9 at 1080p | [`wallboard-followup-kuma-51-9-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-kuma-51-9-1920x1080.png) |
+| Kuma 51/9 at 720p | [`wallboard-followup-kuma-51-9-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-kuma-51-9-1280x720.png) |
+| Many exceptions and mixed history | [`wallboard-followup-many-exceptions-mixed-history-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-many-exceptions-mixed-history-1280x720.png) |
 | Stale and unavailable feeds | [`wallboard-followup-stale-unavailable-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-stale-unavailable-1280x720.png) |
+| Explicit Statuspage comparison at 1080p | [`wallboard-followup-statuspage-comparison-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-statuspage-comparison-1920x1080.png) |
+| Explicit Statuspage comparison at 720p | [`wallboard-followup-statuspage-comparison-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-statuspage-comparison-1280x720.png) |
 | Explicit six-service comparison at 1080p | [`wallboard-followup-symmetric-comparison-1920x1080.png`](../examples/api-dashboard/visual-samples/wallboard-followup-symmetric-comparison-1920x1080.png) |
 | Explicit six-service comparison at 720p | [`wallboard-followup-symmetric-comparison-1280x720.png`](../examples/api-dashboard/visual-samples/wallboard-followup-symmetric-comparison-1280x720.png) |
+| Explicit six-service comparison at 360p | [`wallboard-followup-symmetric-comparison-640x360.png`](../examples/api-dashboard/visual-samples/wallboard-followup-symmetric-comparison-640x360.png) |
 
 | Synthetic layout | 1920 × 1080 | 1280 × 720 |
 | --- | --- | --- |

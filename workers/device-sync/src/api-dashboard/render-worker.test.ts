@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import type { DashboardSource } from "./model.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const wrangler = createRequire(import.meta.url).resolve("wrangler");
@@ -69,7 +70,7 @@ async function renderWorkerPNG(input: {
   return bytes;
 }
 
-function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-statuspage", count: number) {
+function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-statuspage", count: number): DashboardSource {
   return {
     id,
     provider,
@@ -136,6 +137,13 @@ test("Worker raster output is valid and changes when service health changes", { 
     }));
   }
 
+  const kumaPair: DashboardSource[] = structuredClone(healthySources).map((source) => ({ ...source, provider: "uptime-kuma" }));
+  const kumaPairOutput = await renderWorkerPNG({
+    child, payload: { sources: kumaPair, width: 1920, height: 1080, display: { layout: "cards" } },
+    workerURL, logs: () => logs, width: 1920, height: 1080, label: "synthetic Kuma 51/9 pair",
+  });
+  assert.notDeepEqual(kumaPairOutput, cardOutputs[0], "the real Worker raster accepts two Kuma regions with 51 and 9 services");
+
   const comparisonNames = ["Search", "Public API", "Identity", "Billing", "Messaging", "Notifications"];
   const comparisonSources = [
     syntheticComparisonSource("west", "atlassian-statuspage", comparisonNames),
@@ -157,6 +165,12 @@ test("Worker raster output is valid and changes when service health changes", { 
   }
   assert.notDeepEqual(comparisonOutputs[0], cardOutputs[0], "comparison layout is rasterized in the Worker renderer");
   assert.notDeepEqual(comparisonOutputs[1], cardOutputs[1], "comparison layout stays rendered at 1280×720");
+  const statuspageComparisonSources = comparisonSources.map((source) => ({ ...source, provider: "atlassian-statuspage" as const }));
+  const statuspageComparisonOutput = await renderWorkerPNG({
+    child, payload: { sources: statuspageComparisonSources, width: 1920, height: 1080, display: { layout: "comparison", comparison } },
+    workerURL, logs: () => logs, width: 1920, height: 1080, label: "explicitly mapped Statuspage-to-Statuspage comparison",
+  });
+  assert.notDeepEqual(statuspageComparisonOutput, comparisonOutputs[0], "the real Worker raster renders an explicit Statuspage comparison");
   const missingMapping = structuredClone(comparison);
   Reflect.deleteProperty(missingMapping.groups[0].rows[0].component_ids, "north");
   const missingMappingOutput = await renderWorkerPNG({
@@ -181,4 +195,20 @@ test("Worker raster output is valid and changes when service health changes", { 
     });
     assert.notDeepEqual(output, cardOutputs[1], `${scenario.name} status is visible in generated Worker output`);
   }
+
+  const mixedHistory = structuredClone(healthySources);
+  const exceptionRegion = mixedHistory[0];
+  exceptionRegion.components.forEach((component, index) => {
+    component.status = index < 25 ? "down" : index < 40 ? "degraded" : index < 43 ? "unknown" : "operational";
+    if (index < 8) component.history = [
+      { at: "2026-01-01T11:00:00.000Z", status: component.status },
+      { at: "2026-01-01T07:00:00.000Z", status: index % 2 ? "operational" : component.status },
+    ];
+  });
+  exceptionRegion.status = "down";
+  const exceptionHistoryOutput = await renderWorkerPNG({
+    child, payload: { sources: mixedHistory, width: 1280, height: 720, display: { layout: "cards" } },
+    workerURL, logs: () => logs, width: 1280, height: 720, label: "many exceptions with mixed synthetic history",
+  });
+  assert.notDeepEqual(exceptionHistoryOutput, cardOutputs[1], "the Worker raster includes beyond-capacity exceptions and observed/no-data history");
 });

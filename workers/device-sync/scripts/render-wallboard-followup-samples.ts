@@ -102,11 +102,23 @@ for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
 
 const exceptions = structuredClone(healthySources);
 const dense = exceptions.find((source) => source.provider === "uptime-kuma")!;
-dense.components[0].status = "down";
-dense.components[1].status = "degraded";
-dense.components[2].status = "unknown";
+for (const [index, component] of dense.components.entries()) {
+  component.status = index < 25 ? "down" : index < 40 ? "degraded" : index < 43 ? "unknown" : "operational";
+  if (index < 8) component.history = [
+    { at: new Date(Date.parse(fixture.reference_at) - 60 * 60_000).toISOString(), status: component.status },
+    { at: new Date(Date.parse(fixture.reference_at) - 5 * 60 * 60_000).toISOString(), status: index % 2 ? "operational" : component.status },
+  ];
+}
 dense.status = "down";
-scenarios.push({ name: "wallboard-followup-dense-exceptions-1280x720", width: 1280, height: 720, sources: exceptions, display: { layout: "cards" } });
+scenarios.push({ name: "wallboard-followup-many-exceptions-mixed-history-1280x720", width: 1280, height: 720, sources: exceptions, display: { layout: "cards" } });
+
+const kumaPair = structuredClone(healthySources);
+kumaPair[1].provider = "uptime-kuma";
+kumaPair[1].displayName = "Sparse synthetic Kuma west";
+for (const [width, height] of [[1920, 1080], [1280, 720]]) {
+  scenarios.push({ name: `wallboard-followup-kuma-51-9-${width}x${height}`, width, height,
+    sources: structuredClone(kumaPair), display: { layout: "cards" } });
+}
 
 const staleUnavailable = structuredClone(healthySources);
 const stale = staleUnavailable.find((source) => source.provider === "uptime-kuma")!;
@@ -125,6 +137,17 @@ const comparison = buildComparison(comparisonSources);
 for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
   scenarios.push({ name: `wallboard-followup-symmetric-comparison-${width}x${height}`, width, height,
     sources: structuredClone(comparisonSources), display: { layout: "comparison", comparison } });
+}
+
+const statuspageComparisonSources = fixture.comparison.regions.map((region) => makeComparisonSource({
+  ...region,
+  id: `statuspage-${region.id}`,
+  provider: "atlassian-statuspage",
+}, fixture.comparison.services));
+const statuspageComparison = buildComparison(statuspageComparisonSources);
+for (const [width, height] of [[1920, 1080], [1280, 720]]) {
+  scenarios.push({ name: `wallboard-followup-statuspage-comparison-${width}x${height}`, width, height,
+    sources: structuredClone(statuspageComparisonSources), display: { layout: "comparison", comparison: statuspageComparison } });
 }
 
 const outputDirectory = join(exampleRoot, "visual-samples");
