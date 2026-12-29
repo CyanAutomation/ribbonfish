@@ -217,20 +217,23 @@ function componentHasHistory(component: DashboardSource["components"][number]): 
     || Boolean(component.history?.length);
 }
 
-function recentComponentStatus(component: DashboardSource["components"][number], start: number): Health | undefined {
-  const statuses: Health[] = [];
-  const savedBuckets = component.historyBuckets?.version === 1 && component.historyBuckets.bucketMinutes === 120
+function savedHistoryStatuses(component: DashboardSource["components"][number], start: number): Health[] {
+  const buckets = component.historyBuckets?.version === 1 && component.historyBuckets.bucketMinutes === 120
     ? component.historyBuckets.buckets
     : [];
-  for (const bucket of savedBuckets) {
-    if (bucket.start === start && bucket.status !== "stale") statuses.push(bucket.status);
-  }
-  for (const beat of component.history ?? []) {
+  return buckets.filter((bucket) => bucket.start === start && bucket.status !== "stale").map((bucket) => bucket.status);
+}
+
+function legacyHistoryStatuses(component: DashboardSource["components"][number], start: number): Health[] {
+  return (component.history ?? []).filter((beat) => {
     const timestamp = Date.parse(beat.at);
-    if (!Number.isFinite(timestamp) || Math.floor(timestamp / historyBucketMs) * historyBucketMs !== start || beat.status === "stale") continue;
-    statuses.push(beat.status);
-  }
-  return statuses.toSorted((left, right) => historyHealthRank[left] - historyHealthRank[right])[0];
+    return Number.isFinite(timestamp) && Math.floor(timestamp / historyBucketMs) * historyBucketMs === start && beat.status !== "stale";
+  }).map((beat) => beat.status);
+}
+
+function recentComponentStatus(component: DashboardSource["components"][number], start: number): Health | undefined {
+  return [...savedHistoryStatuses(component, start), ...legacyHistoryStatuses(component, start)]
+    .toSorted((left, right) => historyHealthRank[left] - historyHealthRank[right])[0];
 }
 
 function recentGroupChecks(components: DashboardSource["components"], fetchedAt: string): HistoryPipState[] {
@@ -446,27 +449,30 @@ function buildCardLayout(props: CardProps): CardLayout {
 }
 
 function renderFullCardHeader(layout: CardLayout): string {
-  const { source, x, y, width, scale, pad, left, health, statusDotX, statusTextX } = layout;
-  const s = (n: number) => n * scale;
-  const sourceProvider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
-  const sourceIdentity = source.hostname ?? "Public status page";
-  const freshnessText = freshnessLabel(source);
-  const freshnessTextWidth = freshnessText.length * Math.max(s(9), 7.5);
-  const freshnessX = x + width - pad - freshnessTextWidth - s(12);
-  const identityLimit = Math.floor((freshnessX - left - s(16)) / s(8.5));
-  const stacked = identityLimit < 16;
-  const identityMax = stacked ? Math.floor((width - pad * 2) / s(8.5)) : identityLimit;
-  const freshnessY = y + s(stacked ? 92 : 70);
-  const statusY = y + s(stacked ? 116 : 96);
-  const statusDotY = y + s(stacked ? 110 : 90);
-  let svg = svgProviderIdentity(left, y + s(70), scale, sourceProvider, truncateText(sourceIdentity, Math.max(8, identityMax - sourceProvider.length - 3)));
-  const kumaFailureBanner = source.provider === "uptime-kuma" && source.freshness !== "fresh";
-  if (!kumaFailureBanner) {
-    svg += svgFreshnessBadge(stacked ? left : freshnessX, freshnessY, scale, freshnessText, freshnessColor(source));
-    svg += svgStatusLabel({ dotX: statusDotX, dotY: statusDotY, radius: Math.max(4, s(7)), gap: Math.max(6, s(6)), y: statusY,
-      color: colors[health], fontSize: Math.max(13, s(16)), label: layout.sourceStatusLabel, state: health });
-  }
+  const { source, y, scale, left, health, statusDotX } = layout;
+  const metrics = fullCardHeaderMetrics(layout);
+  let svg = svgProviderIdentity(left, y + scale * 70, scale, metrics.provider, truncateText(metrics.identity, Math.max(8, metrics.identityMax - metrics.provider.length - 3)));
+  if (source.provider === "uptime-kuma" && source.freshness !== "fresh") return svg;
+  svg += svgFreshnessBadge(metrics.stacked ? left : metrics.freshnessX, metrics.freshnessY, scale, metrics.freshnessText, freshnessColor(source));
+  svg += svgStatusLabel({ dotX: statusDotX, dotY: metrics.statusDotY, radius: Math.max(4, scale * 7), gap: Math.max(6, scale * 6), y: metrics.statusY,
+    color: colors[health], fontSize: Math.max(13, scale * 16), label: layout.sourceStatusLabel, state: health });
   return svg;
+}
+
+function fullCardHeaderMetrics(layout: CardLayout) {
+  const { source, x, y, width, scale, pad, left } = layout;
+  const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
+  const identity = source.hostname ?? "Public status page";
+  const freshnessText = freshnessLabel(source);
+  const freshnessTextWidth = freshnessText.length * Math.max(scale * 9, 7.5);
+  const freshnessX = x + width - pad - freshnessTextWidth - scale * 12;
+  const identityLimit = Math.floor((freshnessX - left - scale * 16) / (scale * 8.5));
+  const stacked = identityLimit < 16;
+  const identityMax = stacked ? Math.floor((width - pad * 2) / (scale * 8.5)) : identityLimit;
+  const freshnessY = y + scale * (stacked ? 92 : 70);
+  const statusY = y + scale * (stacked ? 116 : 96);
+  const statusDotY = y + scale * (stacked ? 110 : 90);
+  return { provider, identity, identityMax, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY };
 }
 
 function renderCardHeader(layout: CardLayout): string {
@@ -615,22 +621,32 @@ function renderContextMessage(layout: CardLayout): string {
   const { source, left, contentY, scale, services, hasParentGroups } = layout;
   if (layout.compact) return "";
   if (source.disabled) return `<text x="${left}" y="${contentY}" fill="#aab8ca" font-size="${scale * 17}">Source is disabled and not polled</text>`;
-  if (source.freshness === "unavailable") {
-    const lastSuccessful = lastSuccessfulUpdate(source);
-    const details = [layout.sourceStatusLabel, source.error, "Service status cannot be confirmed", lastSuccessful ? `Last successful feed data ${lastSuccessful}` : undefined]
-      .filter((detail): detail is string => typeof detail === "string");
-    return svgSourceNotice({ x: left, y: layout.y + scale * 124, width: layout.width - layout.pad * 2, scale,
-      title: "Monitoring feed unavailable", detail: details, color: colors.stale, unavailable: true });
-  }
-  if (source.freshness === "stale") {
-    const lastSuccessful = lastSuccessfulUpdate(source);
-    const details = [layout.sourceStatusLabel, source.error, lastSuccessful ? `Last successful data ${lastSuccessful}` : undefined]
-      .filter((detail): detail is string => typeof detail === "string");
-    return svgSourceNotice({ x: left, y: layout.y + scale * 124, width: layout.width - layout.pad * 2, scale,
-      title: "Service data is stale; health unconfirmed", detail: details, color: colors.stale });
-  }
+  const sourceNotice = renderFreshnessContextNotice(layout);
+  if (sourceNotice) return sourceNotice;
   if (!services.length && !source.error && !hasParentGroups) return `<text x="${left}" y="${contentY}" fill="#aab8ca" font-size="${scale * 17}">No component data available</text>`;
   return "";
+}
+
+function renderFreshnessContextNotice(layout: CardLayout): string | undefined {
+  if (layout.source.freshness === "unavailable") return renderUnavailableSourceNotice(layout);
+  if (layout.source.freshness === "stale") return renderStaleSourceNotice(layout);
+  return undefined;
+}
+
+function renderUnavailableSourceNotice(layout: CardLayout): string {
+  const lastSuccessful = lastSuccessfulUpdate(layout.source);
+  const details = [layout.sourceStatusLabel, layout.source.error, "Service status cannot be confirmed", lastSuccessful ? `Last successful feed data ${lastSuccessful}` : undefined]
+    .filter((detail): detail is string => typeof detail === "string");
+  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
+    title: "Monitoring feed unavailable", detail: details, color: colors.stale, unavailable: true });
+}
+
+function renderStaleSourceNotice(layout: CardLayout): string {
+  const lastSuccessful = lastSuccessfulUpdate(layout.source);
+  const details = [layout.sourceStatusLabel, layout.source.error, lastSuccessful ? `Last successful data ${lastSuccessful}` : undefined]
+    .filter((detail): detail is string => typeof detail === "string");
+  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
+    title: "Service data is stale; health unconfirmed", detail: details, color: colors.stale });
 }
 
 function renderCardOverflow(layout: CardLayout): string {

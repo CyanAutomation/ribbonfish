@@ -28,11 +28,16 @@ const workerURL = () => /Ready on (https?:\/\/\S+)/.exec(logs)?.[1];
 async function stopWorker() {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = once(child, "exit");
-  if (process.platform !== "win32" && child.pid) {
-    try { process.kill(-child.pid, "SIGTERM"); } catch { child.kill("SIGTERM"); }
-  } else child.kill("SIGTERM");
+  signalWorker("SIGTERM");
   await Promise.race([exited, new Promise((resolveExit) => setTimeout(resolveExit, 2_000))]);
-  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  if (child.exitCode === null && child.signalCode === null) signalWorker("SIGKILL");
+}
+
+function signalWorker(signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && child.pid) {
+    try { process.kill(-child.pid, signal); return; } catch { child.kill(signal); return; }
+  }
+  child.kill(signal);
 }
 
 async function readyURL(): Promise<string> {
