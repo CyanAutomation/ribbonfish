@@ -34,11 +34,13 @@ async function stopWorker() {
 }
 
 function signalWorker(signal: NodeJS.Signals): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform !== "win32" && child.pid) {
-    try { process.kill(-child.pid, signal); return; } catch { child.kill(signal); return; }
+  const groupPID = process.platform === "win32" ? undefined : child.pid;
+  try {
+    if (groupPID) process.kill(-groupPID, signal);
+    else child.kill(signal);
+  } catch {
+    child.kill(signal);
   }
-  child.kill(signal);
 }
 
 async function readyURL(): Promise<string> {
