@@ -36,9 +36,8 @@ test("Uptime Kuma maps latest heartbeat, group membership, latency, events and e
   ]);
   assert.equal(source.components[0].sampledAt, "2026-01-02T03:04:05.000Z");
   assert.equal(source.components[0].statusChangedAt, "2026-01-02T03:04:05.000Z");
-  assert.deepEqual(source.components[0].history, [
-    { at: "2026-01-02T03:03:00.000Z", status: "down" },
-    { at: "2026-01-02T03:04:05.000Z", status: "operational" },
+  assert.deepEqual(source.components[0].historyBuckets?.buckets, [
+    { start: Date.parse("2026-01-02T02:00:00.000Z"), status: "down" },
   ]);
   assert.equal(source.components[0].groupOrder, 0);
   assert.equal(source.components[0].componentOrder, 0);
@@ -62,7 +61,7 @@ test("Kuma state-change time is the first heartbeat in the current consecutive s
 
 test("Kuma merges bounded, timestamp-deduplicated history and reports sanitized response coverage", async () => {
   const [config, heartbeat] = await Promise.all([fixture("kuma-config.json"), fixture("kuma-heartbeat.json")]);
-  const fetchWith = (payload: any) => async (input: URL | string) => new Response(JSON.stringify(String(input).includes("heartbeat") ? payload : config), { headers: { "Content-Type": "application/json" } });
+  const fetchWith = (payload: any) => async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input).includes("heartbeat") ? payload : config), { headers: { "Content-Type": "application/json" } });
   const initial = await fetchSource(kumaConfig, allowed, fetchWith({ heartbeatList: { "101": [
     { status: 1, time: "2026-01-02T01:00:00Z" }, { status: 0, time: "2026-01-02T01:00:00Z" },
     { status: 0, time: "2026-01-01T00:00:00Z" },
@@ -73,15 +72,159 @@ test("Kuma merges bounded, timestamp-deduplicated history and reports sanitized 
   const next = await fetchSource(kumaConfig, allowed, fetchWith({ heartbeatList: { "101": [
     { status: 1, time: "2026-01-02T03:04:00Z" }, { status: 1, time: "2026-01-02T01:00:00Z" },
   ] } }) as typeof fetch, new Date("2026-01-02T03:06:00Z"), initial);
-  assert.deepEqual(next.components[0].history, [
-    { at: "2026-01-02T01:00:00.000Z", status: "operational" },
-    { at: "2026-01-02T03:04:00.000Z", status: "operational" },
+  assert.deepEqual(next.components[0].historyBuckets?.buckets, [
+    { start: Date.parse("2026-01-02T00:00:00.000Z"), status: "down" },
+    { start: Date.parse("2026-01-02T02:00:00.000Z"), status: "operational" },
   ]);
   const repeated = await fetchSource(kumaConfig, allowed, fetchWith({ heartbeatList: { "101": [
     { status: 1, time: "2026-01-02T03:04:00Z" }, { status: 1, time: "2026-01-02T01:00:00Z" },
   ] } }) as typeof fetch, new Date("2026-01-02T03:06:00Z"), next);
-  assert.equal(repeated.components[0].history?.length, 2);
-  assert.deepEqual(repeated.components[0].history?.map((beat) => beat.at), ["2026-01-02T01:00:00.000Z", "2026-01-02T03:04:00.000Z"]);
+  assert.equal(repeated.components[0].historyBuckets?.buckets.length, 2);
+  assert.deepEqual(repeated.components[0].historyBuckets?.buckets, next.components[0].historyBuckets?.buckets);
+});
+
+test("Kuma compact history keeps normalized states, latest-sample details, and old observed values", async () => {
+  const config = await fixture("kuma-config.json");
+  const fetchWith = (heartbeatMap: Record<string, unknown>) => async (input: RequestInfo | URL) => new Response(JSON.stringify(
+    String(input).includes("heartbeat") ? { heartbeatList: heartbeatMap } : config,
+  ), { headers: { "Content-Type": "application/json" } });
+  const initial = await fetchSource(kumaConfig, allowed, fetchWith({ "101": [
+    { status: 0, time: "2026-01-02T02:00:00Z", ping: null },
+    { status: 1, time: "2026-01-02T03:04:05Z", ping: 87 },
+  ], "202": [{ status: 3, time: "2026-01-02T02:30:00Z" }] }), new Date("2026-01-02T03:05:00Z"));
+  const primary = initial.components.find((component) => component.id === "101")!;
+  assert.equal(primary.status, "operational", "the latest raw observation remains the current status");
+  assert.equal(primary.sampledAt, "2026-01-02T03:04:05.000Z");
+  assert.equal(primary.latencyMs, 87);
+  assert.equal(primary.statusChangedAt, "2026-01-02T03:04:05.000Z");
+  assert.deepEqual(primary.historyBuckets, {
+    version: 1,
+    bucketMinutes: 120,
+    buckets: [{ start: Date.parse("2026-01-02T02:00:00.000Z"), status: "down" }],
+  }, "a bucket retains the worst observed status and does not store raw samples");
+  assert.equal(primary.history, undefined);
+
+  const repeated = await fetchSource(kumaConfig, allowed, fetchWith({ "101": [
+    { status: 1, time: "2026-01-02T03:04:05Z", ping: 87 },
+    { status: 1, time: "2026-01-02T03:04:05Z", ping: 87 },
+    { status: 1, time: "2026-01-02T03:05:00Z", ping: 90 },
+  ] }), new Date("2026-01-02T03:06:00Z"), initial);
+  const repeatedPrimary = repeated.components.find((component) => component.id === "101")!;
+  assert.equal(repeatedPrimary.status, "operational");
+  assert.equal(repeatedPrimary.latencyMs, 90);
+  assert.equal(repeatedPrimary.statusChangedAt, primary.statusChangedAt, "overlapping polls keep the actual current-state transition time");
+  assert.equal(repeatedPrimary.historyBuckets?.buckets.length, 1, "overlapping and duplicate timestamps cannot grow history");
+  assert.equal(repeatedPrimary.historyBuckets?.buckets[0]?.status, "down");
+  const changed = await fetchSource(kumaConfig, allowed, fetchWith({ "101": [
+    { status: 0, time: "2026-01-02T03:07:00Z", ping: null },
+  ] }), new Date("2026-01-02T03:08:00Z"), repeated);
+  assert.equal(changed.components.find((component) => component.id === "101")?.status, "down");
+  assert.equal(changed.components.find((component) => component.id === "101")?.statusChangedAt, "2026-01-02T03:07:00.000Z");
+  assert.equal(changed.components.find((component) => component.id === "202")?.historyBuckets?.buckets[0]?.status, "maintenance",
+    "a monitor omitted from a later heartbeat response keeps its verified prior history");
+
+  const legacy = structuredClone(initial);
+  legacy.components.find((component) => component.id === "101")!.history = [
+    { at: "2026-01-02T00:30:00.000Z", status: "maintenance" },
+    { at: "2026-01-02T01:30:00.000Z", status: "operational" },
+    { at: "2026-01-02T02:30:00.000Z", status: "unknown" },
+    { at: "not-a-time", status: "down" },
+    { at: "2026-01-02T04:00:00.000Z", status: "down" },
+  ];
+  Reflect.deleteProperty(legacy.components.find((component) => component.id === "101")!, "historyBuckets");
+  legacy.components.find((component) => component.id === "101")!.status = "stale";
+  Reflect.deleteProperty(legacy.components.find((component) => component.id === "101")!, "lastObservedStatus");
+  const upgraded = await fetchSource(kumaConfig, allowed, fetchWith({ "101": [
+    { status: "up", time: "2026-01-02T03:05:00Z", ping: 90 },
+  ] }), new Date("2026-01-02T03:06:00Z"), legacy);
+  assert.equal(upgraded.components.find((component) => component.id === "101")?.status, "operational",
+    "a new heartbeat replaces stale cache status while retaining the latest verified legacy sample as the transition baseline");
+  assert.equal(upgraded.components.find((component) => component.id === "101")?.statusChangedAt, "2026-01-02T03:05:00.000Z");
+  assert.deepEqual(upgraded.components.find((component) => component.id === "101")?.historyBuckets?.buckets, [
+    { start: Date.parse("2026-01-02T00:00:00.000Z"), status: "maintenance" },
+    { start: Date.parse("2026-01-02T02:00:00.000Z"), status: "unknown" },
+  ], "legacy normalized health is preserved; malformed and future samples are ignored");
+});
+
+test("Kuma history remains fair per monitor across repeated 100-heartbeat polls", async () => {
+  const makeConfig = (count: number) => ({ config: { slug: "sample-prod", title: "Synthetic status", published: true },
+    publicGroupList: [{ id: 1, name: "Synthetic region", weight: 1,
+      monitorList: Array.from({ length: count }, (_, index) => ({ id: String(index + 1), name: `Synthetic service ${index + 1}` })) }] });
+  const sampleMap = (count: number, start: number, wave: number) => Object.fromEntries(Array.from({ length: count }, (_, index) => [String(index + 1),
+    Array.from({ length: 100 }, (_, sample) => ({
+      status: wave === 1 && index === 0 ? 0 : wave === 2 && index === 1 ? 3 : wave === 3 && index === 2 ? 2 : 1,
+      time: new Date(start + sample * 60_000).toISOString(),
+      ping: sample === 99 ? 50 + index : null,
+    }))]));
+  const sourceConfig = { ...kumaConfig, id: "synthetic-many", display_name: "Synthetic many monitors" };
+  const run = (count: number, start: number, previous?: Awaited<ReturnType<typeof fetchSource>>) => {
+    const statusPage = makeConfig(count);
+    const heartbeatMap = sampleMap(count, start, Math.round((start - Date.parse("2026-01-02T00:00:00Z")) / (11 * 60 * 60_000)) + 1);
+    const now = new Date(start + 99 * 60_000);
+    const fetchWith = async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input).includes("heartbeat")
+      ? { heartbeatList: heartbeatMap } : statusPage), { headers: { "Content-Type": "application/json" } });
+    return fetchSource(sourceConfig, allowed, fetchWith, now, previous);
+  };
+  const epoch = Date.parse("2026-01-02T00:00:00Z");
+  const dense = await run(51, epoch);
+  const denseSecond = await run(51, epoch + 11 * 60 * 60_000, dense);
+  const denseThird = await run(51, epoch + 22 * 60 * 60_000, denseSecond);
+  assert.equal(denseThird.components.length, 51);
+  assert.ok(denseThird.components.every((component) => component.historyBuckets?.buckets.length === 4),
+    `every monitor keeps each crossed UTC bucket when the aggregate raw equivalent would exceed 8,000 records (${denseThird.components.map((component) => component.historyBuckets?.buckets.length ?? 0).join(",")})`);
+  assert.equal(denseThird.components.find((component) => component.id === "1")?.historyBuckets?.buckets[0]?.status, "down");
+  assert.equal(denseThird.components.find((component) => component.id === "2")?.historyBuckets?.buckets[1]?.status, "maintenance");
+  assert.equal(denseThird.components.find((component) => component.id === "3")?.status, "pending");
+  assert.equal(denseThird.components.find((component) => component.id === "3")?.sampledAt, new Date(epoch + 22 * 60 * 60_000 + 99 * 60_000).toISOString());
+  assert.ok(JSON.stringify(denseThird.components).length < 40_000, "51 monitor summaries remain compact");
+
+  const small = await run(9, epoch);
+  const smallSecond = await run(9, epoch + 11 * 60 * 60_000, small);
+  const smallThird = await run(9, epoch + 22 * 60 * 60_000, smallSecond);
+  assert.ok(smallThird.components.every((component) => component.historyBuckets?.buckets.length === 4), "nine-monitor sources retain the same per-monitor coverage");
+  assert.ok(JSON.stringify(smallThird.components).length < 8_000, "nine monitor summaries remain compact");
+});
+
+test("Kuma history expires on UTC bucket rollover and stays below the configured monitor cap", async () => {
+  const config = { config: { slug: "sample-prod", title: "Synthetic status", published: true },
+    publicGroupList: [{ id: 1, name: "Synthetic region", weight: 1,
+      monitorList: Array.from({ length: 500 }, (_, index) => ({ id: String(index + 1), name: `Synthetic service ${index + 1}` })) }] };
+  const heartbeatMap = Object.fromEntries(config.publicGroupList[0].monitorList.map((monitor) => [monitor.id, [
+    { status: 1, time: "2026-01-02T01:59:00Z" },
+  ]]));
+  const fetchWith = async (input: RequestInfo | URL) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: heartbeatMap } : config), { headers: { "Content-Type": "application/json" } });
+  const maximum = await fetchSource({ ...kumaConfig, id: "synthetic-maximum" }, allowed, fetchWith, new Date("2026-01-02T01:59:30Z"));
+  const serialized = JSON.stringify(maximum.components);
+  assert.ok(maximum.components.every((component) => component.historyBuckets?.buckets.length === 1));
+  assert.ok(serialized.length < 220_000, `500-monitor component JSON remains bounded (${serialized.length} bytes)`);
+
+  const fullHistory = structuredClone(maximum);
+  const firstBucket = Date.parse("2026-01-01T00:00:00.000Z");
+  for (const component of fullHistory.components) {
+    component.historyBuckets = { version: 1, bucketMinutes: 120, buckets: Array.from({ length: 13 }, (_, index) => ({
+      start: firstBucket + index * 2 * 60 * 60_000,
+      status: index === 6 ? "unknown" : "operational",
+    })) };
+    Reflect.deleteProperty(component, "history");
+  }
+  const boundedMaximum = await fetchSource({ ...kumaConfig, id: "synthetic-maximum" }, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: {} } : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T01:59:30Z"), fullHistory);
+  assert.ok(boundedMaximum.components.every((component) => component.historyBuckets?.buckets.length === 13));
+  const maxSerializedBytes = new TextEncoder().encode(JSON.stringify(boundedMaximum.components)).byteLength;
+  assert.ok(maxSerializedBytes < 500_000, `500 monitors × 13 bucket summaries stay below 500 KB serialized (${maxSerializedBytes} bytes)`);
+
+  const rollover = await fetchSource({ ...kumaConfig, id: "synthetic-maximum" }, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: Object.fromEntries(config.publicGroupList[0].monitorList.map((monitor) => [monitor.id, [{ status: 0, time: "2026-01-02T02:00:00Z" }]])) } : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T02:00:30Z"), maximum);
+  const rolloverFirst = rollover.components[0]!;
+  assert.deepEqual(rolloverFirst.historyBuckets?.buckets, [
+    { start: Date.parse("2026-01-02T00:00:00.000Z"), status: "operational" },
+    { start: Date.parse("2026-01-02T02:00:00.000Z"), status: "down" },
+  ]);
+  const expired = await fetchSource({ ...kumaConfig, id: "synthetic-maximum" }, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
+    ? { heartbeatList: {} } : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-03T05:00:30Z"), rollover);
+  assert.equal(expired.components[0]?.historyBuckets, undefined, "old buckets expire even when no new heartbeat arrives");
+  assert.equal(expired.components[0]?.status, "stale", "history expiry does not turn an old current sample operational");
 });
 
 test("Atlassian Statuspage preserves groups and children without double-counting group relationships", async () => {
@@ -105,6 +248,9 @@ test("Atlassian Statuspage preserves groups and children without double-counting
 test("provider codes remain conservative for pending, unknown, and stale states", () => {
   assert.equal(kumaHealth(2), "pending");
   assert.equal(kumaHealth(0), "down");
+  assert.equal(kumaHealth("operational"), "operational");
+  assert.equal(kumaHealth("maintenance"), "maintenance");
+  assert.equal(kumaHealth("unknown"), "unknown");
   assert.equal(kumaHealth(99), "unknown");
   assert.equal(statuspageHealth("operational"), "operational");
   assert.equal(statuspageHealth("major_outage"), "down");
@@ -237,7 +383,8 @@ test("Uptime Kuma validators are independent for configuration and heartbeats", 
   assert.equal(heartbeatValidator, '"beat-v1"');
   assert.equal(second.components[0].sampledAt, first.components[0].sampledAt, "304 keeps original monitor sample time");
   assert.equal(second.components[0].status, "stale", "revalidation never refreshes monitor health timestamps");
-  assert.deepEqual(second.components[0].history, first.components[0].history, "304 keeps the prior heartbeat history");
+  assert.deepEqual(second.components[0].historyBuckets, first.components[0].historyBuckets, "304 keeps the prior heartbeat summaries without fabricating a new bucket");
+  assert.equal(second.components[0].lastObservedStatus, "operational", "304 retains the actual last observed status separately from freshness");
   assert.equal(second.freshness, "stale");
   assert.equal(second.fetchedAt, "2026-01-02T03:20:00.000Z");
   const thirdCalls: string[] = [];
@@ -381,12 +528,14 @@ test("configured source poll interval skips requests and a host failure retains 
   assert.equal(throttled.requestStats?.requestCount, 0);
   assert.equal(throttled.requestStats?.cacheHitCount, 1);
   assert.equal(throttled.components.length, first.components.length);
+  assert.deepEqual(throttled.components[0]?.historyBuckets, first.components[0]?.historyBuckets, "skipped polls do not invent a history observation");
 
   const failed = await fetchSource(kumaConfig, allowed, async () => { throw new Error("network down"); }, new Date("2026-01-02T03:21:00Z"), first);
   assert.equal(failed.freshness, "stale");
   assert.equal(failed.status, "stale");
   assert.equal(failed.components.length, first.components.length);
   assert.deepEqual(failed.components.map((component) => component.status), first.components.map((component) => component.status));
+  assert.deepEqual(failed.components[0]?.historyBuckets, first.components[0]?.historyBuckets, "a failed fetch keeps the last observed history summary");
   assert.equal(failed.requestStats?.failedRequestCount, 1);
   assert.ok(Date.parse(failed.retryAfterAt ?? "") > Date.parse(failed.lastAttemptAt ?? ""));
 });

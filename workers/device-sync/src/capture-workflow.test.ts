@@ -1334,7 +1334,7 @@ function assertGeneratedSummaryBadge(scenario, svg) {
   const expectedBadges = {
     "healthy-72": { label: "72/72 Operational" },
     "mixed-degraded-72": { label: "Degraded · 71/72 operational" },
-    "stale-72": { label: "Stale · 36/72 confirmed" },
+    "stale-72": { label: "Stale · 36 unconfirmed" },
     "all-unavailable-72": { label: "Unavailable", forbiddenLabel: "72/72 Operational" },
   };
   const expected = expectedBadges[scenario];

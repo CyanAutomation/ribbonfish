@@ -68,6 +68,14 @@ export interface KumaHeartbeatSummary {
   windowsWithData: number;
 }
 
+/** UTC-aligned two-hour summaries. Versioned so cached API JSON can evolve safely. */
+export interface KumaHistoryBuckets {
+  version: 1;
+  bucketMinutes: 120;
+  /** UTC-aligned bucket start in Unix milliseconds. */
+  buckets: Array<{ start: number; status: Health }>;
+}
+
 export interface DashboardComponent {
   id: string;
   name: string;
@@ -75,7 +83,11 @@ export interface DashboardComponent {
   latencyMs?: number;
   sampledAt: string | null;
   statusChangedAt?: string;
+  /** Last status actually returned by Kuma, retained when the monitor later becomes stale. */
+  lastObservedStatus?: Health;
+  /** Legacy raw observations are read during upgrade but never emitted by the current adapter. */
   history?: Array<{ at: string; status: Health }>;
+  historyBuckets?: KumaHistoryBuckets;
   groupId: string | null;
   groupName: string | null;
   groupOrder?: number;
@@ -127,11 +139,12 @@ export const healthLabel: Record<Health, string> = {
 };
 
 export function kumaHealth(value: unknown): Health {
-  if (value === 1 || value === "up") return "operational";
+  if (value === 1 || value === "up" || value === "operational") return "operational";
   if (value === 2 || value === "pending") return "pending";
   if (value === 3 || value === "maintenance") return "maintenance";
   if (value === 0 || value === "down") return "down";
   if (value === "degraded") return "degraded";
+  if (value === "unknown") return "unknown";
   return "unknown";
 }
 

@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { dashboardSVG } from "./render.ts";
+import { buildKumaHistoryCaptureSources, kumaHistoryStorageMeasurement } from "./kuma-history-synthetic.ts";
 import type { DashboardSource } from "./model.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -70,6 +72,41 @@ async function renderWorkerPNG(input: {
   return bytes;
 }
 
+function inspectHistoryLayout(svg: string, width: number, height: number) {
+  const scale = Math.max(0.5, width / 1920);
+  const texts = [...svg.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text>/g)].map(([, attributes, rawText]) => {
+    const attribute = (name: string) => new RegExp(`${name}="([^"]+)"`).exec(attributes)?.[1];
+    const x = Number(attribute("x"));
+    const y = Number(attribute("y"));
+    const fontSize = Number(attribute("font-size"));
+    const anchor = attribute("text-anchor") ?? "start";
+    const text = rawText!.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    const estimatedWidth = text.length * fontSize * 0.58;
+    return { text, y, left: anchor === "end" ? x - estimatedWidth : anchor === "middle" ? x - estimatedWidth / 2 : x,
+      right: anchor === "end" ? x : anchor === "middle" ? x + estimatedWidth / 2 : x + estimatedWidth };
+  });
+  const pips = [...svg.matchAll(/<rect\b([^>]*data-state="(?:operational|degraded|down|maintenance|pending|unknown|stale|no-data)"[^>]*)>/g)].map(([, attributes]) => {
+    const attribute = (name: string) => Number(new RegExp(`${name}="([\\d.]+)"`).exec(attributes)?.[1]);
+    const x = attribute("x");
+    const y = attribute("y");
+    const w = attribute("width");
+    const h = attribute("height");
+    return { left: x, right: x + w, centerY: y + h / 2 };
+  });
+  const axis = texts.filter((node) => node.text === "24h → Now");
+  assert.equal(axis.length, 1, `${width}x${height} has a single shared history axis`);
+  assert.ok(pips.length > 0, `${width}x${height} has history markers`);
+  assert.ok(pips.every((pip) => pip.left >= 0 && pip.right <= width), `${width}x${height} history markers stay inside the viewport`);
+  for (const text of texts.filter((node) => node.text.startsWith("Synthetic service") || /^(?:Last:|Down|Degraded|Pending|Unknown|Maintenance|Stale)/.test(node.text))) {
+    const rowMarkers = pips.filter((pip) => Math.abs(pip.centerY - text.y) <= 12 * scale);
+    for (const marker of rowMarkers) {
+      assert.ok(text.right <= marker.left || marker.right <= text.left,
+        `${width}x${height} text “${text.text}” clears its same-row history marker (${text.left}–${text.right}, ${marker.left}–${marker.right})`);
+    }
+    assert.ok(text.left >= 0 && text.right <= width, `${width}x${height} text “${text.text}” stays inside the viewport`);
+  }
+}
+
 function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-statuspage", count: number): DashboardSource {
   return {
     id,
@@ -109,7 +146,7 @@ function syntheticComparisonSource(id: string, provider: "uptime-kuma" | "atlass
   };
 }
 
-test("Worker raster output is valid and changes when service health changes", { timeout: 30_000 }, async (t) => {
+test("Worker raster output is valid and renders adapter-built Kuma history at wallboard sizes", { timeout: 120_000 }, async (t) => {
   const userConfig = await mkdtemp(join(tmpdir(), "ribbonfish-wrangler-config-"));
   const child = spawn(process.execPath, [wrangler, "dev", "--config", "wrangler.api-render-test.toml", "--local", "--ip", "127.0.0.1", "--port", "0"], {
     cwd: root,
@@ -211,4 +248,41 @@ test("Worker raster output is valid and changes when service health changes", { 
     workerURL, logs: () => logs, width: 1280, height: 720, label: "many exceptions with mixed synthetic history",
   });
   assert.notDeepEqual(exceptionHistoryOutput, cardOutputs[1], "the Worker raster includes beyond-capacity exceptions and observed/no-data history");
+
+  const adapterScenarios = await buildKumaHistoryCaptureSources();
+  assert.deepEqual(adapterScenarios.warmup.map((source) => source.components.length), [51, 9]);
+  assert.deepEqual(adapterScenarios.populated.map((source) => source.components.length), [51, 9]);
+  assert.ok(adapterScenarios.healthy.every((source) => source.freshness === "fresh" && source.components.every((component) => component.status === "operational")),
+    "the all-operational source pair comes from adapter-built final heartbeat samples");
+  assert.equal(adapterScenarios.unavailable[0]?.components.length, 51);
+  assert.equal(adapterScenarios.unavailable[1]?.freshness, "unavailable");
+  assert.equal(adapterScenarios.populated[0]?.freshness, "fresh");
+  assert.equal(adapterScenarios.populated[1]?.freshness, "stale", "the nine-monitor feed is an adapter-generated stale cache");
+  const states = new Set(adapterScenarios.populated.flatMap((source) => source.components.flatMap((component) => component.historyBuckets?.buckets.map((bucket) => bucket.status) ?? [])));
+  for (const state of ["operational", "degraded", "down", "maintenance", "pending", "unknown"]) assert.ok(states.has(state), `synthetic adapter history contains ${state}`);
+  assert.ok(adapterScenarios.populated[0]!.components.some((component) => !component.historyBuckets?.buckets.some((bucket) => bucket.start === Date.parse("2026-01-02T14:00:00.000Z"))),
+    "the dense source keeps a real no-observation UTC bucket after the skipped feed window");
+  assert.ok(adapterScenarios.populated[1]!.components.some((component) => !component.historyBuckets?.buckets.some((bucket) => bucket.start === Date.parse("2026-01-02T08:00:00.000Z"))),
+    "the sparse source keeps per-monitor gaps visible");
+
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
+    inspectHistoryLayout(dashboardSVG(adapterScenarios.populated, width, height), width, height);
+  }
+
+  const warmup = await renderWorkerPNG({ child, payload: { sources: adapterScenarios.warmup, width: 1280, height: 720, display: { layout: "cards" } },
+    workerURL, logs: () => logs, width: 1280, height: 720, label: "sparse Kuma warmup" });
+  const healthy = await renderWorkerPNG({ child, payload: { sources: adapterScenarios.healthy, width: 1920, height: 1080, display: { layout: "cards" } },
+    workerURL, logs: () => logs, width: 1920, height: 1080, label: "healthy 51/9 adapter history" });
+  const unavailable = await renderWorkerPNG({ child, payload: { sources: adapterScenarios.unavailable, width: 1280, height: 720, display: { layout: "cards" } },
+    workerURL, logs: () => logs, width: 1280, height: 720, label: "unavailable source with retained synthetic region" });
+  const historyRasters: Buffer[] = [];
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
+    historyRasters.push(await renderWorkerPNG({ child, payload: { sources: adapterScenarios.populated, width, height, display: { layout: "cards" } },
+      workerURL, logs: () => logs, width, height, label: `adapter-built Kuma history ${width}x${height}` }));
+  }
+  assert.notDeepEqual(warmup, historyRasters[1], "the 1280×720 Worker image changes from sparse warmup to populated and stale history");
+  assert.notDeepEqual(healthy, historyRasters[0], "all-operational current status remains distinct from the mixed historical bucket strip");
+  assert.notDeepEqual(unavailable, historyRasters[1], "the Worker renders an unavailable feed separately from a stale feed");
+  assert.ok(historyRasters.every((output) => output.length > 10_000), "all three history viewport rasters contain complete dashboard layouts");
+  assert.deepEqual(kumaHistoryStorageMeasurement(adapterScenarios.populated).map((measurement) => measurement.monitorCount), [51, 9]);
 });
