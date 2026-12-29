@@ -30,7 +30,7 @@ function sourceCardRects(svg: string): RegExpMatchArray[] {
 function svgTextMetrics(svg: string): Array<{ text: string; x: number; y: number; fontSize: number; anchor: string; left: number; right: number }> {
   return [...svg.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text>/g)].map(([, attributes, content]) => {
     const value = (name: string) => new RegExp(`${name}="([^"]+)"`).exec(attributes)?.[1];
-    const text = content.replace(/<[^>]*>/g, "").replaceAll("&amp;", "&").replaceAll("&lt;", "<").replaceAll("&gt;", ">");
+    const text = content;
     const x = Number(value("x"));
     const y = Number(value("y"));
     const fontSize = Number(value("font-size"));
