@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { launchCaptureBrowser } from "../src/render.ts";
@@ -44,11 +44,10 @@ try {
   for (const entry of readdirSync("/proc", { withFileTypes: true })) {
     if (!/^\d+$/.test(entry.name)) continue;
     try {
+      const executable = readlinkSync(`/proc/${entry.name}/exe`);
+      if (!executable.startsWith(`${browserRoot}/`) || !/^(chrome|chromium|headless_shell)/i.test(basename(executable))) continue;
       const args = readFileSync(`/proc/${entry.name}/cmdline`).toString("utf8").split("\0").filter(Boolean);
-      const executable = args[0];
-      if (executable?.startsWith(`${browserRoot}/`) && /^(chrome|chromium)/i.test(basename(executable))) {
-        chromiumProcessArgs.push(args);
-      }
+      chromiumProcessArgs.push(args);
     } catch {
       // Processes may exit between listing /proc and reading their command line.
     }
