@@ -1628,6 +1628,86 @@ test("Browser Run failures use bounded delayed retries and leave the holding ima
   }
 });
 
+test("Browser Run 429 responses preserve measured usage and schedule the existing durable retry", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env, messages } = environment(sqlite, {
+      async quickAction() {
+        return new Response("rate limited", { status: 429, headers: { "X-Browser-Ms-Used": "321" } });
+      },
+    });
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    const requested = await handleAdminRequest(await request(`/admin/api/captures/${captureID}/run`, {
+      method: "POST", body: {},
+    }), env);
+    const jobID = (await requested.json()).job_id;
+    messages.length = 0;
+    const day = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+    const now = day + 60_000;
+    const message = { body: { job_id: jobID }, acked: false, ack() { this.acked = true; }, retry() { throw new Error("retry is scheduled through D1"); } };
+
+    await handleCaptureQueue({ messages: [message] }, env, now);
+
+    assert.equal(message.acked, true);
+    assert.deepEqual({ ...sqlite.prepare("SELECT status, retry_after_at, error FROM capture_jobs WHERE job_id = ?").get(jobID) }, {
+      status: "queued", retry_after_at: now + 60_000, error: "Browser Run screenshot request returned 429.",
+    });
+    assert.equal(sqlite.prepare("SELECT browser_ms FROM capture_usage WHERE singleton = 1").get().browser_ms, 321);
+    assert.deepEqual({ ...sqlite.prepare("SELECT browser_ms_total, browser_ms_response_header, browser_ms_reserve FROM capture_jobs WHERE job_id = ?").get(jobID) }, {
+      browser_ms_total: 321, browser_ms_response_header: 321, browser_ms_reserve: 0,
+    });
+    assert.deepEqual({ ...sqlite.prepare("SELECT browser_ms_source, browser_ms_header_status, outcome FROM capture_duration_samples WHERE job_id = ?").get(jobID) }, {
+      browser_ms_source: "response_header", browser_ms_header_status: "present", outcome: "failed",
+    });
+    assert.equal(sqlite.prepare("SELECT current_sha256 FROM capture_targets WHERE capture_id = ?").get(captureID).current_sha256, null);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("an injected render provider and accounting strategy use common queue publication and history without Browser Run usage", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env, objects } = environment(sqlite);
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    const queued = sqlite.prepare("SELECT job_id FROM capture_jobs WHERE capture_id = ? AND status = 'queued'").get(captureID);
+    assert.ok(queued);
+    const calls: string[] = [];
+    const provider = {
+      async render(spec) {
+        calls.push(`render:${spec.url}`);
+        assert.deepEqual(spec.allowed_hosts, ["example.com"]);
+        const view = new DataView(screenshot.buffer, screenshot.byteOffset, screenshot.byteLength);
+        return { png: screenshot, width: view.getUint32(16), height: view.getUint32(20), elapsed_ms: 250 };
+      },
+    };
+    const accounting = {
+      async defer() { calls.push("defer"); return null; },
+      async markStarted() { calls.push("mark-started"); },
+      async accountAttempt(_env, { observation }) {
+        calls.push("account-attempt");
+        return { ...observation, browserMs: 0, browserMsHeaderStatus: "unavailable", browserRunElapsedMs: 0,
+          browserMsSource: "unknown", reserveMs: 0 };
+      },
+    };
+    const message = { body: { job_id: queued.job_id }, acked: false, ack() { this.acked = true; }, retry() { throw new Error("unexpected queue retry"); } };
+
+    await handleCaptureQueue({ messages: [message] }, env, Date.now(), { provider, accounting });
+
+    assert.equal(message.acked, true);
+    assert.deepEqual(calls.map((item) => item.startsWith("render:") ? "render" : item), ["defer", "mark-started", "render", "account-attempt"]);
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(queued.job_id).status, "succeeded");
+    const history = sqlite.prepare("SELECT sha256, browser_ms, browser_ms_source FROM capture_history WHERE job_id = ?").get(queued.job_id);
+    assert.deepEqual({ browser_ms: history.browser_ms, browser_ms_source: history.browser_ms_source }, { browser_ms: 0, browser_ms_source: "unknown" });
+    assert.equal(objects.has(`assets/${history.sha256}`), true, "common digest publication stored the injected provider PNG");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_usage").get().count, 0, "the custom accountant did not write Cloudflare usage");
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("unexpected capture exceptions fail without retrying the queue delivery", async () => {
   const sqlite = await freshDatabase();
   try {
@@ -1688,6 +1768,87 @@ test("daily browser budget defers queued work until the next UTC day", async () 
     assert.equal(sqlite.prepare("SELECT status FROM capture_jobs").get().status, "deferred");
     assert.ok(sqlite.prepare("SELECT next_due_at FROM capture_targets WHERE capture_id = ?").get(captureID).next_due_at > Date.now());
   } finally {
+    sqlite.close();
+  }
+});
+
+test("an empty daily budget setting defaults to the limit and prevents a Browser Run capture", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    let browserCalls = 0;
+    const { env, messages } = environment(sqlite, {
+      async quickAction() {
+        browserCalls += 1;
+        return new Response(screenshot, { headers: { "Content-Type": "image/png" } });
+      },
+    });
+    env.DAILY_BROWSER_BUDGET_MS = "";
+    env.CAPTURE_BUDGET_RESERVE_MS = "";
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    await handleAdminRequest(await request("/admin/api/active-playlist", {
+      method: "PUT", body: { playlist_id: "operations", revision: created.body.revision },
+    }), env);
+    const now = Date.now();
+    await scheduledHandler({ scheduledTime: now }, env);
+    sqlite.prepare(
+      "INSERT INTO capture_usage (singleton, usage_day, browser_ms, last_started_at) VALUES (1, ?, 600000, NULL) " +
+      "ON CONFLICT(singleton) DO UPDATE SET usage_day = excluded.usage_day, browser_ms = excluded.browser_ms, last_started_at = NULL",
+    ).run(new Date(now).toISOString().slice(0, 10));
+    const message = { body: messages[0], acked: false, ack() { this.acked = true; }, retry() { throw new Error("budget deferral should not retry a queue message"); } };
+
+    await handleCaptureQueue({ messages: [message] }, env, now);
+
+    assert.equal(browserCalls, 0);
+    assert.equal(message.acked, true);
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs").get().status, "deferred");
+    assert.ok(sqlite.prepare("SELECT next_due_at FROM capture_targets WHERE capture_id = ?").get(captureID).next_due_at > now);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("Browser Run timing stops at response arrival while usage and total capture time stay distinct", async () => {
+  const sqlite = await freshDatabase();
+  let releaseBody: (() => void) | undefined;
+  try {
+    let markBodyRead: (() => void) | undefined;
+    const bodyRead = new Promise<void>((resolve) => { markBodyRead = resolve; });
+    const bodyRelease = new Promise<void>((resolve) => { releaseBody = resolve; });
+    const { env } = environment(sqlite, {
+      async quickAction() {
+        return new Response(new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            markBodyRead?.();
+            await bodyRelease;
+            controller.enqueue(screenshot);
+            controller.close();
+          },
+        }), { headers: { "Content-Type": "image/png", "X-Browser-Ms-Used": "321" } });
+      },
+    });
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    const queued = sqlite.prepare("SELECT job_id FROM capture_jobs WHERE capture_id = ? AND status = 'queued'").get(captureID);
+    assert.ok(queued);
+    const message = { body: { job_id: queued.job_id }, acked: false, ack() { this.acked = true; }, retry() { throw new Error("unexpected queue retry"); } };
+
+    const pending = handleCaptureQueue({ messages: [message] }, env, Date.now());
+    await bodyRead;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    releaseBody?.();
+    await pending;
+
+    const sample = sqlite.prepare(
+      "SELECT browser_ms, browser_ms_header_status, browser_run_elapsed_ms, capture_elapsed_ms FROM capture_duration_samples WHERE job_id = ?",
+    ).get(queued.job_id);
+    assert.equal(message.acked, true);
+    assert.equal(sample.browser_ms, 321, "billed usage comes from the Browser Run response header");
+    assert.equal(sample.browser_ms_header_status, "present");
+    assert.ok(sample.capture_elapsed_ms - sample.browser_run_elapsed_ms >= 200,
+      "overall capture work includes the body drain while Browser Run timing ends at response arrival");
+  } finally {
+    releaseBody?.();
     sqlite.close();
   }
 });

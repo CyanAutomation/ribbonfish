@@ -1,4 +1,7 @@
 import { captureScreenshot, validateCaptureTargetURL, type BrowserUsageHeaderStatus, type CaptureTarget } from "./capture.ts";
+import { cloudflareBrowserRunAccounting } from "./cloudflare-browser-run-accounting.ts";
+import type { CaptureProviderAccounting } from "./capture-accounting.ts";
+import type { CaptureProvider } from "./capture-provider.ts";
 import { ASSET_RECONCILIATION_PAGE_SIZE, deleteUnreferencedAssets } from "./asset-maintenance.ts";
 import { ASSET_WRITE_LEASE_MS, markAssetLiveStatement } from "./asset-registry.ts";
 import { DEFAULT_CAPTURE_INTERVAL_SECONDS } from "./intervals.ts";
@@ -52,9 +55,6 @@ const RETRY_DELAYS_SECONDS = [60, 180];
 const RECOVERY_DELAYS_SECONDS = [60, 180, 300];
 const QUEUE_DISPATCH_RETRY_DELAYS_SECONDS = [15, 60, 180, 300];
 export const CAPTURE_DEAD_LETTER_QUEUE_NAME = "ribbonfish-capture-dead-letter";
-const DEFAULT_DAILY_BUDGET_MS = 600_000;
-const DEFAULT_BUDGET_RESERVE_MS = 60_000;
-const DEFAULT_REQUEST_GAP_MS = 10_000;
 const MAX_PENDING_CAPTURE_JOBS = 100;
 const CAPTURE_VALIDATOR_TIMEOUT_MS = 5_000;
 
@@ -457,13 +457,27 @@ export async function cleanupStaleAutomaticCaptureSkips(env: Pick<CaptureEnv, "D
   }
 }
 
-export async function handleCaptureQueue(batch: MessageBatch<{ job_id?: unknown }>, env: CaptureEnv, now = Date.now()) {
+interface CaptureWorkflowDependencies {
+  provider?: CaptureProvider;
+  accounting?: CaptureProviderAccounting;
+}
+
+export async function handleCaptureQueue(
+  batch: MessageBatch<{ job_id?: unknown }>,
+  env: CaptureEnv,
+  now = Date.now(),
+  dependencies: CaptureWorkflowDependencies = {},
+) {
+  const workflow = { provider: dependencies.provider, accounting: dependencies.accounting ?? cloudflareBrowserRunAccounting };
   for (const message of batch.messages ?? []) {
-    await processCaptureMessage(message, env, now);
+    await processCaptureMessage(message, env, now, workflow);
   }
 }
 
-async function processCaptureMessage(message: CaptureMessage, env: CaptureEnv, now: number) {
+async function processCaptureMessage(message: CaptureMessage, env: CaptureEnv, now: number, dependencies: {
+  provider?: CaptureProvider;
+  accounting: CaptureProviderAccounting;
+}) {
   const jobID = message.body?.job_id;
   if (typeof jobID !== "string" || !/^[0-9a-f-]{36}$/i.test(jobID)) {
     message.ack();
@@ -475,7 +489,7 @@ async function processCaptureMessage(message: CaptureMessage, env: CaptureEnv, n
     await processApiDashboardCapture(message, job, env, now);
     return;
   }
-  await processBrowserCaptureMessage(message, job, env, now);
+  await processBrowserCaptureMessage(message, job, env, now, dependencies.provider, dependencies.accounting);
 }
 
 async function claimCaptureJob(message: CaptureMessage, env: CaptureEnv, now: number, jobID: string): Promise<CaptureJob | null> {
@@ -515,7 +529,14 @@ async function claimCaptureJob(message: CaptureMessage, env: CaptureEnv, now: nu
   return job;
 }
 
-async function processBrowserCaptureMessage(message: CaptureMessage, job: CaptureJob, env: CaptureEnv, now: number) {
+async function processBrowserCaptureMessage(
+  message: CaptureMessage,
+  job: CaptureJob,
+  env: CaptureEnv,
+  now: number,
+  provider: CaptureProvider | undefined,
+  accounting: CaptureProviderAccounting,
+) {
   const attempt = job.attempts + 1;
   const validator = await probeCaptureValidator(job, env);
   await env.DB.prepare("UPDATE capture_jobs SET validator_outcome = ? WHERE job_id = ?")
@@ -525,15 +546,15 @@ async function processBrowserCaptureMessage(message: CaptureMessage, job: Captur
     message.ack();
     return;
   }
-  const deferral = await captureDeferral(env, now);
+  const deferral = await accounting.defer(env, now);
   if (deferral) {
     await deferCapture(env, job.job_id, job.capture_id, deferral.at, deferral.reason, now, job.scheduled_due_at);
     message.ack();
     return;
   }
-  await markBrowserStart(env, now);
+  await accounting.markStarted(env, now);
 
-  await runBrowserCaptureAttempt(message, job, env, now, validator, attempt);
+  await runBrowserCaptureAttempt(message, job, env, now, validator, attempt, provider, accounting);
 }
 
 async function runBrowserCaptureAttempt(
@@ -543,31 +564,32 @@ async function runBrowserCaptureAttempt(
   now: number,
   validator: ValidatorResult,
   attempt: number,
+  provider: CaptureProvider | undefined,
+  accounting: CaptureProviderAccounting,
 ) {
-  const reserveMs = nonNegativeInteger(env.CAPTURE_BUDGET_RESERVE_MS, DEFAULT_BUDGET_RESERVE_MS);
   const captureStartedAt = performance.now();
   let result;
   try {
-    result = await captureScreenshot(job, env);
+    result = await captureScreenshot(job, env, provider);
   } catch (caught) {
     const error = captureFailureDetails(caught);
-    const headerMeasured = error.browserMsHeaderStatus === "present";
-    const usedMs = headerMeasured && Number.isSafeInteger(error.browserMs) && error.browserMs >= 0
-      ? error.browserMs
-      : error.browserStarted ? reserveMs : 0;
-    if (usedMs) await addBrowserUsage(env, usedMs, now, job.job_id,
-      headerMeasured ? "response_header" : "reserve");
+    const usage = await accounting.accountAttempt(env, {
+      jobID: job.job_id,
+      at: now,
+      outcome: "failed",
+      observation: error,
+    });
     if (error.browserStarted) {
       await recordCaptureDurationSample(env, {
         jobID: job.job_id,
         captureID: job.capture_id,
         attempt,
         sampledAt: now,
-        browserMs: usedMs,
-        browserMsSource: headerMeasured ? "response_header" : "reserve",
-        browserMsHeaderStatus: error.browserMsHeaderStatus,
-        reserveMs,
-        browserRunElapsedMs: error.browserRunElapsedMs,
+        browserMs: usage.browserMs,
+        browserMsSource: usage.browserMsSource,
+        browserMsHeaderStatus: usage.browserMsHeaderStatus,
+        reserveMs: usage.reserveMs,
+        browserRunElapsedMs: usage.browserRunElapsedMs,
         captureElapsedMs: elapsedSince(captureStartedAt),
         outcome: "failed",
         readinessMode: job.wait_for_selector ? "selector" : "domcontentloaded",
@@ -578,7 +600,7 @@ async function runBrowserCaptureAttempt(
     return;
   }
 
-  await recordBrowserCaptureSuccess(env, job, now, attempt, result, validator, reserveMs, captureStartedAt);
+  await recordBrowserCaptureSuccess(env, job, now, attempt, result, validator, accounting, captureStartedAt);
   message.ack();
 }
 
@@ -589,17 +611,16 @@ async function recordBrowserCaptureSuccess(
   attempt: number,
   result: Awaited<ReturnType<typeof captureScreenshot>>,
   validator: ValidatorResult,
-  reserveMs: number,
+  accounting: CaptureProviderAccounting,
   captureStartedAt: number,
 ) {
   const capturedAt = Math.max(now, result.captured_at);
-  const browserMsMeasured = result.browserMsHeaderStatus === "present";
-  const usedMs = browserMsMeasured
-    ? result.browserMs
-    : reserveMs;
-  const browserMsSource = browserMsMeasured ? "response_header" : "reserve";
-  if (usedMs) await addBrowserUsage(env, usedMs, capturedAt, job.job_id,
-    browserMsSource);
+  const usage = await accounting.accountAttempt(env, {
+    jobID: job.job_id,
+    at: capturedAt,
+    outcome: "succeeded",
+    observation: result,
+  });
   const validatorHeadersUsable = !["disabled", "unavailable"].includes(validator.outcome);
   const validatorEtag = validatorHeadersUsable ? validator.etag : job.validator_etag;
   const validatorLastModified = validatorHeadersUsable ? validator.lastModified : job.validator_last_modified;
@@ -607,17 +628,17 @@ async function recordBrowserCaptureSuccess(
     markAssetLiveStatement(env.DB, result.sha256, result.size, capturedAt),
     env.DB.prepare(
       "INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).bind(job.capture_id, job.job_id, result.sha256, result.size, capturedAt, usedMs, browserMsSource),
+    ).bind(job.capture_id, job.job_id, result.sha256, result.size, capturedAt, usage.browserMs, usage.browserMsSource),
     captureDurationSampleStatement(env.DB, {
       jobID: job.job_id,
       captureID: job.capture_id,
       attempt,
       sampledAt: capturedAt,
-      browserMs: usedMs,
-      browserMsSource,
-      browserMsHeaderStatus: result.browserMsHeaderStatus,
-      reserveMs,
-      browserRunElapsedMs: result.browserRunElapsedMs,
+      browserMs: usage.browserMs,
+      browserMsSource: usage.browserMsSource,
+      browserMsHeaderStatus: usage.browserMsHeaderStatus,
+      reserveMs: usage.reserveMs,
+      browserRunElapsedMs: usage.browserRunElapsedMs,
       captureElapsedMs: elapsedSince(captureStartedAt),
       outcome: "succeeded",
       readinessMode: job.wait_for_selector ? "selector" : "domcontentloaded",
@@ -900,52 +921,6 @@ function decisionObservationStatement(db: D1Database, job: JobDecision, outcome:
   ).bind(now, outcome, now, job.scheduled_due_at, job.capture_id, job.scheduled_due_at, job.scheduled_due_at);
 }
 
-async function captureDeferral(env: CaptureEnv, now: number) {
-  const minGap = nonNegativeInteger(env.CAPTURE_MIN_REQUEST_GAP_MS, DEFAULT_REQUEST_GAP_MS);
-  const budget = nonNegativeInteger(env.DAILY_BROWSER_BUDGET_MS, DEFAULT_DAILY_BUDGET_MS);
-  const reserve = nonNegativeInteger(env.CAPTURE_BUDGET_RESERVE_MS, DEFAULT_BUDGET_RESERVE_MS);
-  const usage = await env.DB.prepare(
-    "SELECT usage_day, browser_ms, last_started_at FROM capture_usage WHERE singleton = 1",
-  ).first<{ usage_day: string; browser_ms: number; last_started_at: number | null }>();
-  if (usage?.last_started_at && minGap > 0 && now - usage.last_started_at < minGap) {
-    return { at: usage.last_started_at + minGap, reason: "Browser Run request rate limit." };
-  }
-  const day = new Date(now).toISOString().slice(0, 10);
-  const used = usage?.usage_day === day ? usage.browser_ms : 0;
-  if (budget > 0 && used + reserve > budget) {
-    const nextDay = Date.parse(`${day}T00:00:00.000Z`) + 24 * 60 * 60 * 1000;
-    return { at: nextDay, reason: "Daily Browser Run time budget reached." };
-  }
-  return null;
-}
-
-async function markBrowserStart(env: CaptureEnv, now: number) {
-  const day = new Date(now).toISOString().slice(0, 10);
-  await env.DB.prepare(
-    "INSERT INTO capture_usage (singleton, usage_day, browser_ms, last_started_at) VALUES (1, ?, 0, ?) " +
-    "ON CONFLICT(singleton) DO UPDATE SET usage_day = excluded.usage_day, " +
-    "browser_ms = CASE WHEN capture_usage.usage_day = excluded.usage_day THEN capture_usage.browser_ms ELSE 0 END, " +
-    "last_started_at = excluded.last_started_at",
-  ).bind(day, now).run();
-}
-
-async function addBrowserUsage(env: CaptureEnv, browserMs: number, now: number, jobID: string, source: "response_header" | "reserve") {
-  const day = new Date(now).toISOString().slice(0, 10);
-  await env.DB.batch([
-    env.DB.prepare(
-      "INSERT INTO capture_usage (singleton, usage_day, browser_ms, last_started_at) VALUES (1, ?, ?, NULL) " +
-      "ON CONFLICT(singleton) DO UPDATE SET browser_ms = " +
-      "CASE WHEN capture_usage.usage_day = excluded.usage_day THEN capture_usage.browser_ms + excluded.browser_ms ELSE excluded.browser_ms END, " +
-      "usage_day = excluded.usage_day",
-    ).bind(day, browserMs),
-    env.DB.prepare(
-      "UPDATE capture_jobs SET browser_ms_total = COALESCE(browser_ms_total, 0) + ?, " +
-      "browser_ms_response_header = COALESCE(browser_ms_response_header, 0) + ?, " +
-      "browser_ms_reserve = COALESCE(browser_ms_reserve, 0) + ? WHERE job_id = ?",
-    ).bind(browserMs, source === "response_header" ? browserMs : 0, source === "reserve" ? browserMs : 0, jobID),
-  ]);
-}
-
 async function deferCapture(env: CaptureEnv, jobID: string, captureID: string, at: number, reason: string, now: number, scheduledDueAt: number | null = null) {
   await env.DB.batch([
     env.DB.prepare(
@@ -1090,10 +1065,4 @@ async function recordCaptureDurationSample(env: CaptureEnv, sample: CaptureDurat
 
 function elapsedSince(startedAt: number) {
   return Math.max(0, Math.round(performance.now() - startedAt));
-}
-
-function nonNegativeInteger(value: unknown, fallback: number) {
-  if (value === undefined || value === null || value === "") return fallback;
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }

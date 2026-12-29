@@ -8,6 +8,7 @@ import {
   validateCaptureTargetURL,
   validateCaptureSettings,
 } from "./capture.ts";
+import type { CaptureProvider, CaptureRenderSpec } from "./capture-provider.ts";
 
 const png = new Uint8Array(await readFile(new URL("../../../agent/defaults/assets/service-health.png", import.meta.url)));
 
@@ -129,6 +130,89 @@ test("browser capture validates its response and stores bytes through the shared
   assert.deepEqual(writes[0].bytes, png);
 });
 
+test("an unavailable default Browser Run binding keeps precedence over selector validation", async () => {
+  const env = {
+    DB: undefined,
+    CAPTURE_ALLOWED_HOSTS: "example.com",
+    BROWSER: undefined,
+    ASSETS: { async head() { return null; }, async put() {} },
+  };
+
+  await assert.rejects(captureScreenshot({
+    url: "https://example.com/",
+    viewport_width: 1280,
+    viewport_height: 720,
+    wait_for_selector: 42 as unknown as string,
+  }, env), /Browser Run binding is unavailable/);
+});
+
+test("the common capture path validates before calling an injected provider and publishes its PNG through the shared asset store", async () => {
+  const writes: { key: string; bytes: Uint8Array }[] = [];
+  let observedSpec: CaptureRenderSpec | undefined;
+  const provider: CaptureProvider = {
+    async render(spec) {
+      observedSpec = spec;
+      const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+      return { png, width: view.getUint32(16), height: view.getUint32(20), elapsed_ms: 18 };
+    },
+  };
+  const env = {
+    DB: undefined,
+    CAPTURE_ALLOWED_HOSTS: " Example.com, OTHER.example ",
+    BROWSER: undefined,
+    ASSETS: {
+      async head() { return null; },
+      async put(key: string, bytes: Uint8Array) { writes.push({ key, bytes: new Uint8Array(bytes) }); },
+    },
+  };
+
+  const result = await captureScreenshot({
+    url: "https://Example.com/dashboard",
+    viewport_width: 1280,
+    viewport_height: 720,
+    wait_for_selector: " main .ready ",
+  }, env, provider);
+
+  assert.deepEqual(observedSpec, {
+    url: "https://example.com/dashboard",
+    allowed_hosts: ["example.com", "other.example"],
+    viewport: { width: 1280, height: 720 },
+    wait_for_selector: "main .ready",
+    timeout_ms: 45_000,
+  });
+  assert.equal(result.size, png.byteLength);
+  assert.equal(result.browserRunElapsedMs, 0);
+  assert.equal(result.browserStarted, true);
+  assert.equal(result.browserMsHeaderStatus, "unavailable");
+  assert.equal(writes[0].key, `assets/${result.sha256}`);
+  assert.deepEqual(writes[0].bytes, png);
+});
+
+test("the common capture path rejects provider metadata that disagrees with its PNG before publishing", async () => {
+  let writes = 0;
+  const provider: CaptureProvider = {
+    async render() {
+      return { png, width: 1, height: 1, elapsed_ms: 18 };
+    },
+  };
+  const env = {
+    DB: undefined,
+    CAPTURE_ALLOWED_HOSTS: "example.com",
+    BROWSER: undefined,
+    ASSETS: {
+      async head() { return null; },
+      async put() { writes++; },
+    },
+  };
+
+  await assert.rejects(captureScreenshot({
+    url: "https://example.com/",
+    viewport_width: 1280,
+    viewport_height: 720,
+  }, env, provider), /inconsistent PNG dimensions/);
+  assert.equal(writes, 0);
+});
+
 test("browser capture rejects error and non-PNG responses without storing an asset", async () => {
   let writes = 0;
   const env = {
@@ -143,6 +227,28 @@ test("browser capture rejects error and non-PNG responses without storing an ass
   );
   env.BROWSER.quickAction = async () => new Response("not a png", { headers: { "Content-Type": "text/html" } });
   await assert.rejects(captureScreenshot({ url: "https://example.com/", viewport_width: 1280, viewport_height: 720 }, env), /PNG/i);
+  assert.equal(writes, 0);
+});
+
+test("browser capture rejects oversized and invalid PNG bodies before shared asset publication", async () => {
+  let writes = 0;
+  const env = {
+    DB: undefined,
+    CAPTURE_ALLOWED_HOSTS: "example.com",
+    BROWSER: {
+      async quickAction() {
+        return new Response(new Uint8Array([1]), {
+          headers: { "Content-Type": "image/png", "Content-Length": String((32 << 20) + 1) },
+        });
+      },
+    },
+    ASSETS: { async head() { return null; }, async put() { writes += 1; } },
+  };
+  const target = { url: "https://example.com/", viewport_width: 1280, viewport_height: 720 };
+
+  await assert.rejects(captureScreenshot(target, env), /Screenshot exceeds the configured image size limit/i);
+  env.BROWSER.quickAction = async () => new Response("not a png", { headers: { "Content-Type": "image/png" } });
+  await assert.rejects(captureScreenshot(target, env), /invalid PNG screenshot/i);
   assert.equal(writes, 0);
 });
 

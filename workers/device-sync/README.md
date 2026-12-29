@@ -29,6 +29,11 @@ before a browser capture starts. Browser navigation may follow redirects and
 load subresources, so the browser network must also block private and metadata
 addresses across those requests before capture is enabled.
 
+Screenshot renderers use the internal typed provider boundary documented in
+[`docs/capture-provider-contract.md`](docs/capture-provider-contract.md). The
+Cloudflare Browser Run implementation and its account budget policy remain the
+default; API-dashboard rendering stays on its separate generated-capture path.
+
 Local development uses Wrangler's `--local` mode and local database and object
 storage state. The local command bypasses external identity checks only for
 localhost. A remote browser binding can still consume the configured account's
