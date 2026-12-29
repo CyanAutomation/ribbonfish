@@ -96,7 +96,7 @@ export function svgStatusBadgeWidth(label: string, scale: number, preferredWidth
 
 /** Compact, reusable feed-health label kept visually distinct from service status. */
 export function svgFreshnessBadge(x: number, y: number, scale: number, label: string, color: string): string {
-  return `${svgStatusDot(x, y - 4 * scale, 4 * scale, color)}<text x="${x + 12 * scale}" y="${y}" fill="${svgText(color)}" font-size="${16 * scale}" font-weight="700">${svgText(label)}</text>`;
+  return `${svgStatusDot(x, y - 4 * scale, 4 * scale, color)}<text x="${x + 12 * scale}" y="${y}" fill="${svgText(color)}" font-size="${Math.max(13, 16 * scale)}" font-weight="700">${svgText(label)}</text>`;
 }
 
 /** Provider identity kept visible in every source card header. */
@@ -104,26 +104,32 @@ export function svgProviderIdentity(x: number, y: number, scale: number, provide
   return `<text x="${x}" y="${y}" fill="#d0dbea" font-size="${17 * scale}"><tspan fill="#f5f8fc" font-weight="700">${svgText(provider)}</tspan><tspan> | ${svgText(hostname)}</tspan></text>`;
 }
 
-export function svgServiceRow(input: { x: number; y: number; right: number; scale: number; name: string; status: string; color: string; statusMeta?: string; compact?: boolean; showStatus?: boolean; history?: Array<string | null> }): string {
+function serviceStatusShare(statusLabel: string): number {
+  const longStatus = ["Stale", "Unconfirmed", "Last:", "Last known:"].some((prefix) => statusLabel.startsWith(prefix));
+  return longStatus ? 0.96 : 0.48;
+}
+
+export function svgServiceRow(input: { x: number; y: number; right: number; scale: number; textScale?: number; name: string; status: string; color: string; statusMeta?: string; compact?: boolean; showStatus?: boolean; history?: Array<string | null> }): string {
   const { x, y, right, scale, name, status, color, statusMeta, compact = false, showStatus = false, history } = input;
   const statusLabel = status === "Operational" && !showStatus ? "" : [status, statusMeta].filter(Boolean).join(" · ");
-  const statusCharWidth = scale * (compact ? 7 : 9.5);
-  const statusShare = /^(Stale|Unconfirmed|Last:|Last known:)/.test(statusLabel) ? .66 : .48;
+  const textScale = input.textScale ?? scale;
+  const statusCharWidth = textScale * (compact ? 7 : 9.5);
+  const statusShare = serviceStatusShare(statusLabel);
   const maxStatusChars = Math.floor((right - x) * statusShare / statusCharWidth);
   const shownStatus = statusLabel ? truncateText(statusLabel, maxStatusChars) : "";
   const statusWidth = shownStatus.length * statusCharWidth;
-  const historyWidth = history?.length ? scale * (compact ? 70 : 136) : 0;
+  const historyWidth = history?.length ? scale * (compact ? 88 : 174) : 0;
   const historyLabelWidth = historyWidth ? scale * 25 : 0;
   const historyGap = historyWidth ? scale * 12 : 0;
-  const maxName = Math.max(8, Math.floor((right - x - scale * 38 - statusWidth - historyWidth - historyLabelWidth - historyGap) / (scale * 10.5)));
+  const maxName = Math.max(8, Math.floor((right - x - scale * 38 - statusWidth - historyWidth - historyLabelWidth - historyGap) / (textScale * 10.5)));
   let row = svgStatusDot(x + scale * 7, y - scale * 5, scale * 5, color);
-  row += `<text x="${x + scale * 22}" y="${y}" fill="${dashboardLayoutTokens.text}" font-size="${scale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`;
+  row += `<text x="${x + scale * 22}" y="${y}" fill="${dashboardLayoutTokens.text}" font-size="${textScale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`;
   if (history?.length) {
     const historyX = right - (shownStatus ? statusWidth + historyGap : 0) - historyWidth;
-    row += `<text x="${historyX - historyLabelWidth}" y="${y - scale * 3}" fill="#94a3b8" font-size="${scale * (compact ? 9 : 11)}">24h</text>`;
-    row += svgCheckHistory({ x: historyX, y: y - scale * 18, width: historyWidth, height: scale * 16, states: history, scale, subject: name });
+    row += `<text x="${historyX - historyLabelWidth}" y="${y - scale * 3}" fill="#b8c3cc" font-size="${Math.max(11, scale * (compact ? 10 : 12))}">24h</text>`;
+    row += svgCheckHistory({ x: historyX, y: y - scale * 19, width: historyWidth, height: Math.max(9, scale * 14), states: history, scale, subject: name });
   }
-  if (shownStatus) row += `<text x="${right}" y="${y}" text-anchor="end" fill="${svgText(color)}" font-size="${scale * (compact ? 13 : 17)}" font-weight="700">${svgText(shownStatus)}</text>`;
+  if (shownStatus) row += `<text x="${right}" y="${y}" text-anchor="end" fill="${svgText(color)}" font-size="${textScale * (compact ? 13 : 17)}" font-weight="700">${svgText(shownStatus)}</text>`;
   return row;
 }
 
@@ -137,7 +143,7 @@ const historyLegendItems = [
 
 export function historyLegendMetrics(width: number, scale: number) {
   const fontSize = Math.max(12, scale * 14);
-  const markerSize = Math.max(8, scale * 9);
+  const markerSize = Math.max(9, scale * 12);
   const markerTextGap = Math.max(5, scale * 6);
   const itemGap = Math.max(10, scale * 12);
   const itemWidth = (label: string) => markerSize + markerTextGap + label.length * fontSize * 0.58 + itemGap;
@@ -177,24 +183,50 @@ export function svgHistoryLegend(input: { x: number; y: number; scale: number; w
   return `${result}</g>`;
 }
 
-export function svgGroupSummary(input: { x: number; y: number; right: number; scale: number; label: string; count: number; history?: Array<string | null> }): string {
+export function svgGroupSummary(input: { x: number; y: number; right: number; scale: number; label: string; count: number; history?: Array<string | null>; textScale?: number; rowHeight?: number }): string {
   const { x, y, right, scale, label, count, history = [] } = input;
-  const plural = count === 1 ? "service" : "services";
-  const summaryLabel = `${count} ${plural} ${label}`;
-  const maxLabelChars = history.length ? Math.max(6, Math.floor((right - x - scale * 220) / (scale * 10))) : summaryLabel.length;
-  const shownSummary = summaryLabel.length > maxLabelChars
-    ? `${summaryLabel.slice(0, Math.max(0, maxLabelChars - 3)).trimEnd()}...`
-    : summaryLabel;
-  let result = `<text x="${x}" y="${y}" fill="#d0dbea" font-size="${scale * 17}" font-weight="700">${svgText(shownSummary)}</text>`;
+  const textScale = input.textScale ?? scale;
+  const summaryLabel = count ? `${count} ${label}` : "";
+  const summaryWidth = right - x - (history.length ? scale * 212 : 0);
+  const summaryFontSize = summaryLabel
+    ? Math.min(textScale * 17, Math.max(12, summaryWidth / (summaryLabel.length * 0.58)))
+    : textScale * 17;
+  let result = summaryLabel ? `<text x="${x}" y="${y}" fill="#d0dbea" font-size="${summaryFontSize}" font-weight="700">${svgText(summaryLabel)}</text>` : "";
   if (history.length) {
-    result += `<text x="${right - scale * 178}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${scale * 14}">24h</text>`;
-    result += svgCheckHistory({ x: right - scale * 166, y: y - scale * 10, width: scale * 136, height: scale * 10, states: history, scale });
-    result += `<text x="${right}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${scale * 12}">Now</text>`;
+    result += `<text x="${right - scale * 216}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${Math.max(11, scale * 14)}">24h</text>`;
+    result += svgCheckHistory({ x: right - scale * 204, y: y - scale * 14, width: scale * 174, height: Math.max(9, scale * 13), states: history, scale });
+    result += `<text x="${right}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${Math.max(11, scale * 12)}">Now</text>`;
     const withData = history.filter((state) => state !== null).length;
-    const coverage = withData < 6 ? `Limited history · 24h · ${withData}/12 windows with data` : `24h · ${withData}/12 windows with data`;
-    result += `<text x="${x}" y="${y + scale * 13}" fill="#94a3b8" font-size="${scale * 10}">${svgText(coverage)}</text>`;
+    const noData = history.length - withData;
+    const coverage = `${withData}/12 windows observed · ${noData} no data`;
+    const coverageWidth = right - x - scale * 238;
+    const coverageChars = Math.max(8, Math.floor(coverageWidth / (Math.max(10, scale * 12) * 0.58)));
+    const coverageFontSize = Math.max(10, scale * 12);
+    const coverageOffset = Math.max(scale * 15, summaryFontSize * 1.25);
+    if (input.rowHeight === undefined || coverageOffset + coverageFontSize * 0.5 <= input.rowHeight) {
+      result += `<text x="${x}" y="${y + coverageOffset}" fill="#b8c3cc" font-size="${coverageFontSize}">${svgText(truncateText(coverage, coverageChars))}</text>`;
+    }
   }
   return result;
+}
+
+/** Accessible exception overflow shared by source cards at dense display sizes. */
+export function svgHealthOverflow(input: { x: number; y: number; width: number; scale: number; title: string; details?: string[]; color: string; hiddenServices: number }): string {
+  const { x, y, width, scale, title, details = [], color, hiddenServices } = input;
+  const fontSize = Math.max(12, scale * 15);
+  const detailLines: string[] = [];
+  const maxCharacters = Math.max(20, Math.floor((width - scale * 22) / (fontSize * 0.58)));
+  for (const detail of details) {
+    const prior = detailLines.at(-1);
+    if (prior && prior.length + detail.length + 3 <= maxCharacters) detailLines[detailLines.length - 1] = `${prior} · ${detail}`;
+    else detailLines.push(detail);
+  }
+  const lines = [title, ...detailLines];
+  const lineHeight = Math.max(15, fontSize * 1.16);
+  const height = scale * 12 + lineHeight * lines.length;
+  const ariaLabel = [title, ...details].join(": ");
+  const text = lines.map((line, index) => `<text x="${x + scale * 10}" y="${y + scale * 10 + fontSize + index * lineHeight}" fill="${svgText(color)}" font-size="${fontSize}" font-weight="${index === 0 ? "700" : "600"}">${svgText(line)}</text>`).join("");
+  return `<g role="status" aria-label="${svgText(ariaLabel)}" data-health-overflow="true" data-hidden-services="${hiddenServices}"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${Math.max(4, scale * 7)}" fill="${dashboardLayoutTokens.raised}" stroke="${svgText(color)}" stroke-width="${Math.max(1, scale)}"/>${text}</g>`;
 }
 
 export interface SvgDashboardEvent {

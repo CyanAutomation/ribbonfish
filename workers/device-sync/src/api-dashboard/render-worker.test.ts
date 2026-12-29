@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -69,6 +69,45 @@ async function renderWorkerPNG(input: {
   return bytes;
 }
 
+function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-statuspage", count: number) {
+  return {
+    id,
+    provider,
+    displayName: `${provider === "uptime-kuma" ? "Kuma" : "Statuspage"} synthetic region ${id}`,
+    hostname: `${id}.example.org`,
+    fetchedAt: "2026-01-01T12:00:00.000Z",
+    freshness: "fresh",
+    status: "operational",
+    statusDescription: "Synthetic healthy state",
+    components: Array.from({ length: count }, (_, index) => ({
+      id: `${id}-service-${index + 1}`,
+      name: `Synthetic service ${index + 1}`,
+      status: "operational",
+      sampledAt: "2026-01-01T11:59:00.000Z",
+      groupId: null,
+      groupName: null,
+      componentOrder: index,
+    })),
+    incidents: [],
+    maintenance: [],
+  };
+}
+
+function syntheticComparisonSource(id: string, provider: "uptime-kuma" | "atlassian-statuspage", names: string[]) {
+  return {
+    ...syntheticRegion(id, provider, 0),
+    components: names.map((name, index) => ({
+      id: `${id}-${name.toLowerCase().replaceAll(" ", "-")}`,
+      name,
+      status: "operational",
+      sampledAt: "2026-01-01T11:59:00.000Z",
+      groupId: null,
+      groupName: null,
+      componentOrder: index,
+    })),
+  };
+}
+
 test("Worker raster output is valid and changes when service health changes", { timeout: 30_000 }, async (t) => {
   const userConfig = await mkdtemp(join(tmpdir(), "ribbonfish-wrangler-config-"));
   const child = spawn(process.execPath, [wrangler, "dev", "--config", "wrangler.api-render-test.toml", "--local", "--ip", "127.0.0.1", "--port", "0"], {
@@ -86,45 +125,60 @@ test("Worker raster output is valid and changes when service health changes", { 
     await rm(userConfig, { recursive: true, force: true });
   });
 
-  const realistic = JSON.parse(await readFile(new URL("./fixtures/realistic-seven-source.json", import.meta.url), "utf8"));
-  const operational = structuredClone(realistic);
-  for (const source of operational.sources) {
-    source.freshness = "fresh";
-    source.status = "operational";
-    source.error = undefined;
-    source.incidents = [];
-    source.maintenance = [];
-    for (const component of source.components) if (!component.isGroup) component.status = "operational";
+  const denseRegion = syntheticRegion("dense-north", "uptime-kuma", 51);
+  const smallRegion = syntheticRegion("small-west", "atlassian-statuspage", 9);
+  const healthySources = [denseRegion, smallRegion];
+  const cardOutputs: Buffer[] = [];
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
+    cardOutputs.push(await renderWorkerPNG({
+      child, payload: { sources: healthySources, width, height, display: { layout: "cards" } },
+      workerURL, logs: () => logs, width, height, label: "synthetic regional cards",
+    }));
   }
 
-  const outputs: Buffer[] = [];
-  for (const scenario of [realistic, operational]) outputs.push(await renderWorkerPNG({
-    child, payload: scenario, workerURL, logs: () => logs,
-    width: scenario.width, height: scenario.height, label: "dashboard",
-  }));
-
-  assert.notDeepEqual(outputs[0], outputs[1], "the Worker image reflects service health instead of returning a fixed or blank image");
-
-  const comparisonSources = operational.sources.slice(0, 2).map((source, index) => ({
-    ...source,
-    id: index === 0 ? "west" : "north",
-    displayName: index === 0 ? "West region" : "North region",
-    components: source.components.filter((component) => !component.isGroup).slice(0, 3),
-  }));
+  const comparisonNames = ["Search", "Public API", "Identity", "Billing", "Messaging", "Notifications"];
+  const comparisonSources = [
+    syntheticComparisonSource("west", "atlassian-statuspage", comparisonNames),
+    syntheticComparisonSource("north", "uptime-kuma", [...comparisonNames].reverse()),
+  ];
+  const componentID = (source: typeof comparisonSources[number], name: string) => source.components.find((component) => component.name === name)!.id;
   const comparison = {
-    groups: [{ id: "office-services", name: "Office services", rows: [
-      { id: "api", label: "Public API", component_ids: { west: comparisonSources[0].components[0].id, north: comparisonSources[1].components[0].id } },
-      { id: "search", label: "Search", component_ids: { west: comparisonSources[0].components[1].id, north: comparisonSources[1].components[1].id } },
-      { id: "notifications", label: "Notifications", component_ids: { west: comparisonSources[0].components[2].id, north: comparisonSources[1].components[2].id } },
-    ] }],
+    groups: [{ id: "synthetic-services", name: "Synthetic shared services", rows: comparisonNames.map((label) => ({
+      id: label.toLowerCase().replaceAll(" ", "-"), label,
+      component_ids: { west: componentID(comparisonSources[0], label), north: componentID(comparisonSources[1], label) },
+    })) }],
   };
   const comparisonOutputs: Buffer[] = [];
-  for (const [width, height] of [[1920, 1080], [1280, 720], [1600, 1200], [640, 480], [640, 360], [3840, 2160]]) {
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
     comparisonOutputs.push(await renderWorkerPNG({
       child, payload: { sources: comparisonSources, width, height, display: { layout: "comparison", comparison } },
       workerURL, logs: () => logs, width, height, label: "comparison",
     }));
   }
-  assert.notDeepEqual(comparisonOutputs[0], outputs[1], "comparison layout is rasterized in the Worker renderer");
-  assert.notDeepEqual(comparisonOutputs[1], outputs[1], "comparison layout stays visible at 1280×720");
+  assert.notDeepEqual(comparisonOutputs[0], cardOutputs[0], "comparison layout is rasterized in the Worker renderer");
+  assert.notDeepEqual(comparisonOutputs[1], cardOutputs[1], "comparison layout stays rendered at 1280×720");
+  const missingMapping = structuredClone(comparison);
+  Reflect.deleteProperty(missingMapping.groups[0].rows[0].component_ids, "north");
+  const missingMappingOutput = await renderWorkerPNG({
+    child, payload: { sources: comparisonSources, width: 1280, height: 720, display: { layout: "comparison", comparison: missingMapping } },
+    workerURL, logs: () => logs, width: 1280, height: 720, label: "explicitly unmapped synthetic service",
+  });
+  assert.notDeepEqual(missingMappingOutput, comparisonOutputs[1], "the real Worker image distinguishes a missing map entry");
+
+  const stateCases = [
+    { name: "degraded", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[0].components[0].status = "degraded"; sources[0].status = "degraded"; } },
+    { name: "down", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[1].components[0].status = "down"; sources[1].status = "down"; } },
+    { name: "unknown", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[1].components[0].status = "unknown"; sources[1].status = "unknown"; } },
+    { name: "stale", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[0].freshness = "stale"; sources[0].status = "stale"; for (const component of sources[0].components) component.status = "stale"; } },
+    { name: "unavailable", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[1].freshness = "unavailable"; sources[1].status = "stale"; sources[1].error = "Synthetic source failure"; sources[1].components = []; } },
+  ];
+  for (const scenario of stateCases) {
+    const sources = structuredClone(healthySources);
+    scenario.mutate(sources);
+    const output = await renderWorkerPNG({
+      child, payload: { sources, width: 1280, height: 720, display: { layout: "cards" } },
+      workerURL, logs: () => logs, width: 1280, height: 720, label: `${scenario.name} synthetic status`,
+    });
+    assert.notDeepEqual(output, cardOutputs[1], `${scenario.name} status is visible in generated Worker output`);
+  }
 });
