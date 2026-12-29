@@ -36,48 +36,59 @@ try {
   rmSync(mountDirectory, { recursive: true, force: true });
 }
 
-const browser = await launchCaptureBrowser();
-try {
-  const browserRoot = process.env.PLAYWRIGHT_BROWSERS_PATH;
-  assert.ok(browserRoot, "the image must declare the pinned Playwright browser directory");
-  const chromiumProcessArgs: string[][] = [];
+type ChromiumProcess = { pid: string; args: string[] };
+function listChromiumProcesses(browserRoot: string): ChromiumProcess[] {
+  const processes: ChromiumProcess[] = [];
   for (const entry of readdirSync("/proc", { withFileTypes: true })) {
     if (!/^\d+$/.test(entry.name)) continue;
     try {
       const executable = readlinkSync(`/proc/${entry.name}/exe`);
       if (!executable.startsWith(`${browserRoot}/`) || !/^(chrome|chromium|headless_shell)/i.test(basename(executable))) continue;
       const args = readFileSync(`/proc/${entry.name}/cmdline`).toString("utf8").split("\0").filter(Boolean);
-      chromiumProcessArgs.push(args);
+      processes.push({ pid: entry.name, args });
     } catch {
       // Processes may exit between listing /proc and reading their command line.
     }
   }
-  assert.ok(chromiumProcessArgs.length > 0, "the actual Playwright-launched Chromium process must be visible in /proc");
+  return processes;
+}
+
+const browser = await launchCaptureBrowser();
+try {
+  const browserRoot = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  assert.ok(browserRoot, "the image must declare the pinned Playwright browser directory");
+  const chromiumProcesses = listChromiumProcesses(browserRoot);
+  assert.ok(chromiumProcesses.length > 0, "the actual Playwright-launched Chromium process must be visible in /proc");
   const disabledSandboxArguments = new Set([
     "--no-sandbox", "--disable-setuid-sandbox", "--disable-namespace-sandbox", "--disable-seccomp-filter-sandbox",
   ]);
-  const args = chromiumProcessArgs.flat();
+  const args = chromiumProcesses.flatMap(({ args: processArgs }) => processArgs);
   assert.deepEqual(args.filter((argument) => disabledSandboxArguments.has(argument)), [],
     "the launched Chromium processes must not disable any sandbox layer");
 
-  const sandboxPage = await browser.newPage();
-  const sandboxSession = await sandboxPage.context().newCDPSession(sandboxPage);
-  try {
-    const navigation = await sandboxSession.send("Page.navigate", { url: "chrome://sandbox/" }) as { errorText?: string };
-    assert.equal(navigation.errorText, undefined, "CDP must navigate to Chromium's internal sandbox report");
-    await sandboxPage.waitForFunction(() => /Layer 1 Sandbox/i.test(document.body?.innerText ?? ""), undefined, { timeout: 5000 });
-  } finally {
-    await sandboxSession.detach();
-  }
-  const report = await sandboxPage.locator("body").innerText();
-  assert.match(report, /Layer 1 Sandbox[:\s]+Namespace/i, "Chromium must report an active namespace sandbox");
-  assert.match(report, /PID namespaces[:\s]+Yes/i, "Chromium must report active PID namespaces");
-  assert.match(report, /Network namespaces[:\s]+Yes/i, "Chromium must report active network namespaces");
-  assert.match(report, /Seccomp-BPF sandbox[:\s]+Yes/i, "Chromium must report active seccomp-BPF sandboxing");
-  assert.match(report, /You are adequately sandboxed\./i, "Chromium must report a successful sandbox evaluation");
-
   const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
   await page.setContent("<!doctype html><main>Archerfish offline sandbox smoke</main>");
+  let renderer: ChromiumProcess | undefined;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    renderer = listChromiumProcesses(browserRoot).find(({ args: processArgs }) => processArgs.includes("--type=renderer"));
+    if (renderer) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok(renderer, "Chromium must create a renderer process for the offline page");
+  const rendererStatus = readFileSync(`/proc/${renderer.pid}/status`, "utf8");
+  assert.match(rendererStatus, /^NoNewPrivs:\s+1$/m, "Chromium's renderer must keep no-new-privileges active");
+  assert.match(rendererStatus, /^Seccomp:\s+2$/m, "Chromium's renderer must run under seccomp-BPF");
+  const outerFilterCount = Number(processStatus.match(/^Seccomp_filters:\s+(\d+)$/m)?.[1]);
+  const rendererFilterCount = Number(rendererStatus.match(/^Seccomp_filters:\s+(\d+)$/m)?.[1]);
+  assert.ok(Number.isInteger(outerFilterCount) && outerFilterCount > 0, "the kernel must report the container seccomp filter count");
+  assert.ok(Number.isInteger(rendererFilterCount) && rendererFilterCount > outerFilterCount,
+    "Chromium's renderer must add its seccomp-BPF filter to the container filter");
+  for (const namespace of ["user", "pid", "net"]) {
+    const outerNamespace = readlinkSync(`/proc/self/ns/${namespace}`);
+    const rendererNamespace = readlinkSync(`/proc/${renderer.pid}/ns/${namespace}`);
+    assert.notEqual(rendererNamespace, outerNamespace, `Chromium's renderer must have a separate ${namespace} namespace`);
+  }
+
   const png = await page.screenshot({ type: "png" });
   assert.equal(Buffer.from(png).subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
   assert.equal(Buffer.from(png).readUInt32BE(16), 320);
