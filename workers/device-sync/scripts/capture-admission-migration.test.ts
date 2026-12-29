@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +9,28 @@ import test from "node:test";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const wrangler = createRequire(import.meta.url).resolve("wrangler");
+
+type LocalD1Database = {
+  prepare(query: string): { run(): Promise<unknown> };
+};
+
+type AdmissionTestEnv = { DB: LocalD1Database };
+
+type D1Outcome = { ok: true } | { ok: false; error: string };
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs = 30_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Local D1 operation exceeded ${timeoutMs}ms.`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function executeLocalD1(persistTo: string, fixture: string) {
   return spawnSync(process.execPath, [
@@ -22,35 +44,43 @@ function executeLocalD1(persistTo: string, fixture: string) {
   });
 }
 
-function executeLocalD1Concurrently(persistTo: string, fixture: string) {
-  return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, [
-      wrangler, "d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
-      "--config", "wrangler.management.toml", "--file", fixture,
-    ], {
-      cwd: packageRoot,
-      env: { ...process.env, CI: "1", XDG_CONFIG_HOME: "/tmp/ribbonfish-maintenance-wrangler-config", WRANGLER_HIDE_BANNER: "true" },
-      stdio: ["ignore", "pipe", "pipe"],
+async function executeD1Statement(db: LocalD1Database, query: string): Promise<D1Outcome> {
+  try {
+    await db.prepare(query).run();
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function withLocalD1<T>(persistTo: string, run: (db: LocalD1Database) => Promise<T>): Promise<T> {
+  const originalConfigHome = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = join(persistTo, "wrangler-config");
+  try {
+    const { getPlatformProxy } = await import("wrangler");
+    const platform = await getPlatformProxy<AdmissionTestEnv>({
+      configPath: join(packageRoot, "wrangler.management.toml"),
+      persist: { path: join(persistTo, "v3") },
+      remoteBindings: false,
     });
-    let stdout = "";
-    let stderr = "";
-    const timeout = setTimeout(() => child.kill("SIGKILL"), 30_000);
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
-    child.once("error", reject);
-    child.once("close", (status) => {
-      clearTimeout(timeout);
-      resolve({ status, stdout, stderr });
-    });
-  });
+    try {
+      return await run(platform.env.DB);
+    } finally {
+      await platform.dispose();
+    }
+  } finally {
+    if (originalConfigHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = originalConfigHome;
+  }
 }
 
 test("migration 0030 installs a default-open singleton and atomically guards old Worker inserts in local D1", async (t) => {
   const persistTo = await mkdtemp(join(tmpdir(), "ribbonfish-capture-admission-"));
   t.after(() => rm(persistTo, { recursive: true, force: true }));
   const names = (await readdir(join(packageRoot, "migrations"))).filter((name) => /^\d{4}_.*\.sql$/.test(name)).sort();
-  assert.equal(names.at(-2)?.slice(0, 4), "0029", "admission hold follows the last existing migration");
-  assert.equal(names.at(-1), "0030_capture_admission_hold.sql", "this additive prerequisite owns migration 0030");
+  const admissionMigrationIndex = names.indexOf("0030_capture_admission_hold.sql");
+  assert.notEqual(admissionMigrationIndex, -1, "this additive prerequisite owns migration 0030");
+  assert.equal(names[admissionMigrationIndex - 1]?.slice(0, 4), "0029", "admission hold follows migration 0029 while later migrations remain allowed");
 
   const migration = await readFile(join(packageRoot, "migrations/0030_capture_admission_hold.sql"), "utf8");
   const setup = join(persistTo, "capture-admission-setup.sql");
@@ -65,6 +95,7 @@ test("migration 0030 installs a default-open singleton and atomically guards old
     SELECT CASE WHEN
       (SELECT paused FROM capture_admission_control WHERE singleton = 1) = 0 AND
       (SELECT COUNT(*) FROM capture_jobs) = 2 AND
+      (SELECT COUNT(*) FROM capture_jobs WHERE job_id = 'old-worker-open-insert') = 1 AND
       (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'capture_jobs_admission_%') = 3
     THEN 1 ELSE 0 END;
   `);
@@ -73,28 +104,23 @@ test("migration 0030 installs a default-open singleton and atomically guards old
   assert.equal(setupResult.status, 0, `${setupResult.stdout}\n${setupResult.stderr}`);
   assert.match(setupResult.stdout, /Resource location: local/);
 
-  const concurrentPause = join(persistTo, "capture-admission-race-pause.sql");
-  const concurrentInsert = join(persistTo, "capture-admission-race-insert.sql");
-  await writeFile(concurrentPause, "UPDATE capture_admission_control SET paused = 1 WHERE singleton = 1;");
-  await writeFile(concurrentInsert, "INSERT OR IGNORE INTO capture_jobs VALUES ('activation-race-job', 'queued');");
-  const [pauseRace, insertRace] = await Promise.all([
-    executeLocalD1Concurrently(persistTo, concurrentPause),
-    executeLocalD1Concurrently(persistTo, concurrentInsert),
-  ]);
-  assert.equal(pauseRace.status, 0, `${pauseRace.stdout}\n${pauseRace.stderr}`);
-  assert.ok(insertRace.status === 0 || `${insertRace.stdout}\n${insertRace.stderr}`.includes("capture_admission_paused"),
-    `${insertRace.stdout}\n${insertRace.stderr}`);
-  const raceInvariant = join(persistTo, "capture-admission-race-assert.sql");
-  await writeFile(raceInvariant, `
-    CREATE TABLE admission_race_assertions (passed INTEGER NOT NULL CHECK (passed = 1));
-    INSERT INTO admission_race_assertions SELECT CASE WHEN
-      (SELECT paused FROM capture_admission_control WHERE singleton = 1) = 1 AND
-      (SELECT COUNT(*) FROM capture_jobs WHERE job_id = 'activation-race-job') IN (0, 1)
-    THEN 1 ELSE 0 END;
-  `);
-  const raceInvariantResult = executeLocalD1(persistTo, raceInvariant);
-  assert.ifError(raceInvariantResult.error);
-  assert.equal(raceInvariantResult.status, 0, `${raceInvariantResult.stdout}\n${raceInvariantResult.stderr}`);
+  await withLocalD1(persistTo, async (db) => {
+    // Dispatch both writes through one Wrangler-configured Miniflare D1 binding.
+    const [pause, insert] = await Promise.all([
+      withTimeout(executeD1Statement(db, "UPDATE capture_admission_control SET paused = 1 WHERE singleton = 1;")),
+      withTimeout(executeD1Statement(db, "INSERT OR IGNORE INTO capture_jobs VALUES ('activation-race-job', 'queued');")),
+    ]);
+    assert.equal(pause.ok, true, pause.ok ? "" : pause.error);
+    assert.ok(insert.ok || insert.error.includes("capture_admission_paused"), insert.ok ? "" : insert.error);
+    const racedInsertCount = insert.ok ? 1 : 0;
+    await db.prepare("CREATE TABLE admission_race_assertions (passed INTEGER NOT NULL CHECK (passed = 1));").run();
+    await db.prepare(`
+      INSERT INTO admission_race_assertions SELECT CASE WHEN
+        (SELECT paused FROM capture_admission_control WHERE singleton = 1) = 1 AND
+        (SELECT COUNT(*) FROM capture_jobs WHERE job_id = 'activation-race-job') = ${racedInsertCount}
+      THEN 1 ELSE 0 END;
+    `).run();
+  });
 
   const pause = join(persistTo, "capture-admission-pause.sql");
   await writeFile(pause, `
@@ -113,6 +139,18 @@ test("migration 0030 installs a default-open singleton and atomically guards old
   assert.ifError(pausedResult.error);
   assert.notEqual(pausedResult.status, 0, `${pausedResult.stdout}\n${pausedResult.stderr}`);
   assert.match(`${pausedResult.stdout}\n${pausedResult.stderr}`, /capture_admission_paused/);
+  assert.doesNotMatch(`${pausedResult.stdout}\n${pausedResult.stderr}`, /SQLITE_BUSY/);
+  const heldInsertAssertion = join(persistTo, "capture-admission-held-insert-assert.sql");
+  await writeFile(heldInsertAssertion, `
+    CREATE TABLE admission_held_insert_assertions (passed INTEGER NOT NULL CHECK (passed = 1));
+    INSERT INTO admission_held_insert_assertions SELECT CASE WHEN
+      (SELECT paused FROM capture_admission_control WHERE singleton = 1) = 1 AND
+      (SELECT COUNT(*) FROM capture_jobs WHERE job_id = 'old-worker-held-insert') = 0
+    THEN 1 ELSE 0 END;
+  `);
+  const heldInsertAssertionResult = executeLocalD1(persistTo, heldInsertAssertion);
+  assert.ifError(heldInsertAssertionResult.error);
+  assert.equal(heldInsertAssertionResult.status, 0, `${heldInsertAssertionResult.stdout}\n${heldInsertAssertionResult.stderr}`);
 
   const missingState = join(persistTo, "capture-admission-missing-state.sql");
   await writeFile(missingState, `
