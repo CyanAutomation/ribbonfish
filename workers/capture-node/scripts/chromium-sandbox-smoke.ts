@@ -61,7 +61,14 @@ try {
     "the launched Chromium processes must not disable any sandbox layer");
 
   const sandboxPage = await browser.newPage();
-  await sandboxPage.goto("chrome://sandbox/");
+  const sandboxSession = await sandboxPage.context().newCDPSession(sandboxPage);
+  try {
+    const navigation = await sandboxSession.send("Page.navigate", { url: "chrome://sandbox/" }) as { errorText?: string };
+    assert.equal(navigation.errorText, undefined, "CDP must navigate to Chromium's internal sandbox report");
+    await sandboxPage.waitForFunction(() => /Layer 1 Sandbox/i.test(document.body?.innerText ?? ""), undefined, { timeout: 5000 });
+  } finally {
+    await sandboxSession.detach();
+  }
   const report = await sandboxPage.locator("body").innerText();
   assert.match(report, /Layer 1 Sandbox[:\s]+Namespace/i, "Chromium must report an active namespace sandbox");
   assert.match(report, /PID namespaces[:\s]+Yes/i, "Chromium must report active PID namespaces");
