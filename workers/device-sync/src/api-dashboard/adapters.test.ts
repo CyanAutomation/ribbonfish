@@ -623,7 +623,7 @@ test("no-store directives disable both definition caching and source poll thrott
   assert.equal(calls, 2);
 });
 
-test("configured source poll interval skips requests and a host failure retains stale data without retrying sibling endpoints", async () => {
+test("configured source poll interval skips requests without inventing a history check", async () => {
   const config = await fixture("kuma-config.json");
   const sourceConfig = { ...kumaConfig, poll_interval_seconds: 300 };
   const first = await fetchSource(sourceConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat")
@@ -635,7 +635,13 @@ test("configured source poll interval skips requests and a host failure retains 
   assert.equal(throttled.requestStats?.cacheHitCount, 1);
   assert.equal(throttled.components.length, first.components.length);
   assert.deepEqual(throttled.components[0]?.historyBuckets, first.components[0]?.historyBuckets, "skipped polls do not invent a history observation");
+});
 
+test("a host failure retains stale Kuma history without retrying sibling endpoints", async () => {
+  const config = await fixture("kuma-config.json");
+  const first = await fetchSource(kumaConfig, allowed, fetchKumaMap(config, { "101": [
+    { status: 1, time: "2026-01-02T03:04:05Z" },
+  ] }), new Date("2026-01-02T03:05:00Z"));
   const failed = await fetchSource(kumaConfig, allowed, async () => { throw new Error("network down"); }, new Date("2026-01-02T03:21:00Z"), first);
   assert.equal(failed.freshness, "stale");
   assert.equal(failed.status, "stale");

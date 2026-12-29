@@ -30,10 +30,11 @@ async function stopWorker() {
   const exited = once(child, "exit");
   signalWorker("SIGTERM");
   await Promise.race([exited, new Promise((resolveExit) => setTimeout(resolveExit, 2_000))]);
-  if (child.exitCode === null && child.signalCode === null) signalWorker("SIGKILL");
+  signalWorker("SIGKILL");
 }
 
 function signalWorker(signal: NodeJS.Signals): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform !== "win32" && child.pid) {
     try { process.kill(-child.pid, signal); return; } catch { child.kill(signal); return; }
   }
