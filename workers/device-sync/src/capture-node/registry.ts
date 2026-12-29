@@ -6,7 +6,7 @@ import {
   type CaptureNodeStatus,
 } from "./protocol.ts";
 
-export interface CaptureNodeEnrollment {
+interface CaptureNodeEnrollment {
   requestID: string;
   nodeID: string;
   publicKey: string;
@@ -19,7 +19,7 @@ export interface CaptureNodeEnrollment {
   status: "pending" | "approved" | "rejected";
 }
 
-export interface RegisteredCaptureNode {
+interface RegisteredCaptureNode {
   nodeID: string;
   role: CaptureNodeRole;
   publicKey: string;
@@ -36,7 +36,7 @@ export interface RegisteredCaptureNode {
   activeJobID: string | null;
 }
 
-export type RegistryResult<T> = { ok: true; value: T } | { ok: false; reason: string };
+type RegistryResult<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 export function makeEnrollmentRequest(input: {
   requestID: string;

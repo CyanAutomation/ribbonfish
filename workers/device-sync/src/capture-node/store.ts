@@ -1,7 +1,7 @@
 import { captureNodeBodyDigest, CAPTURE_NODE_PROTOCOL_VERSION, type AssignedCaptureJob, type CaptureNodeCapability, type CaptureNodeFailureRequest, type CaptureNodeHeartbeatRequest } from "./protocol.ts";
 import { createCaptureRenderSpec } from "../capture.ts";
 import { completeCaptureNodeScreenshot } from "../capture-workflow.ts";
-import { validateCaptureRenderSpec } from "./egress-policy.ts";
+import { normalizeCaptureHost, validateCaptureRenderSpec } from "./egress-policy.ts";
 import type { CaptureNodeAuthRecord, CaptureNodeNonceStore } from "./auth.ts";
 import type { CaptureNodeApiStore } from "./api.ts";
 import type {
@@ -397,8 +397,8 @@ function hasCaptureCapabilities(value: string): boolean {
 
 function hasAllowedPublicRenderSpec(render: ReturnType<typeof createCaptureRenderSpec>): boolean {
   if (render.allowed_hosts.length === 0) return false;
-  const hostname = new URL(render.url).hostname;
-  if (!render.allowed_hosts.includes(hostname)) return false;
+  const hostname = normalizeCaptureHost(new URL(render.url).hostname);
+  if (!hostname || !render.allowed_hosts.map(normalizeCaptureHost).includes(hostname)) return false;
   return validateCaptureRenderSpec(render).ok;
 }
 

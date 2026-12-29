@@ -1,6 +1,6 @@
 import type { CaptureNodeCapability, CaptureNodeStatus, DevicePrincipalRole } from "./protocol.ts";
 
-export interface CapturePrincipal {
+interface CapturePrincipal {
   role: DevicePrincipalRole;
   status: CaptureNodeStatus | "enabled" | "disabled";
   capabilities: readonly string[];

@@ -7,14 +7,17 @@ import {
   captureNodeBodyDigest,
   decodeBase64Url,
   type AssignedCaptureJob,
+  type CaptureNodeClaimResponse,
+  type CaptureNodeFailureCode,
   type CaptureNodeFailureRequest,
+  type CaptureNodeHeartbeatResponse,
   type CaptureNodeHeartbeatRequest,
 } from "./protocol.ts";
 import { validateCapturePng } from "./png-validation.ts";
 import { readBoundedRequestBody } from "./http-body.ts";
 
 const ENROLLMENT_TTL_MS = 24 * 60 * 60 * 1000;
-const FAILURE_CODES = new Set([
+const FAILURE_CODES = new Set<CaptureNodeFailureCode>([
   "browser_launch_failed", "navigation_failed", "selector_timeout", "capture_timeout", "egress_denied", "payload_invalid", "internal_error",
 ]);
 
@@ -30,7 +33,7 @@ export interface CaptureNodeApiStore extends CaptureNodeNonceStore {
   fail(jobID: string, nodeID: string, request: CaptureNodeFailureRequest, now: number): Promise<"recorded" | "stale" | "not_owned" | "node_unavailable">;
 }
 
-export interface CaptureNodeApiOptions {
+interface CaptureNodeApiOptions {
   enabled: boolean;
   store: CaptureNodeApiStore;
   now?: () => number;
@@ -130,7 +133,10 @@ async function handleHeartbeat(request: Request, bytes: Uint8Array, principal: C
   if (!isHeartbeatRequest(data)) return json({ error: "invalid heartbeat" }, 400);
   const serverTime = now();
   if (!await store.heartbeat(principal.nodeID, data, serverTime)) return json({ error: "capture node is unavailable" }, 403);
-  return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: serverTime, lease_seconds: 90, node_status: "approved" });
+  const body: CaptureNodeHeartbeatResponse = {
+    protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: serverTime, lease_seconds: 90, node_status: "approved",
+  };
+  return json(body);
 }
 
 async function handleClaim(bytes: Uint8Array, principal: CaptureNodeAuthRecord, store: CaptureNodeApiStore,
@@ -139,7 +145,8 @@ async function handleClaim(bytes: Uint8Array, principal: CaptureNodeAuthRecord, 
   if (!canClaimCapture(principal) || !canPublishCapture(principal)) return json({ error: "capture capability required" }, 403);
   const serverTime = now();
   const job = await store.claimNextJob(principal.nodeID, serverTime);
-  return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: serverTime, job });
+  const body: CaptureNodeClaimResponse = { protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: serverTime, job };
+  return json(body);
 }
 
 async function handleComplete(request: Request, bytes: Uint8Array, route: Extract<CaptureNodeRoute, { kind: "complete" }>,
@@ -207,11 +214,21 @@ function isEnrollmentRequest(value: unknown): value is {
   protocol_version: "v1"; node_id: string; public_key: string; software_version: string;
 } {
   if (!isRecord(value) || !exactKeys(value, ["protocol_version", "node_id", "public_key", "software_version"])) return false;
-  const key = typeof value.public_key === "string" ? decodeBase64Url(value.public_key) : new Uint8Array();
-  return value.protocol_version === CAPTURE_NODE_PROTOCOL_VERSION && typeof value.node_id === "string" &&
-    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value.node_id) && typeof value.public_key === "string" &&
-    /^[A-Za-z0-9_-]{43}$/.test(value.public_key) && key.byteLength === 32 && typeof value.software_version === "string" &&
-    /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(value.software_version);
+  return value.protocol_version === CAPTURE_NODE_PROTOCOL_VERSION && isValidNodeID(value.node_id) &&
+    isValidEnrollmentKey(value.public_key) && isValidSoftwareVersion(value.software_version);
+}
+
+function isValidNodeID(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
+}
+
+function isValidEnrollmentKey(value: unknown): value is string {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return false;
+  return decodeBase64Url(value).byteLength === 32;
+}
+
+function isValidSoftwareVersion(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(value);
 }
 
 function isHeartbeatRequest(value: unknown): value is CaptureNodeHeartbeatRequest {
@@ -224,7 +241,11 @@ function isHeartbeatRequest(value: unknown): value is CaptureNodeHeartbeatReques
 function isFailureRequest(value: unknown): value is CaptureNodeFailureRequest {
   if (!isRecord(value) || !exactKeys(value, ["protocol_version", "generation", "code"])) return false;
   return value.protocol_version === CAPTURE_NODE_PROTOCOL_VERSION && Number.isSafeInteger(value.generation) &&
-    Number(value.generation) > 0 && typeof value.code === "string" && FAILURE_CODES.has(value.code);
+    Number(value.generation) > 0 && isCaptureNodeFailureCode(value.code);
+}
+
+function isCaptureNodeFailureCode(value: unknown): value is CaptureNodeFailureCode {
+  return typeof value === "string" && FAILURE_CODES.has(value as CaptureNodeFailureCode);
 }
 
 function parsePositiveInteger(value: string | null): number | null {

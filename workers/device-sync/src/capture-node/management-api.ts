@@ -36,7 +36,7 @@ export interface CaptureNodeManagementStore {
   setCaptureProvider(captureID: string, selection: CaptureProviderSelection, actorID: string, now: number): Promise<CaptureProviderUpdateResult>;
 }
 
-export interface CaptureNodeManagementApiOptions {
+interface CaptureNodeManagementApiOptions {
   enabled: boolean;
   store: CaptureNodeManagementStore;
   resolveAccessIdentity(request: Request): Promise<string | null>;

@@ -21,7 +21,7 @@ export interface CaptureNodeNonceStore {
   claim(nodeID: string, nonce: string, expiresAt: number): Promise<boolean>;
 }
 
-export interface CaptureNodeAuthInput {
+interface CaptureNodeAuthInput {
   method: string;
   target: string;
   nodeID: string;
@@ -32,11 +32,11 @@ export interface CaptureNodeAuthInput {
   now?: number;
 }
 
-export type CaptureNodeAuthResult =
+type CaptureNodeAuthResult =
   | { ok: true; principal: CaptureNodeAuthRecord }
   | { ok: false; reason: "malformed_authentication" | "node_unavailable" | "wrong_role" | "stale_timestamp" | "invalid_signature" | "replayed_nonce" };
 
-export type CaptureNodeProofResult =
+type CaptureNodeProofResult =
   | { ok: true }
   | { ok: false; reason: "malformed_authentication" | "stale_timestamp" | "invalid_signature" | "replayed_nonce" };
 

@@ -1,12 +1,12 @@
-export type CaptureSlotOwnerType = "cloudflare" | "capture_node";
-export interface GlobalCaptureSlot {
+type CaptureSlotOwnerType = "cloudflare" | "capture_node";
+interface GlobalCaptureSlot {
   generation: number;
   ownerType: CaptureSlotOwnerType;
   ownerID: string;
   leaseUntil: number;
 }
 
-export interface CaptureNodeCandidate {
+interface CaptureNodeCandidate {
   nodeID: string;
   status: "pending" | "approved" | "paused" | "revoked";
   available: boolean;
