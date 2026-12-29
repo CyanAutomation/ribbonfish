@@ -114,6 +114,14 @@ function serviceStatusShare(statusLabel: string): number {
   return longStatus ? 0.96 : 0.48;
 }
 
+function serviceHistoryLayout(history: Array<string | null> | undefined, scale: number, compact: boolean) {
+  if (!history?.length) return { width: 0, labelFontSize: 0, labelReserve: 0, gap: 0 };
+  const width = scale * (compact ? 88 : 174);
+  const labelFontSize = Math.max(11, scale * (compact ? 10 : 12));
+  const labelReserve = "24h".length * labelFontSize * 0.58 + Math.max(6, scale * 6);
+  return { width, labelFontSize, labelReserve, gap: scale * 12 };
+}
+
 export function svgServiceRow(input: { x: number; y: number; right: number; scale: number; textScale?: number; name: string; status: string; color: string; statusMeta?: string; compact?: boolean; showStatus?: boolean; history?: Array<string | null> }): string {
   const { x, y, right, scale, name, status, color, statusMeta, compact = false, showStatus = false, history } = input;
   const statusLabel = status === "Operational" && !showStatus ? "" : [status, statusMeta].filter(Boolean).join(" · ");
@@ -123,16 +131,14 @@ export function svgServiceRow(input: { x: number; y: number; right: number; scal
   const maxStatusChars = Math.floor((right - x) * statusShare / statusCharWidth);
   const shownStatus = statusLabel ? truncateText(statusLabel, maxStatusChars) : "";
   const statusWidth = shownStatus.length * statusCharWidth;
-  const historyWidth = history?.length ? scale * (compact ? 88 : 174) : 0;
-  const historyLabelWidth = historyWidth ? scale * 25 : 0;
-  const historyGap = historyWidth ? scale * 12 : 0;
-  const maxName = Math.max(8, Math.floor((right - x - scale * 38 - statusWidth - historyWidth - historyLabelWidth - historyGap) / (textScale * 10.5)));
+  const historyLayout = serviceHistoryLayout(history, scale, compact);
+  const maxName = Math.max(8, Math.floor((right - x - scale * 38 - statusWidth - historyLayout.width - historyLayout.labelReserve - historyLayout.gap) / (textScale * 10.5)));
   let row = svgStatusDot(x + scale * 7, y - scale * 5, scale * 5, color);
   row += `<text x="${x + scale * 22}" y="${y}" fill="${dashboardLayoutTokens.text}" font-size="${textScale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`;
   if (history?.length) {
-    const historyX = right - (shownStatus ? statusWidth + historyGap : 0) - historyWidth;
-    row += `<text x="${historyX - historyLabelWidth}" y="${y - scale * 3}" fill="#b8c3cc" font-size="${Math.max(11, scale * (compact ? 10 : 12))}">24h</text>`;
-    row += svgCheckHistory({ x: historyX, y: y - scale * 19, width: historyWidth, height: Math.max(9, scale * 14), states: history, scale, subject: name });
+    const historyX = right - (shownStatus ? statusWidth + historyLayout.gap : 0) - historyLayout.width;
+    row += `<text x="${historyX - historyLayout.labelReserve}" y="${y - scale * 3}" fill="#b8c3cc" font-size="${historyLayout.labelFontSize}">24h</text>`;
+    row += svgCheckHistory({ x: historyX, y: y - scale * 19, width: historyLayout.width, height: Math.max(9, scale * 14), states: history, scale, subject: name });
   }
   if (shownStatus) row += `<text x="${right}" y="${y}" text-anchor="end" fill="${svgText(color)}" font-size="${textScale * (compact ? 13 : 17)}" font-weight="700">${svgText(shownStatus)}</text>`;
   return row;

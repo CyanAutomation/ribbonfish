@@ -775,6 +775,46 @@ test("service rows can display their own accessible 24-hour history", () => {
   assert.match(row, /<circle[^>]*data-state="no-data" fill="#cbd5e1"/);
 });
 
+test("per-service history labels clear their markers and keep row text inside bounds", () => {
+  for (const scale of [0.5, 2 / 3, 1]) {
+    const left = 20;
+    const right = 620;
+    const row = svgServiceRow({
+      x: left,
+      y: 80,
+      right,
+      scale,
+      name: "Synthetic service with readable name",
+      status: "Down",
+      statusMeta: "Checked 12:00 UTC",
+      color: "#ff647c",
+      history: Array(12).fill("down"),
+    });
+    const texts = svgTextMetrics(row);
+    const historyLabel = texts.find((node) => node.text === "24h");
+    const serviceName = texts.find((node) => node.text.startsWith("Syntheti"));
+    const serviceStatus = texts.find((node) => node.text.startsWith("Down"));
+    const markerTags = [...row.matchAll(/<(rect|circle)\b([^>]*data-state="down"[^>]*)>/g)];
+    const markerLeft = (tag: RegExpMatchArray) => tag[1] === "circle"
+      ? svgAttributeNumber(tag[2], "cx") - svgAttributeNumber(tag[2], "r")
+      : svgAttributeNumber(tag[2], "x");
+    const markerRight = (tag: RegExpMatchArray) => tag[1] === "circle"
+      ? svgAttributeNumber(tag[2], "cx") + svgAttributeNumber(tag[2], "r")
+      : svgAttributeNumber(tag[2], "x") + svgAttributeNumber(tag[2], "width");
+
+    assert.ok(historyLabel && serviceName && serviceStatus && markerTags.length === 12,
+      `${scale}x row contains its label, service/status text, and all history markers`);
+    assert.ok(markerLeft(markerTags[0]!) - historyLabel!.right >= 6,
+      `${scale}x history label leaves a measured 6px gap before its first marker`);
+    assert.ok(serviceName!.left >= left && serviceName!.right <= historyLabel!.left,
+      `${scale}x service text ends before the history label`);
+    assert.ok(markerRight(markerTags.at(-1)!) <= serviceStatus!.left,
+      `${scale}x history markers end before status text`);
+    assert.ok(serviceStatus!.right <= right,
+      `${scale}x status text stays inside the row's right edge`);
+  }
+});
+
 test("fresh Kuma monitor rows render their own history without mixing sibling monitors", () => {
   const source: DashboardSource = {
     ...sample,
