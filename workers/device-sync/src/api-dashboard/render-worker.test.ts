@@ -7,10 +7,18 @@ import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { dashboardSVG } from "./render.ts";
+import { buildKumaHistoryCaptureSources, kumaHistoryStorageMeasurement } from "./kuma-history-synthetic.ts";
 import type { DashboardSource } from "./model.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const wrangler = createRequire(import.meta.url).resolve("wrangler");
+
+const svgEntities: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&apos;": "'" };
+
+function decodeSvgTextOnce(value: string): string {
+  return value.replace(/&(amp|lt|gt|quot|apos);/g, (entity) => svgEntities[entity] ?? entity);
+}
 
 async function postWhenReady(child: ChildProcess, payload: unknown, workerURL: () => string | undefined, readLogs: () => string) {
   const deadline = Date.now() + 20_000;
@@ -70,6 +78,75 @@ async function renderWorkerPNG(input: {
   return bytes;
 }
 
+function inspectHistoryLayout(svg: string, width: number, height: number) {
+  const scale = Math.max(0.5, width / 1920);
+  const texts = [...svg.matchAll(/<text\b([^>]*)>([\s\S]*?)<\/text>/g)].map(([, attributes, rawText]) => {
+    const attribute = (name: string) => new RegExp(`${name}="([^"]+)"`).exec(attributes)?.[1];
+    const x = Number(attribute("x"));
+    const y = Number(attribute("y"));
+    const fontSize = Number(attribute("font-size"));
+    const anchor = attribute("text-anchor") ?? "start";
+    const text = decodeSvgTextOnce(rawText!);
+    const estimatedWidth = text.length * fontSize * 0.58;
+    return { text, y, fontSize, left: anchor === "end" ? x - estimatedWidth : anchor === "middle" ? x - estimatedWidth / 2 : x,
+      right: anchor === "end" ? x : anchor === "middle" ? x + estimatedWidth / 2 : x + estimatedWidth };
+  });
+  const pips = [...svg.matchAll(/<rect\b([^>]*data-state="(?:operational|degraded|down|maintenance|pending|unknown|stale|no-data)"[^>]*)>/g)].map(([, attributes]) => {
+    const attribute = (name: string) => Number(new RegExp(`${name}="([\\d.]+)"`).exec(attributes)?.[1]);
+    const x = attribute("x");
+    const y = attribute("y");
+    const w = attribute("width");
+    const h = attribute("height");
+    return { left: x, right: x + w, centerY: y + h / 2 };
+  });
+  const axis = texts.filter((node) => node.text.startsWith("History · 2h"));
+  const cardAxes = texts.filter((node) => node.text.includes("2h UTC ·") || node.text.includes("13 × 2h UTC ·"));
+  assert.equal(axis.length, 1, `${width}x${height} has a single shared history axis`);
+  assert.equal(cardAxes.length, width === 640 ? 0 : 2, `${width}x${height} uses one aligned axis per wide source strip`);
+  assert.ok(pips.length > 0, `${width}x${height} has history markers`);
+  assert.ok(pips.every((pip) => pip.left >= 0 && pip.right <= width), `${width}x${height} history markers stay inside the viewport`);
+  for (const label of cardAxes) {
+    const sameStrip = pips.filter((pip) => Math.abs(pip.right - label.right) < 0.01);
+    assert.ok(sameStrip.length > 0, `${width}x${height} history axis ends at the right edge of its pips`);
+    const firstMarker = Math.min(...sameStrip.map((pip) => pip.centerY));
+    assert.ok(label.y < firstMarker && firstMarker - label.y <= 80 * scale,
+      `${width}x${height} history axis sits just above the first pip row`);
+  }
+  assertTalliesClearHistoryAxes(texts, cardAxes, width, height);
+  assertStaleNoticeClearsHistoryAxis(svg, cardAxes, width, height);
+  for (const text of texts.filter((node) => node.text.startsWith("Synthetic service") || /^(?:\d+h|\d+m|since )/.test(node.text))) {
+    const rowMarkers = pips.filter((pip) => Math.abs(pip.centerY - text.y) <= 12 * scale);
+    for (const marker of rowMarkers) {
+      assert.ok(text.right <= marker.left || marker.right <= text.left,
+        `${width}x${height} text “${text.text}” clears its same-row history marker (${text.left}–${text.right}, ${marker.left}–${marker.right})`);
+    }
+    assert.ok(text.left >= 0 && text.right <= width, `${width}x${height} text “${text.text}” stays inside the viewport`);
+  }
+}
+
+type SvgTextBounds = { text: string; y: number; fontSize: number; left: number; right: number };
+
+function assertTalliesClearHistoryAxes(texts: SvgTextBounds[], axes: SvgTextBounds[], width: number, height: number): void {
+  const overlaps = texts.filter((node) => /^\d+\/\d+ operational(?: ·|$)/.test(node.text)).some((tally) =>
+    axes.some((axis) => tally.left < axis.right && axis.left < tally.right
+      && tally.y - tally.fontSize < axis.y && axis.y - axis.fontSize < tally.y));
+  assert.ok(!overlaps, `${width}x${height} history axis clears current status counts`);
+}
+
+function assertStaleNoticeClearsHistoryAxis(svg: string, axes: SvgTextBounds[], width: number, height: number): void {
+  const staleBanner = /<g role="status" aria-label="Service data is stale; health unconfirmed"><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/.exec(svg);
+  if (!staleBanner) return;
+  const right = Number(staleBanner[1]) + Number(staleBanner[3]);
+  const bottom = Number(staleBanner[2]) + Number(staleBanner[4]);
+  const axis = axes.find((node) => node.right > right - Number(staleBanner[3]) * 0.6);
+  assert.ok(axis && axis.y - axis.fontSize >= bottom,
+    `${width}x${height} history axis clears the stale-source banner`);
+}
+
+test("Worker render inspection decodes exactly one XML entity layer", () => {
+  assert.equal(decodeSvgTextOnce("&amp;lt;literal&amp;gt; &amp;amp;"), "&lt;literal&gt; &amp;");
+});
+
 function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-statuspage", count: number): DashboardSource {
   return {
     id,
@@ -109,7 +186,123 @@ function syntheticComparisonSource(id: string, provider: "uptime-kuma" | "atlass
   };
 }
 
-test("Worker raster output is valid and changes when service health changes", { timeout: 30_000 }, async (t) => {
+type WorkerRasterRuntime = { child: ChildProcess; workerURL: () => string | undefined; logs: () => string };
+const wallboardSizes = [[1920, 1080], [1280, 720], [640, 360]] as const;
+
+async function renderCardViewports(runtime: WorkerRasterRuntime, sources: DashboardSource[]): Promise<Buffer[]> {
+  const outputs: Buffer[] = [];
+  for (const [width, height] of wallboardSizes) {
+    outputs.push(await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "cards" } },
+      width, height, label: "synthetic regional cards" }));
+  }
+  const kumaPair = sources.map((source) => ({ ...source, provider: "uptime-kuma" as const }));
+  const kuma = await renderWorkerPNG({ ...runtime, payload: { sources: kumaPair, width: 1920, height: 1080, display: { layout: "cards" } },
+    width: 1920, height: 1080, label: "synthetic Kuma 51/9 pair" });
+  assert.notDeepEqual(kuma, outputs[0], "the real Worker raster accepts two Kuma regions with 51 and 9 services");
+  return outputs;
+}
+
+function buildComparisonFixture() {
+  const names = ["Search", "Public API", "Identity", "Billing", "Messaging", "Notifications"];
+  const sources = [
+    syntheticComparisonSource("west", "atlassian-statuspage", names),
+    syntheticComparisonSource("north", "uptime-kuma", [...names].reverse()),
+  ];
+  const componentID = (source: typeof sources[number], name: string) => source.components.find((component) => component.name === name)!.id;
+  const comparison = { groups: [{ id: "synthetic-services", name: "Synthetic shared services", rows: names.map((label) => ({
+    id: label.toLowerCase().replaceAll(" ", "-"), label,
+    component_ids: { west: componentID(sources[0], label), north: componentID(sources[1], label) },
+  })) }] };
+  return { names, sources, comparison };
+}
+
+async function renderComparisonViewports(runtime: WorkerRasterRuntime, cardOutputs: Buffer[]): Promise<void> {
+  const { sources, comparison } = buildComparisonFixture();
+  const outputs: Buffer[] = [];
+  for (const [width, height] of wallboardSizes) {
+    outputs.push(await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "comparison", comparison } },
+      width, height, label: "comparison" }));
+  }
+  assert.notDeepEqual(outputs[0], cardOutputs[0], "comparison layout is rasterized in the Worker renderer");
+  assert.notDeepEqual(outputs[1], cardOutputs[1], "comparison layout stays rendered at 1280×720");
+  const statuspageSources = sources.map((source) => ({ ...source, provider: "atlassian-statuspage" as const }));
+  const statuspage = await renderWorkerPNG({ ...runtime, payload: { sources: statuspageSources, width: 1920, height: 1080, display: { layout: "comparison", comparison } },
+    width: 1920, height: 1080, label: "explicitly mapped Statuspage-to-Statuspage comparison" });
+  assert.notDeepEqual(statuspage, outputs[0], "the real Worker raster renders an explicit Statuspage comparison");
+  const missing = structuredClone(comparison);
+  Reflect.deleteProperty(missing.groups[0].rows[0].component_ids, "north");
+  const unmapped = await renderWorkerPNG({ ...runtime, payload: { sources, width: 1280, height: 720, display: { layout: "comparison", comparison: missing } },
+    width: 1280, height: 720, label: "explicitly unmapped synthetic service" });
+  assert.notDeepEqual(unmapped, outputs[1], "the real Worker image distinguishes a missing map entry");
+}
+
+async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources: DashboardSource[], reference: Buffer): Promise<void> {
+  const stateCases = [
+    { name: "degraded", mutate: (sources: DashboardSource[]) => { sources[0]!.components[0]!.status = "degraded"; sources[0]!.status = "degraded"; } },
+    { name: "down", mutate: (sources: DashboardSource[]) => { sources[1]!.components[0]!.status = "down"; sources[1]!.status = "down"; } },
+    { name: "unknown", mutate: (sources: DashboardSource[]) => { sources[1]!.components[0]!.status = "unknown"; sources[1]!.status = "unknown"; } },
+    { name: "stale", mutate: (sources: DashboardSource[]) => { sources[0]!.freshness = "stale"; sources[0]!.status = "stale"; for (const component of sources[0]!.components) component.status = "stale"; } },
+    { name: "unavailable", mutate: (sources: DashboardSource[]) => { sources[1]!.freshness = "unavailable"; sources[1]!.status = "stale"; sources[1]!.error = "Synthetic source failure"; sources[1]!.components = []; } },
+  ];
+  for (const scenario of stateCases) {
+    const sources = structuredClone(healthySources);
+    scenario.mutate(sources);
+    const output = await renderWorkerPNG({ ...runtime, payload: { sources, width: 1280, height: 720, display: { layout: "cards" } },
+      width: 1280, height: 720, label: `${scenario.name} synthetic status` });
+    assert.notDeepEqual(output, reference, `${scenario.name} status is visible in generated Worker output`);
+  }
+  const mixed = structuredClone(healthySources);
+  const region = mixed[0]!;
+  region.components.forEach((component, index) => {
+    component.status = index < 25 ? "down" : index < 40 ? "degraded" : index < 43 ? "unknown" : "operational";
+    if (index < 8) component.history = [
+      { at: "2026-01-01T11:00:00.000Z", status: component.status },
+      { at: "2026-01-01T07:00:00.000Z", status: index % 2 ? "operational" : component.status },
+    ];
+  });
+  region.status = "down";
+  const output = await renderWorkerPNG({ ...runtime, payload: { sources: mixed, width: 1280, height: 720, display: { layout: "cards" } },
+    width: 1280, height: 720, label: "many exceptions with mixed synthetic history" });
+  assert.notDeepEqual(output, reference, "the Worker raster includes beyond-capacity exceptions and observed/no-data history");
+}
+
+function assertAdapterSourceScenarios(scenarios: Awaited<ReturnType<typeof buildKumaHistoryCaptureSources>>): void {
+  assert.deepEqual(scenarios.warmup.map((source) => source.components.length), [51, 9]);
+  assert.deepEqual(scenarios.populated.map((source) => source.components.length), [51, 9]);
+  assert.ok(scenarios.healthy.every((source) => source.freshness === "fresh" && source.components.every((component) => component.status === "operational")),
+    "the all-operational source pair comes from adapter-built final heartbeat samples");
+  assert.equal(scenarios.unavailable[0]?.components.length, 51);
+  assert.equal(scenarios.unavailable[1]?.freshness, "unavailable");
+  assert.equal(scenarios.populated[0]?.freshness, "fresh");
+  assert.equal(scenarios.populated[1]?.freshness, "stale", "the nine-monitor feed is an adapter-generated stale cache");
+  assert.ok(scenarios.populated[0]!.components.some((component) => component.status === "down"),
+    "the fresh 51-monitor region retains its live down exceptions while the second region is stale");
+  assert.ok(scenarios.populated[1]!.components.some((component) => component.status === "operational" && component.lastObservedStatus === "operational"),
+    "the stale nine-monitor region visibly retains a verified last-known operational service");
+  const states = new Set(scenarios.populated.flatMap((source) => source.components.flatMap((component) => component.historyBuckets?.buckets.map((bucket) => bucket.status) ?? [])));
+  for (const state of ["operational", "degraded", "down", "maintenance", "pending", "unknown"]) assert.ok(states.has(state), `synthetic adapter history contains ${state}`);
+  assert.ok(scenarios.populated[0]!.components.some((component) => !component.historyBuckets?.buckets.some((bucket) => bucket.start === Date.parse("2026-01-02T14:00:00.000Z"))),
+    "the dense source keeps a real no-observation UTC bucket after the skipped feed window");
+  assert.ok(scenarios.populated[1]!.components.some((component) => !component.historyBuckets?.buckets.some((bucket) => bucket.start === Date.parse("2026-01-02T08:00:00.000Z"))),
+    "the sparse source keeps per-monitor gaps visible");
+}
+
+async function renderAdapterHistoryRasters(runtime: WorkerRasterRuntime, scenarios: Awaited<ReturnType<typeof buildKumaHistoryCaptureSources>>) {
+  const warmup = await renderWorkerPNG({ ...runtime, payload: { sources: scenarios.warmup, width: 1280, height: 720, display: { layout: "cards" } },
+    width: 1280, height: 720, label: "sparse Kuma warmup" });
+  const healthy = await renderWorkerPNG({ ...runtime, payload: { sources: scenarios.healthy, width: 1920, height: 1080, display: { layout: "cards" } },
+    width: 1920, height: 1080, label: "healthy 51/9 adapter history" });
+  const unavailable = await renderWorkerPNG({ ...runtime, payload: { sources: scenarios.unavailable, width: 1280, height: 720, display: { layout: "cards" } },
+    width: 1280, height: 720, label: "unavailable source with retained synthetic region" });
+  const history: Buffer[] = [];
+  for (const [width, height] of wallboardSizes) {
+    history.push(await renderWorkerPNG({ ...runtime, payload: { sources: scenarios.populated, width, height, display: { layout: "cards" } },
+      width, height, label: `adapter-built Kuma history ${width}x${height}` }));
+  }
+  return { warmup, healthy, unavailable, history };
+}
+
+test("Worker raster output is valid and renders adapter-built Kuma history at wallboard sizes", { timeout: 120_000 }, async (t) => {
   const userConfig = await mkdtemp(join(tmpdir(), "ribbonfish-wrangler-config-"));
   const child = spawn(process.execPath, [wrangler, "dev", "--config", "wrangler.api-render-test.toml", "--local", "--ip", "127.0.0.1", "--port", "0"], {
     cwd: root,
@@ -126,89 +319,19 @@ test("Worker raster output is valid and changes when service health changes", { 
     await rm(userConfig, { recursive: true, force: true });
   });
 
-  const denseRegion = syntheticRegion("dense-north", "uptime-kuma", 51);
-  const smallRegion = syntheticRegion("small-west", "atlassian-statuspage", 9);
-  const healthySources = [denseRegion, smallRegion];
-  const cardOutputs: Buffer[] = [];
-  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
-    cardOutputs.push(await renderWorkerPNG({
-      child, payload: { sources: healthySources, width, height, display: { layout: "cards" } },
-      workerURL, logs: () => logs, width, height, label: "synthetic regional cards",
-    }));
-  }
+  const runtime = { child, workerURL, logs: () => logs };
+  const healthySources = [syntheticRegion("dense-north", "uptime-kuma", 51), syntheticRegion("small-west", "atlassian-statuspage", 9)];
+  const cardOutputs = await renderCardViewports(runtime, healthySources);
+  await renderComparisonViewports(runtime, cardOutputs);
+  await renderStatusVariants(runtime, healthySources, cardOutputs[1]!);
 
-  const kumaPair: DashboardSource[] = structuredClone(healthySources).map((source) => ({ ...source, provider: "uptime-kuma" }));
-  const kumaPairOutput = await renderWorkerPNG({
-    child, payload: { sources: kumaPair, width: 1920, height: 1080, display: { layout: "cards" } },
-    workerURL, logs: () => logs, width: 1920, height: 1080, label: "synthetic Kuma 51/9 pair",
-  });
-  assert.notDeepEqual(kumaPairOutput, cardOutputs[0], "the real Worker raster accepts two Kuma regions with 51 and 9 services");
-
-  const comparisonNames = ["Search", "Public API", "Identity", "Billing", "Messaging", "Notifications"];
-  const comparisonSources = [
-    syntheticComparisonSource("west", "atlassian-statuspage", comparisonNames),
-    syntheticComparisonSource("north", "uptime-kuma", [...comparisonNames].reverse()),
-  ];
-  const componentID = (source: typeof comparisonSources[number], name: string) => source.components.find((component) => component.name === name)!.id;
-  const comparison = {
-    groups: [{ id: "synthetic-services", name: "Synthetic shared services", rows: comparisonNames.map((label) => ({
-      id: label.toLowerCase().replaceAll(" ", "-"), label,
-      component_ids: { west: componentID(comparisonSources[0], label), north: componentID(comparisonSources[1], label) },
-    })) }],
-  };
-  const comparisonOutputs: Buffer[] = [];
-  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
-    comparisonOutputs.push(await renderWorkerPNG({
-      child, payload: { sources: comparisonSources, width, height, display: { layout: "comparison", comparison } },
-      workerURL, logs: () => logs, width, height, label: "comparison",
-    }));
-  }
-  assert.notDeepEqual(comparisonOutputs[0], cardOutputs[0], "comparison layout is rasterized in the Worker renderer");
-  assert.notDeepEqual(comparisonOutputs[1], cardOutputs[1], "comparison layout stays rendered at 1280×720");
-  const statuspageComparisonSources = comparisonSources.map((source) => ({ ...source, provider: "atlassian-statuspage" as const }));
-  const statuspageComparisonOutput = await renderWorkerPNG({
-    child, payload: { sources: statuspageComparisonSources, width: 1920, height: 1080, display: { layout: "comparison", comparison } },
-    workerURL, logs: () => logs, width: 1920, height: 1080, label: "explicitly mapped Statuspage-to-Statuspage comparison",
-  });
-  assert.notDeepEqual(statuspageComparisonOutput, comparisonOutputs[0], "the real Worker raster renders an explicit Statuspage comparison");
-  const missingMapping = structuredClone(comparison);
-  Reflect.deleteProperty(missingMapping.groups[0].rows[0].component_ids, "north");
-  const missingMappingOutput = await renderWorkerPNG({
-    child, payload: { sources: comparisonSources, width: 1280, height: 720, display: { layout: "comparison", comparison: missingMapping } },
-    workerURL, logs: () => logs, width: 1280, height: 720, label: "explicitly unmapped synthetic service",
-  });
-  assert.notDeepEqual(missingMappingOutput, comparisonOutputs[1], "the real Worker image distinguishes a missing map entry");
-
-  const stateCases = [
-    { name: "degraded", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[0].components[0].status = "degraded"; sources[0].status = "degraded"; } },
-    { name: "down", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[1].components[0].status = "down"; sources[1].status = "down"; } },
-    { name: "unknown", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[1].components[0].status = "unknown"; sources[1].status = "unknown"; } },
-    { name: "stale", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[0].freshness = "stale"; sources[0].status = "stale"; for (const component of sources[0].components) component.status = "stale"; } },
-    { name: "unavailable", mutate: (sources: ReturnType<typeof syntheticRegion>[]) => { sources[1].freshness = "unavailable"; sources[1].status = "stale"; sources[1].error = "Synthetic source failure"; sources[1].components = []; } },
-  ];
-  for (const scenario of stateCases) {
-    const sources = structuredClone(healthySources);
-    scenario.mutate(sources);
-    const output = await renderWorkerPNG({
-      child, payload: { sources, width: 1280, height: 720, display: { layout: "cards" } },
-      workerURL, logs: () => logs, width: 1280, height: 720, label: `${scenario.name} synthetic status`,
-    });
-    assert.notDeepEqual(output, cardOutputs[1], `${scenario.name} status is visible in generated Worker output`);
-  }
-
-  const mixedHistory = structuredClone(healthySources);
-  const exceptionRegion = mixedHistory[0];
-  exceptionRegion.components.forEach((component, index) => {
-    component.status = index < 25 ? "down" : index < 40 ? "degraded" : index < 43 ? "unknown" : "operational";
-    if (index < 8) component.history = [
-      { at: "2026-01-01T11:00:00.000Z", status: component.status },
-      { at: "2026-01-01T07:00:00.000Z", status: index % 2 ? "operational" : component.status },
-    ];
-  });
-  exceptionRegion.status = "down";
-  const exceptionHistoryOutput = await renderWorkerPNG({
-    child, payload: { sources: mixedHistory, width: 1280, height: 720, display: { layout: "cards" } },
-    workerURL, logs: () => logs, width: 1280, height: 720, label: "many exceptions with mixed synthetic history",
-  });
-  assert.notDeepEqual(exceptionHistoryOutput, cardOutputs[1], "the Worker raster includes beyond-capacity exceptions and observed/no-data history");
+  const adapterScenarios = await buildKumaHistoryCaptureSources();
+  assertAdapterSourceScenarios(adapterScenarios);
+  for (const [width, height] of wallboardSizes) inspectHistoryLayout(dashboardSVG(adapterScenarios.populated, width, height), width, height);
+  const captures = await renderAdapterHistoryRasters(runtime, adapterScenarios);
+  assert.notDeepEqual(captures.warmup, captures.history[1], "the 1280×720 Worker image changes from sparse warmup to populated and stale history");
+  assert.notDeepEqual(captures.healthy, captures.history[0], "all-operational current status remains distinct from the mixed historical bucket strip");
+  assert.notDeepEqual(captures.unavailable, captures.history[1], "the Worker renders an unavailable feed separately from a stale feed");
+  assert.ok(captures.history.every((output) => output.length > 10_000), "all three history viewport rasters contain complete dashboard layouts");
+  assert.deepEqual(kumaHistoryStorageMeasurement(adapterScenarios.populated).map((measurement) => measurement.monitorCount), [51, 9]);
 });

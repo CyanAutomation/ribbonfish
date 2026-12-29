@@ -2,15 +2,18 @@ import { healthLabel, type DashboardSource, type Health } from "./model.ts";
 import {
   svgEventPanel,
   svgFreshnessBadge,
+  svgCompactIncidentBadge,
   svgGroupSummary,
   svgPanel,
   svgProviderIdentity,
   svgServiceRow,
   svgSourceNotice,
   svgStatusLabel,
+  svgHistoryAxis,
   svgText,
   truncateText,
   svgHealthOverflow,
+  type HistoryPipState,
   type SvgDashboardEvent,
 } from "./render-components.ts";
 import { dashboardColors as colors, healthOrder, sourceHealth } from "./render-health.ts";
@@ -18,7 +21,7 @@ import { dashboardColors as colors, healthOrder, sourceHealth } from "./render-h
 type ServiceDisplayRow =
   | { kind: "group"; name: string }
   | { kind: "empty"; name: string }
-  | { kind: "summary"; count: number; components: DashboardSource["components"]; history: Array<Health | null> }
+  | { kind: "summary"; count: number; components: DashboardSource["components"]; history: HistoryPipState[]; label?: string }
   | { kind: "service"; component: DashboardSource["components"][number] };
 
 type CardProps = {
@@ -81,16 +84,32 @@ function formatClock(value: string | null | undefined): string | undefined {
   return `${date.toISOString().slice(11, 16)} UTC`;
 }
 
+function formatUtcTimestamp(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return undefined;
+  return date.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+}
+
 function formatFetched(value: string): string | undefined {
   const time = formatClock(value);
   return time ? `Checked ${time}` : undefined;
 }
 
-function lastSuccessfulUpdate(source: DashboardSource): string | undefined {
+function lastSuccessfulTimestamp(source: DashboardSource): string | undefined {
   const timestamps = Object.values(source.cache ?? {}).map((metadata) => metadata?.contentFetchedAt)
     .filter((value): value is string => Boolean(value) && Number.isFinite(Date.parse(value)));
   if (!timestamps.length) return undefined;
-  return formatClock(timestamps.sort((a, b) => Date.parse(b) - Date.parse(a))[0]);
+  return timestamps.toSorted((a, b) => Date.parse(b) - Date.parse(a))[0];
+}
+
+function lastSuccessfulUpdate(source: DashboardSource): string | undefined {
+  return formatClock(lastSuccessfulTimestamp(source));
+}
+
+function lastSuccessfulCheck(source: DashboardSource): string {
+  const timestamp = formatUtcTimestamp(lastSuccessfulTimestamp(source));
+  return timestamp ? `Last successful check: ${timestamp}` : "Last successful check unknown";
 }
 
 function formatAge(sampledAt: string | null | undefined, fetchedAt: string): string | undefined {
@@ -102,6 +121,19 @@ function formatAge(sampledAt: string | null | undefined, fetchedAt: string): str
   if (hours && minutes) return `${hours}h ${minutes}m old`;
   if (hours) return `${hours}h old`;
   return `${minutes}m old`;
+}
+
+function formatDuration(startedAt: string | undefined, referenceAt: string): string | undefined {
+  if (!startedAt) return undefined;
+  const start = Date.parse(startedAt);
+  const end = Date.parse(referenceAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) return undefined;
+  const minutes = Math.round((end - start) / 60_000);
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  if (hours && remainder) return `${hours}h ${remainder}m`;
+  if (hours) return `${hours}h`;
+  return `${minutes}m`;
 }
 
 function freshnessColor(source: DashboardSource): string {
@@ -133,6 +165,20 @@ function serviceTally(source: DashboardSource): string {
   if (source.freshness === "stale") return `Stale · ${total} ${plural} unconfirmed`;
   if (!total) return "No service data";
   return confirmedServiceTally(source, services, total);
+}
+
+function compactServiceTally(source: DashboardSource): string {
+  const services = source.components.filter((component) => !component.isGroup);
+  const total = services.length;
+  if (source.disabled) return `Disabled · ${total} services`;
+  if (source.freshness === "unavailable") return `Feed unavailable · ${total} cached`;
+  if (source.freshness === "stale") {
+    const timestamp = formatUtcTimestamp(lastSuccessfulTimestamp(source));
+    return [`Stale · ${total} unconfirmed`, timestamp ? `last check ${timestamp}` : "last check unknown"].join(" · ");
+  }
+  const counts = statusCounts(services);
+  const labels: Array<[Health, string]> = [["down", "down"], ["degraded", "degraded"], ["maintenance", "maint"], ["pending", "pending"], ["unknown", "unknown"]];
+  return [`${counts.operational}/${total} operational`, ...labels.filter(([health]) => counts[health] > 0).map(([health, label]) => `${counts[health]} ${label}`)].join(" · ");
 }
 
 function confirmedServiceTally(source: DashboardSource, services: DashboardSource["components"], total: number): string {
@@ -193,23 +239,57 @@ function overflowLines(source: DashboardSource, hidden: DashboardSource["compone
   return [title, ...wrappedOverflowDetails(overflowStatusDetails(counts, source), width, scale)];
 }
 
-function recentGroupChecks(components: DashboardSource["components"], fetchedAt: string): Array<Health | null> {
-  const reference = Date.parse(fetchedAt);
-  if (!Number.isFinite(reference)) return [];
-  const buckets: Array<Health | null> = Array.from({ length: 12 }, () => null);
-  const rank = (health: Health) => ({ down: 0, degraded: 1, stale: 2, pending: 3, unknown: 4, maintenance: 5, operational: 6 })[health];
-  for (const component of components) for (const beat of component.history ?? []) {
-    const age = reference - Date.parse(beat.at);
-    if (!Number.isFinite(age) || age < 0 || age >= 24 * 60 * 60_000) continue;
-    const index = 11 - Math.floor(age / (2 * 60 * 60_000));
-    const existing = buckets[index];
-    if (!existing || rank(beat.status) < rank(existing)) buckets[index] = beat.status;
-  }
-  return buckets;
+const historyBucketMs = 2 * 60 * 60_000;
+const historyHealthRank: Record<Health, number> = {
+  down: 0, degraded: 1, maintenance: 2, pending: 3, unknown: 4, operational: 5, stale: 6,
+};
+
+function componentHasHistory(component: DashboardSource["components"][number]): boolean {
+  return Boolean(component.historyBuckets?.version === 1 && component.historyBuckets.buckets.length)
+    || Boolean(component.history?.length);
 }
 
-function recentServiceChecks(component: DashboardSource["components"][number], fetchedAt: string): Array<Health | null> | undefined {
-  if (!component.history?.length) return undefined;
+function savedHistoryStatuses(component: DashboardSource["components"][number], start: number): Health[] {
+  const buckets = component.historyBuckets?.version === 1 && component.historyBuckets.bucketMinutes === 120
+    ? component.historyBuckets.buckets
+    : [];
+  return buckets.filter((bucket) => bucket.start === start && bucket.status !== "stale").map((bucket) => bucket.status);
+}
+
+function legacyHistoryStatuses(component: DashboardSource["components"][number], start: number): Health[] {
+  return (component.history ?? []).filter((beat) => {
+    const timestamp = Date.parse(beat.at);
+    return Number.isFinite(timestamp) && Math.floor(timestamp / historyBucketMs) * historyBucketMs === start && beat.status !== "stale";
+  }).map((beat) => beat.status);
+}
+
+function recentComponentStatus(component: DashboardSource["components"][number], start: number): Health | undefined {
+  return [...savedHistoryStatuses(component, start), ...legacyHistoryStatuses(component, start)]
+    .toSorted((left, right) => historyHealthRank[left] - historyHealthRank[right])[0];
+}
+
+function recentGroupChecks(components: DashboardSource["components"], fetchedAt: string): HistoryPipState[] {
+  const reference = Date.parse(fetchedAt);
+  if (!Number.isFinite(reference)) return [];
+  const monitors = components.filter((component) => !component.isGroup);
+  const firstStart = Math.floor((reference - 24 * 60 * 60_000) / historyBucketMs) * historyBucketMs;
+  const lastStart = Math.floor(reference / historyBucketMs) * historyBucketMs;
+  const starts: number[] = [];
+  for (let start = firstStart; start <= lastStart; start += historyBucketMs) starts.push(start);
+  return starts.map((start) => {
+    let observedCount = 0;
+    let worst: Health | undefined;
+    for (const component of monitors) {
+      const status = recentComponentStatus(component, start);
+      if (!status) continue;
+      observedCount += 1;
+      if (!worst || historyHealthRank[status] < historyHealthRank[worst]) worst = status;
+    }
+    return { status: worst ?? null, observedCount, totalCount: monitors.length, start, edgeAt: reference };
+  });
+}
+
+function recentServiceChecks(component: DashboardSource["components"][number], fetchedAt: string): HistoryPipState[] | undefined {
   return recentGroupChecks([component], fetchedAt);
 }
 
@@ -238,29 +318,38 @@ function addGroupRows(
   } else if (issues.length) {
     issues.sort((a, b) => healthOrder(a.status) - healthOrder(b.status) || (a.componentOrder ?? 0) - (b.componentOrder ?? 0) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     for (const component of issues) rows.push({ kind: "service", component });
-    if (operationalCount || components.some((component) => component.history?.length)) {
-      rows.push({ kind: "summary", count: operationalCount, components: operationalComponents, history: recentGroupChecks(components, source.fetchedAt) });
+    if (operationalCount || components.some(componentHasHistory) || (source.provider === "uptime-kuma" && !showIndividualHistory)) {
+      rows.push({ kind: "summary", count: operationalCount, components: operationalComponents, history: recentGroupChecks(operationalComponents, source.fetchedAt) });
     }
-  } else if (source.provider === "uptime-kuma" && components.length <= 16 && components.some((component) => component.history?.length)) {
-    if (!showIndividualHistory) rows.push({ kind: "summary", count: 0, components: [], history: recentGroupChecks(components, source.fetchedAt) });
-    for (const component of components) rows.push({ kind: "service", component });
   } else if (source.provider === "uptime-kuma" && components.length <= 16) {
+    if (!showIndividualHistory) rows.push({ kind: "summary", count: 0, components: [], history: recentGroupChecks(components, source.fetchedAt) });
     for (const component of components) rows.push({ kind: "service", component });
   } else if (source.provider === "uptime-kuma") {
     const visible = components.slice(0, 16);
     for (const component of visible) rows.push({ kind: "service", component });
     const hidden = components.slice(visible.length);
-    rows.push({ kind: "summary", count: hidden.length, components: hidden, history: recentGroupChecks(components, source.fetchedAt) });
+    rows.push({ kind: "summary", count: hidden.length, components: hidden, history: recentGroupChecks(hidden, source.fetchedAt) });
   } else {
     rows.push({ kind: "summary", count: operationalCount, components: operationalComponents, history: recentGroupChecks(components, source.fetchedAt) });
   }
 }
 
+function compactKumaSummaryRows(source: DashboardSource): ServiceDisplayRow[] {
+  const services = source.components.filter((component) => !component.isGroup);
+  return [{ kind: "summary", count: services.length, components: services, label: "services", history: recentGroupChecks(services, source.fetchedAt) }];
+}
+
+function buildCardServiceRows(source: DashboardSource, showIndividualHistory: boolean, compact: boolean): ServiceDisplayRow[] {
+  return compact && source.provider === "uptime-kuma"
+    ? compactKumaSummaryRows(source)
+    : buildServiceRows(source, showIndividualHistory);
+}
+
 function buildServiceRows(source: DashboardSource, showIndividualHistory: boolean): ServiceDisplayRow[] {
+  const services = source.components.filter((component) => !component.isGroup);
   const parentGroups = (source.groups ?? source.components.filter((component) => component.isGroup)
     .map((component) => ({ id: component.id, name: component.name, order: component.groupOrder ?? component.componentOrder ?? 0 })))
     .sort((a, b) => a.order - b.order);
-  const services = source.components.filter((component) => !component.isGroup);
   const rows: ServiceDisplayRow[] = [];
   const seenServices = new Set<string>();
   const groupedParents = parentGroups.map((parent) => {
@@ -292,17 +381,23 @@ function buildServiceRows(source: DashboardSource, showIndividualHistory: boolea
 
 /** Whether a fresh Uptime Kuma source renders any strip that needs the shared history key. */
 export function sourceHasHistoryStrip(source: DashboardSource): boolean {
-  if (source.disabled || source.freshness !== "fresh" || source.provider !== "uptime-kuma") return false;
+  if (source.disabled || source.freshness === "unavailable" || source.provider !== "uptime-kuma") return false;
   const services = source.components.filter((component) => !component.isGroup);
-  return services.some((component) => component.history?.length)
+  return source.freshness === "fresh" ? services.length > 0 : services.some(componentHasHistory)
     || buildServiceRows(source, false).some((row) => row.kind === "summary" && row.history.length > 0);
 }
 
 function buildCardEvents(source: DashboardSource): SvgDashboardEvent[] {
+  if (source.disabled || source.freshness !== "fresh") return [];
   return [
     ...source.incidents.map((item) => ({ kind: "Incident" as const, name: item.name, status: item.status, impact: item.impact,
-      color: item.impact === "critical" || item.impact === "major" ? colors.down : colors.degraded, updatedAt: item.updatedAt })),
+      color: item.impact === "critical" || item.impact === "major" ? colors.down : colors.degraded, updatedAt: item.updatedAt, referenceAt: source.fetchedAt })),
   ];
+}
+
+function showIndividualKumaHistory(source: DashboardSource, services: DashboardSource["components"], compact: boolean, width: number, scale: number): boolean {
+  if (compact || source.provider !== "uptime-kuma" || width < scale * 720) return false;
+  return source.freshness === "fresh" || services.some(componentHasHistory);
 }
 
 function visibleRows(rows: ServiceDisplayRow[], maxLines: number): ServiceDisplayRow[] {
@@ -321,15 +416,15 @@ function hiddenComponents(services: DashboardSource["components"], rows: Service
 }
 
 function cardContentOffset(source: DashboardSource, width: number, scale: number, compact: boolean): number {
-  if (compact) return 60;
+  if (compact) return 76;
   if (source.freshness === "unavailable") return lastSuccessfulUpdate(source) ? 230 : 210;
-  if (source.freshness === "stale") return 196;
+  if (source.freshness === "stale") return 234;
   return width < scale * 520 ? 140 : 120;
 }
 
 function rowsAtCardSpace(input: CardRowsFitInput, availableContentHeight: number, rowSpace: number): Omit<CardRowsFit, "contentOffset"> & { nextRowSpace: number } {
   const { source, width, scale, pad, services, serviceRows } = input;
-  const lineHeight = Math.min(scale * (input.compact ? 30 : 78), Math.max(scale * (input.compact ? 18 : 20), rowSpace / Math.max(1, serviceRows.length)));
+  const lineHeight = Math.min(scale * (input.compact ? 48 : 78), Math.max(scale * (input.compact ? 24 : 20), rowSpace / Math.max(1, serviceRows.length)));
   const rows = visibleRows(serviceRows, Math.floor(rowSpace / lineHeight));
   const hidden = hiddenComponents(services, rows);
   const hiddenGroups = Math.max(0, serviceRows.filter((row) => row.kind === "group").length - rows.filter((row) => row.kind === "group").length);
@@ -363,22 +458,21 @@ function buildCardLayout(props: CardProps): CardLayout {
   const left = x + pad;
   const services = source.components.filter((component) => !component.isGroup);
   const hasParentGroups = Boolean(source.groups?.length || source.components.some((component) => component.isGroup));
-  const showIndividualHistory = source.provider === "uptime-kuma" && source.freshness === "fresh" && width >= scale * 720;
-  const serviceRows = buildServiceRows(source, showIndividualHistory);
+  const showIndividualHistory = showIndividualKumaHistory(source, services, compact, width, scale);
+  const serviceRows = buildCardServiceRows(source, showIndividualHistory, compact);
   const events = buildCardEvents(source);
   const visibleEvents = events.slice(0, 3);
-  const eventAreaHeight = visibleEvents.length ? s(18 + visibleEvents.length * 54) : 0;
+  const eventAreaHeight = visibleEvents.length && !compact ? s(18 + visibleEvents.length * 54) : 0;
   const hasDetails = serviceRows.some((row) => row.kind === "service" || row.kind === "empty" || row.kind === "summary");
   const fit = fitCardRows({ source, width, height, scale, pad, compact, services, serviceRows, eventAreaHeight, hasDetails });
   const contentY = y + s(fit.contentOffset) + s(8);
-  const sourceStatusLabel = serviceTally(source);
-  const statusTextWidth = sourceStatusLabel.length * (compact ? Math.max(7.5, s(7.5)) : Math.max(7.5, s(8.5)));
+  const sourceStatusLabel = compact ? compactServiceTally(source) : serviceTally(source);
   const statusDotRadius = Math.max(4, s(7));
   const statusGap = Math.max(6, s(6));
-  const statusTextX = compact ? x + width - pad - statusTextWidth : left + statusDotRadius + statusGap;
-  const statusDotX = compact ? statusTextX - statusDotRadius - statusGap : left + statusDotRadius;
+  const statusTextX = left + statusDotRadius + statusGap;
+  const statusDotX = left + statusDotRadius;
   const titleMaxChars = compact
-    ? Math.max(8, Math.floor((statusDotX - left - s(14)) / s(10)))
+    ? Math.max(8, Math.floor((width - pad * 2 - (visibleEvents.length ? s(176) : 0)) / (Math.max(12, s(17)) * 0.58)))
     : Math.max(8, Math.floor((width - pad * 2 - s(16)) / s(17)));
   const rowTextScale = compact ? scale : Math.max(scale, Math.min(s(1.35), fit.lineHeight / s(46)));
   return { ...props, health, compact, pad, left, services, hasParentGroups, serviceRows, events, visibleEvents,
@@ -388,33 +482,42 @@ function buildCardLayout(props: CardProps): CardLayout {
 }
 
 function renderFullCardHeader(layout: CardLayout): string {
-  const { source, x, y, width, scale, pad, left, health, statusDotX, statusTextX } = layout;
-  const s = (n: number) => n * scale;
-  const sourceProvider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
-  const sourceIdentity = source.hostname ?? "Public status page";
-  const freshnessText = freshnessLabel(source);
-  const freshnessTextWidth = freshnessText.length * Math.max(s(9), 7.5);
-  const freshnessX = x + width - pad - freshnessTextWidth - s(12);
-  const identityLimit = Math.floor((freshnessX - left - s(16)) / s(8.5));
-  const stacked = identityLimit < 16;
-  const identityMax = stacked ? Math.floor((width - pad * 2) / s(8.5)) : identityLimit;
-  const freshnessY = y + s(stacked ? 92 : 70);
-  const statusY = y + s(stacked ? 116 : 96);
-  const statusDotY = y + s(stacked ? 110 : 90);
-  let svg = svgProviderIdentity(left, y + s(70), scale, sourceProvider, truncateText(sourceIdentity, Math.max(8, identityMax - sourceProvider.length - 3)));
-  svg += svgFreshnessBadge(stacked ? left : freshnessX, freshnessY, scale, freshnessText, freshnessColor(source));
-  svg += svgStatusLabel({ dotX: statusDotX, dotY: statusDotY, radius: Math.max(4, s(7)), gap: Math.max(6, s(6)), y: statusY,
-    color: colors[health], fontSize: Math.max(13, s(16)), label: layout.sourceStatusLabel });
+  const { source, y, scale, left, health, statusDotX } = layout;
+  const metrics = fullCardHeaderMetrics(layout);
+  let svg = svgProviderIdentity(left, y + scale * 70, scale, metrics.provider, truncateText(metrics.identity, Math.max(8, metrics.identityMax - metrics.provider.length - 3)));
+  if (source.provider === "uptime-kuma" && source.freshness !== "fresh") return svg;
+  svg += svgFreshnessBadge(metrics.stacked ? left : metrics.freshnessX, metrics.freshnessY, scale, metrics.freshnessText, freshnessColor(source));
+  svg += svgStatusLabel({ dotX: statusDotX, dotY: metrics.statusDotY, radius: Math.max(4, scale * 7), gap: Math.max(6, scale * 6), y: metrics.statusY,
+    color: colors[health], fontSize: Math.max(13, scale * 16), label: layout.sourceStatusLabel, state: health });
   return svg;
 }
 
+function fullCardHeaderMetrics(layout: CardLayout) {
+  const { source, x, y, width, scale, pad, left } = layout;
+  const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
+  const identity = source.hostname ?? "Public status page";
+  const freshnessText = freshnessLabel(source);
+  const freshnessTextWidth = freshnessText.length * Math.max(scale * 9, 7.5);
+  const freshnessX = x + width - pad - freshnessTextWidth - scale * 12;
+  const identityLimit = Math.floor((freshnessX - left - scale * 16) / (scale * 8.5));
+  const stacked = identityLimit < 16;
+  const identityMax = stacked ? Math.floor((width - pad * 2) / (scale * 8.5)) : identityLimit;
+  const freshnessY = y + scale * (stacked ? 92 : 70);
+  const statusY = y + scale * (stacked ? 116 : 96);
+  const statusDotY = y + scale * (stacked ? 110 : 90);
+  return { provider, identity, identityMax, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY };
+}
+
 function renderCardHeader(layout: CardLayout): string {
-  const { source, x, y, width, scale, left, health, compact, titleMaxChars, statusDotX, statusTextX } = layout;
+  const { source, x, y, width, scale, pad, left, health, compact, titleMaxChars, statusDotX, statusTextX } = layout;
   const s = (n: number) => n * scale;
-  let svg = `<text x="${left}" y="${y + s(compact ? 25 : 42)}" fill="#f5f8fc" font-size="${s(compact ? 17 : 32)}" font-weight="700">${svgText(truncateText(source.displayName, titleMaxChars))}</text>`;
+  let svg = `<text x="${left}" y="${y + (compact ? Math.max(s(25), 16) : s(42))}" fill="#f5f8fc" font-size="${compact ? Math.max(12, s(17)) : s(32)}" font-weight="700">${svgText(truncateText(source.displayName, titleMaxChars))}</text>`;
   if (compact) {
-    svg += svgStatusLabel({ dotX: statusDotX, dotY: y + s(20), radius: Math.max(4, s(7)), gap: Math.max(6, s(6)),
-      y: y + s(26), color: colors[health], fontSize: Math.max(12, s(13)), label: layout.sourceStatusLabel });
+    const titleBaseline = y + Math.max(s(25), 16);
+    if (layout.visibleEvents[0]) svg += svgCompactIncidentBadge({ x: x + width - pad - s(176), y: titleBaseline, width: s(176), scale,
+      event: layout.visibleEvents[0] });
+    svg += svgStatusLabel({ dotX: statusDotX, dotY: y + Math.max(s(37), 25), radius: Math.max(4, s(7)), gap: Math.max(6, s(6)),
+      y: y + Math.max(s(43), 29), color: colors[health], fontSize: Math.max(11, s(13)), label: layout.sourceStatusLabel, state: health });
     return svg;
   }
   return svg + renderFullCardHeader(layout);
@@ -424,7 +527,10 @@ function renderServiceDisplayRow(row: ServiceDisplayRow, layout: CardLayout, row
   if (row.kind === "group") {
     const { left, width, scale, compact, rowTextScale } = layout;
     const s = (n: number) => n * scale;
-    return `<text x="${left}" y="${rowY}" fill="#c1d1e2" font-size="${rowTextScale * (compact ? 12 : 15)}" font-weight="700">${svgText(truncateText(row.name, Math.floor(width / (rowTextScale * 10))))}</text>`;
+    const historyRight = layout.x + width - layout.pad;
+    const historyX = historyRight - s(160);
+    const groupWidth = layout.showIndividualHistory ? historyX - left - s(12) : width;
+    return `<text x="${left}" y="${rowY}" fill="#c1d1e2" font-size="${rowTextScale * (compact ? 12 : 15)}" font-weight="700">${svgText(truncateText(row.name, Math.floor(groupWidth / (rowTextScale * 10))))}</text>`;
   }
   if (row.kind === "empty") {
     const { left, scale, compact, rowTextScale } = layout;
@@ -432,10 +538,14 @@ function renderServiceDisplayRow(row: ServiceDisplayRow, layout: CardLayout, row
     return `<text x="${left + s(16)}" y="${rowY}" fill="#aab8ca" font-size="${rowTextScale * (compact ? 11 : 14)}">No services reported</text>`;
   }
   if (row.kind === "summary") {
-    const { x, width, scale, pad, left, rowTextScale } = layout;
+    const { x, width, scale, pad, left, rowTextScale, showIndividualHistory } = layout;
     const s = (n: number) => n * scale;
+    const right = x + width - pad;
+    const historyWidth = s(160);
+    const historyX = right - historyWidth;
     return svgGroupSummary({ x: left + s(16), y: rowY, right: x + width - pad, scale, textScale: rowTextScale,
-      rowHeight: layout.lineHeight, label: "more operational", count: row.count, history: row.history });
+      rowHeight: layout.lineHeight, label: row.label ?? "more operational", count: row.count, history: row.history,
+      showAxis: false, ...(showIndividualHistory ? { historyWidth, historyX } : {}) });
   }
 
   return renderServiceComponentRow(row.component, layout, rowY);
@@ -444,41 +554,77 @@ function renderServiceDisplayRow(row: ServiceDisplayRow, layout: CardLayout, row
 function renderServiceComponentRow(component: DashboardSource["components"][number], layout: CardLayout, rowY: number): string {
   const { source, x, width, scale, pad, left, compact } = layout;
   const { name } = component;
-  const { displayStatus, color, statusMeta } = serviceStatusPresentation(component, source, layout);
+  const presentation = serviceStatusPresentation(component, source);
   const history = layout.showIndividualHistory
     ? recentServiceChecks(component, source.fetchedAt)
     : undefined;
-  return svgServiceRow({ x: left, y: rowY, right: x + width - pad, scale, textScale: layout.rowTextScale, name, status: displayStatus, color, statusMeta, compact, showStatus: true, history });
+  return svgServiceRow({ x: left, y: rowY, right: x + width - pad, scale, textScale: layout.rowTextScale, name,
+    status: presentation.status, color: presentation.color, statusMeta: presentation.statusMeta,
+    glyphState: presentation.glyphState, staleOverlay: presentation.staleOverlay, ariaLabel: presentation.ariaLabel,
+    compact, showStatus: source.provider !== "uptime-kuma", history });
 }
 
-function serviceStatusPresentation(
-  component: DashboardSource["components"][number],
-  source: DashboardSource,
-  layout: CardLayout,
-) {
+function serviceStatusPresentation(component: DashboardSource["components"][number], source: DashboardSource) {
   const context = serviceStatusContext(component, source);
-  const conciseUnconfirmed = (context.staleReading || context.unconfirmed) && layout.width < layout.scale * 520;
-  const statusText = healthLabel[component.status as Health] ?? healthLabel.unknown;
-  const conciseAge = compactServiceAge(context.sampledAge);
-  const color = context.unconfirmed ? colors.unknown : colors[component.status as Health] ?? colors.unknown;
+  const state = serviceRowHealth(component, context);
+  const stateLabel = healthLabel[state] ?? healthLabel.unknown;
+  const unconfirmed = context.staleReading || context.unconfirmed;
+  const sampledAge = source.freshness === "fresh" ? compactServiceAge(context.sampledAge) : undefined;
+  const statusMeta = serviceRowStatusMeta(component, state, unconfirmed, sampledAge, source.fetchedAt);
+  const freshness = serviceRowFreshness(source, unconfirmed);
   return {
-    displayStatus: serviceDisplayStatus({
-      conciseUnconfirmed,
-      lastKnownLabel: context.lastKnownLabel,
-      conciseAge,
-      staleReading: context.staleReading,
-      unconfirmed: context.unconfirmed,
-      statusText,
-    }),
-    color,
-    statusMeta: serviceStatusMeta(component, context, conciseUnconfirmed),
+    status: stateLabel,
+    color: unconfirmed ? colors.stale : colors[state] ?? colors.unknown,
+    statusMeta,
+    glyphState: state,
+    staleOverlay: freshness.overlay,
+    ariaLabel: serviceStatusAriaLabel(component, context, stateLabel, unconfirmed, freshness.label, sampledAge, statusMeta),
   };
+}
+
+function serviceStatusAriaLabel(
+  component: DashboardSource["components"][number],
+  context: ServiceStatusContext,
+  stateLabel: string,
+  unconfirmed: boolean,
+  freshnessLabel: string,
+  sampledAge: string | undefined,
+  statusMeta: string | undefined,
+): string {
+  const statusStartedAt = statusMeta && !unconfirmed ? formatUtcTimestamp(component.statusChangedAt) : undefined;
+  return [
+    `${component.name}: ${serviceRowLastKnown(context, stateLabel, unconfirmed)}`,
+    freshnessLabel,
+    sampledAge ? `sample ${sampledAge} old` : undefined,
+    statusMeta ? `${statusMeta}${statusStartedAt ? `, since ${statusStartedAt}` : ""}` : undefined,
+  ].filter(Boolean).join("; ");
+}
+
+function serviceRowHealth(component: DashboardSource["components"][number], context: ServiceStatusContext): Health {
+  return context.lastKnownStatus ?? (context.staleReading ? "unknown" : component.status);
+}
+
+function serviceRowStatusMeta(component: DashboardSource["components"][number], state: Health, unconfirmed: boolean, sampledAge: string | undefined, referenceAt: string): string | undefined {
+  if (unconfirmed) return sampledAge;
+  const duration = formatDuration(component.statusChangedAt, referenceAt);
+  return duration && ["down", "degraded", "maintenance"].includes(state) ? duration : undefined;
+}
+
+function serviceRowFreshness(source: DashboardSource, unconfirmed: boolean): { overlay: "stale" | "unavailable" | undefined; label: string } {
+  if (source.freshness === "unavailable") return { overlay: "unavailable", label: "feed unavailable and unconfirmed" };
+  if (unconfirmed) return { overlay: "stale", label: "source data stale and unconfirmed" };
+  return { overlay: undefined, label: "current" };
+}
+
+function serviceRowLastKnown(context: ServiceStatusContext, stateLabel: string, unconfirmed: boolean): string {
+  if (context.lastKnownStatus) return `last known ${stateLabel}`;
+  return unconfirmed ? "no verified last-known state" : stateLabel;
 }
 
 type ServiceStatusContext = {
   staleReading: boolean;
   unconfirmed: boolean;
-  lastKnownLabel: string | undefined;
+  lastKnownStatus: Health | undefined;
   sampledAge: string | undefined;
 };
 
@@ -489,39 +635,9 @@ function serviceStatusContext(
   const { status } = component;
   const unconfirmed = source.freshness !== "fresh" && status !== "stale";
   const staleReading = status === "stale";
-  const lastKnown = lastKnownServiceStatus(component, staleReading || unconfirmed, unconfirmed);
-  const lastKnownLabel = lastKnown ? healthLabel[lastKnown] ?? healthLabel.unknown : undefined;
+  const lastKnownStatus = lastKnownServiceStatus(component, staleReading || unconfirmed, unconfirmed);
   const sampledAge = staleReading || unconfirmed ? formatAge(component.sampledAt, source.fetchedAt) : undefined;
-  return { staleReading, unconfirmed, lastKnownLabel, sampledAge };
-}
-
-function serviceStatusMeta(
-  component: DashboardSource["components"][number],
-  context: ServiceStatusContext,
-  conciseUnconfirmed: boolean,
-): string | undefined {
-  if (conciseUnconfirmed) return undefined;
-  const changedTime = formatClock(component.statusChangedAt);
-  const sampledTime = formatClock(component.sampledAt);
-  const stateChangeTime = changedTime && ["down", "degraded", "maintenance"].includes(component.status)
-    ? changedTime
-    : undefined;
-  const label = serviceTimelineLabel(component.status, context, sampledTime, stateChangeTime);
-  return [label, context.sampledAge].filter(Boolean).join(" · ") || undefined;
-}
-
-function serviceTimelineLabel(
-  status: string,
-  context: ServiceStatusContext,
-  sampledTime: string | undefined,
-  stateChangeTime: string | undefined,
-): string | undefined {
-  if ((context.staleReading || context.unconfirmed) && sampledTime) {
-    return context.lastKnownLabel ? sampledTime : `Last check ${sampledTime}`;
-  }
-  if (stateChangeTime) return `Since ${stateChangeTime}`;
-  if (status !== "operational" && sampledTime) return `Checked ${sampledTime}`;
-  return undefined;
+  return { staleReading, unconfirmed, lastKnownStatus, sampledAge };
 }
 
 function compactServiceAge(sampledAge: string | undefined): string | undefined {
@@ -536,47 +652,51 @@ function lastKnownServiceStatus(
   if (!shouldFindStatus) return undefined;
   const fromHistory = (component.history ?? []).toSorted((a, b) => Date.parse(b.at) - Date.parse(a.at))
     .find((beat) => beat.status !== "stale")?.status;
-  return fromHistory ?? (unconfirmed ? component.status as Health : undefined);
-}
-
-function serviceDisplayStatus({ conciseUnconfirmed, lastKnownLabel, conciseAge, staleReading, unconfirmed, statusText }: {
-  conciseUnconfirmed: boolean;
-  lastKnownLabel: string | undefined;
-  conciseAge: string | undefined;
-  staleReading: boolean;
-  unconfirmed: boolean;
-  statusText: string;
-}) {
-  if (conciseUnconfirmed) {
-    if (lastKnownLabel) return `Last: ${lastKnownLabel} · ${conciseAge ?? "stale"}`;
-    const label = staleReading ? "Stale" : "Unconfirmed";
-    return `${label} · ${conciseAge ?? ""}`.trim();
-  }
-  if (lastKnownLabel) return `Last known: ${lastKnownLabel}`;
-  if (staleReading) return "Stale";
-  if (unconfirmed) return "Unconfirmed";
-  return statusText;
+  return component.lastObservedStatus && component.lastObservedStatus !== "stale"
+    ? component.lastObservedStatus
+    : fromHistory ?? (unconfirmed ? component.status as Health : undefined);
 }
 
 function renderCardRows(layout: CardLayout): string {
-  return layout.visibleRows.map((row, index) => renderServiceDisplayRow(row, layout, layout.contentY + index * layout.lineHeight)).join("");
+  const rows = layout.visibleRows.map((row, index) => renderServiceDisplayRow(row, layout, layout.contentY + index * layout.lineHeight)).join("");
+  if (!layout.showIndividualHistory) return rows;
+  const right = layout.x + layout.width - layout.pad;
+  const historyWidth = layout.scale * 160;
+  const axisY = layout.visibleRows[0]?.kind === "group" ? layout.contentY : layout.contentY - layout.scale * 23;
+  const axis = svgHistoryAxis({ x: right - historyWidth, y: axisY, width: historyWidth,
+    scale: layout.scale, referenceAt: layout.source.fetchedAt });
+  return `${axis}${rows}`;
 }
 
 function renderContextMessage(layout: CardLayout): string {
   const { source, left, contentY, scale, services, hasParentGroups } = layout;
+  if (layout.compact) return "";
   if (source.disabled) return `<text x="${left}" y="${contentY}" fill="#aab8ca" font-size="${scale * 17}">Source is disabled and not polled</text>`;
-  if (source.freshness === "unavailable") {
-    const lastSuccessful = lastSuccessfulUpdate(source);
-    const details = [source.error, "Service status cannot be confirmed", lastSuccessful ? `Last successful feed data ${lastSuccessful}` : undefined].filter(Boolean).join(" · ");
-    return svgSourceNotice({ x: left, y: layout.y + scale * 124, width: layout.width - layout.pad * 2, scale,
-      title: "Monitoring feed unavailable", detail: details, color: colors.stale, unavailable: true });
-  }
-  if (source.freshness === "stale") {
-    return svgSourceNotice({ x: left, y: layout.y + scale * 124, width: layout.width - layout.pad * 2, scale,
-      title: "Service data is stale; health unconfirmed", detail: source.error ?? "", color: colors.stale });
-  }
+  const sourceNotice = renderFreshnessContextNotice(layout);
+  if (sourceNotice) return sourceNotice;
   if (!services.length && !source.error && !hasParentGroups) return `<text x="${left}" y="${contentY}" fill="#aab8ca" font-size="${scale * 17}">No component data available</text>`;
   return "";
+}
+
+function renderFreshnessContextNotice(layout: CardLayout): string | undefined {
+  if (layout.source.freshness === "unavailable") return renderUnavailableSourceNotice(layout);
+  if (layout.source.freshness === "stale") return renderStaleSourceNotice(layout);
+  return undefined;
+}
+
+function renderUnavailableSourceNotice(layout: CardLayout): string {
+  const lastSuccessful = lastSuccessfulUpdate(layout.source);
+  const details = [layout.sourceStatusLabel, layout.source.error, "Service status cannot be confirmed", lastSuccessful ? `Last successful feed data ${lastSuccessful}` : undefined]
+    .filter((detail): detail is string => typeof detail === "string");
+  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
+    title: "Monitoring feed unavailable", detail: details, color: colors.stale, unavailable: true });
+}
+
+function renderStaleSourceNotice(layout: CardLayout): string {
+  const details = [layout.sourceStatusLabel, lastSuccessfulCheck(layout.source), layout.source.error]
+    .filter((detail): detail is string => typeof detail === "string");
+  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 84, width: layout.width - layout.pad * 2, scale: layout.scale,
+    title: "Service data is stale; health unconfirmed", detail: details, color: colors.stale });
 }
 
 function renderCardOverflow(layout: CardLayout): string {

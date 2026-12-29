@@ -141,12 +141,12 @@ without a `layout` field are interpreted as cards, so no migration is needed.
 ## Providers and status rules
 
 Uptime Kuma reads the public status page configuration and heartbeat JSON. It
-keeps public group and monitor order, maps documented status codes, chooses the
-latest valid heartbeat, and reports `ping` only when it is a valid non-negative
-measurement. Missing histories are `Unknown`. Heartbeats older than 15 minutes
-are marked stale. Statuspage reads the public summary endpoint, retains parent
-group relationships, and excludes group components from leaf service health
-aggregation.
+keeps public group and monitor order, maps documented status codes and cached
+normalized health values, chooses the latest valid heartbeat, and reports
+`ping` only when it is a valid non-negative measurement. Heartbeats older than
+15 minutes are marked stale. Statuspage reads the public summary endpoint,
+retains parent group relationships, and excludes group components from leaf
+service health aggregation.
 
 Both adapters persist independent endpoint metadata and send `If-None-Match`
 and/or `If-Modified-Since` on later polls when the prior response supplied those
@@ -166,6 +166,47 @@ explicit freshness lifetime. Data older than 15 minutes is marked stale. A
 source host or Kuma slug change invalidates its prior cache. Missing
 validators cause a normal fetch. An unsolicited 304 or a response without
 usable cached content is an unavailable source, never a healthy one.
+
+### Bounded Uptime Kuma history
+
+The adapter keeps current status, latency, transition time, and history as
+separate values. It reduces actual heartbeat observations to versioned,
+UTC-aligned two-hour buckets and stores the worst observed state in each bucket
+in this order: down, degraded, maintenance, pending, unknown, operational. An
+empty bucket means no observation; an observed `Unknown` remains a filled,
+distinct state. The reducer does not fill gaps from current status or aggregate
+uptime. New records are ordered and deduplicated by timestamp before reduction;
+overlapping polls merge idempotently into existing buckets. Malformed and
+future records are ignored, and bucket expiry runs even when a poll returns 304
+or a monitor has no new data. A missing monitor keeps only its previously
+verified summary.
+
+The display uses 13 UTC buckets. The first bucket is aligned to UTC and can
+begin up to two hours before the rolling 24-hour cutoff; the current bucket is
+partial. Wide source strips show the UTC source-check time beside the axis,
+while the shared key labels the direction as oldest to latest check. Accessible
+strip labels include the exact UTC range and edge semantics. This is not an
+exact rolling 24-hour sample window. Group strips use only observed monitor
+data, retain each bucket's worst observed state, and show both how many windows
+have observations and how many monitors were observed in those windows. A
+partially observed group window is marked partial and cannot imply all monitors
+were up.
+
+Each Kuma heartbeat response remains capped at 1,000,000 bytes and 8,000
+records; normalized configuration remains capped at 500 monitors. No raw
+heartbeat history is written back to the API status JSON. At the 500-monitor
+cap, a synthetic full 13-bucket component snapshot contains 6,500 bucket
+summaries and serializes to 415,175 UTF-8 bytes. The generated 51-monitor and
+9-monitor fixtures use 42,993 and 8,271 component JSON bytes respectively.
+Each normal poll reduces at most 8,000 new heartbeat records plus 6,500 prior
+summaries at the configured monitor cap. The one-time backward-compatibility
+read can also reduce up to 8,000 old normalized observations; that raw history
+is dropped after conversion. The existing 2,000-component dashboard limit
+bounds the number of status rows and summaries the Worker renders. The
+versioned summaries fit the existing status JSON; no D1 schema migration is
+required. When reading older cached JSON, verified legacy observation values
+are preserved where possible; old corrupted `Unknown` values stay `Unknown`,
+and discarded history cannot be reconstructed.
 
 When a dashboard captures every minute, a source configured for five-minute
 polling is assigned a stable minute slot based on its source key. The five
@@ -245,9 +286,10 @@ unavailable sources with unknown totals.
 Unavailable sources show a reusable notice with the feed error, the last
 successful cached-data time when available, and an explanation that service
 health cannot be confirmed; feed failures use the stale-data accent,
-while red remains reserved for confirmed service outages. Stale readings show
-their sample time and age. Narrow source cards put the freshness label on its
-own line so it does not crowd the source hostname. The complete status key
+while red remains reserved for confirmed service outages. Stale service rows
+show a compact age beside the last-known state glyph; accessible row labels
+include the full sample age. Narrow source cards put the freshness label on
+its own line so it does not crowd the source hostname. The complete status key
 remains available at lower visual weight. Statuspage
 groups list affected components first and show healthy component names when
 the card has room; overflow is calculated from rows that actually fit. Healthy
@@ -257,15 +299,27 @@ and mark healthy overflow as `N more operational`. If omitted rows contain
 exceptions, the overflow shows the exact hidden count and status breakdown. A
 stale or unavailable source labels hidden rows as unconfirmed. These summaries
 never fold exceptions into healthy overflow. Kuma rows do not include response
-times. Rows for down, degraded, or
-maintenance states show their last transition time when heartbeat history
-contains one. Pending, unknown, and stale rows show their latest sample time.
-Group summaries can show a 24-hour check strip from available Kuma heartbeats.
-The key distinguishes observed unknown status from a no-data window, and the
-text summary counts observed and missing windows when the card has room; the
-strip does not claim an uptime percentage. Wide, fresh Kuma cards also show a 24-hour strip on each
-monitor row when that monitor has heartbeat history; narrower cards keep the
-group summary to preserve room for service names and status text. Service rows
+times. Rows for down, degraded, or maintenance states show a compact
+`since HH:mm` cue when heartbeat history contains a transition time. Other
+states rely on the shared glyph key, while stale rows show a compact age.
+Group summaries show 13 UTC-aligned history slots from available Kuma
+heartbeats. Wide, non-compact Kuma cards show a full timeline on each monitor
+row; compact cards use a labelled group strip with observed-window coverage.
+The shared shape-led key distinguishes operational, degraded, down,
+maintenance, pending, observed unknown, stale, unavailable, no data, and
+partial data. Hollow rectangles mark no observations and outlined, filled
+markers distinguish an observed unknown state. Color and shape both convey
+status. Wide source strips label their UTC check time; the shared key gives
+the oldest-to-latest direction and bucket size without repeating the axis on
+each row. Compact cards use the key's concise axis label. Incident panels use
+the same glyph family and concise elapsed age. A stale monitor in a fresh
+source shows its sample age; when the whole source is stale, rows omit repeated
+ages and one source-level notice gives the full UTC time of the last successful
+check, or says that it is unknown. Compact stale cards keep this timestamp in
+the source status line. Non-fresh cards also suppress cached incidents as
+active work, and accessible row labels preserve last-known health separately
+from freshness. The strip does not claim
+an uptime percentage. Service rows
 prioritize exceptions, then use configured component order; ties without a
 provider order use service name and component ID for deterministic display.
 Groups also prioritize the most severe current service state, then use
@@ -275,9 +329,10 @@ components in
 `src/api-dashboard/render-components.ts` provide escaped status dots, badges,
 panels, service rows, group summaries, event panels, a named status key,
 check-history strips, source-freshness notices, and exception-overflow
-summaries. The status key names each health color. History strips show their
-24-hour-to-now direction; a pale circle means no observation and an `Unknown`
-square means an observed check whose state could not be confirmed.
+summaries. Their glyph geometry stays visible at 1080p, 720p and compact
+640×360 captures, while long source names and status labels have measured
+reserved columns. No-data rectangles are hollow, observed unknown markers are
+filled and outlined, and partial group markers have a diagonal slash.
 Incidents have a dedicated high-contrast area on each source card. Fresh
 scheduled maintenance is de-duplicated across sources into a shared agenda
 below the source cards. Its cards show status, countdown, start and end times,
@@ -295,6 +350,22 @@ missing and unmapped services, long labels, provider-order changes, and both
 layout types. Comparison fixtures include 1920 by 1080, 1280 by 720, 1600 by
 1200, 640 by 480, 640 by 360, and 3840 by 2160. All example service names and
 hostnames are synthetic.
+
+`npm run render:kuma-history-samples` drives synthetic Kuma configuration and
+overlapping heartbeat polls through the adapter, then renders the resulting
+sources through the local Worker capture endpoint. The populated pair has 51
+and 9 monitors with observed gaps, mixed states and one stale feed. The suite
+also captures an all-operational 51/9 pair with its mixed historical buckets,
+and an unavailable feed beside a retained 51-monitor region.
+
+| Kuma history sample | Image |
+| --- | --- |
+| Sparse initial warmup at 720p | [`kuma-history-sparse-warmup-1280x720.png`](../examples/api-dashboard/visual-samples/kuma-history-sparse-warmup-1280x720.png) |
+| Healthy 51/9 history and active incident glyphs at 1080p | [`kuma-history-healthy-51-9-1920x1080.png`](../examples/api-dashboard/visual-samples/kuma-history-healthy-51-9-1920x1080.png) |
+| Populated 51/9 at 1080p | [`kuma-history-populated-51-9-1920x1080.png`](../examples/api-dashboard/visual-samples/kuma-history-populated-51-9-1920x1080.png) |
+| Populated 51/9 at 720p | [`kuma-history-populated-51-9-1280x720.png`](../examples/api-dashboard/visual-samples/kuma-history-populated-51-9-1280x720.png) |
+| Populated 51/9 at compact 360p | [`kuma-history-populated-51-9-640x360.png`](../examples/api-dashboard/visual-samples/kuma-history-populated-51-9-640x360.png) |
+| Unavailable feed beside retained 51-monitor region at 720p | [`kuma-history-unavailable-51-9-1280x720.png`](../examples/api-dashboard/visual-samples/kuma-history-unavailable-51-9-1280x720.png) |
 
 `npm test` also runs a `wrangler dev --local` integration test against
 Wrangler’s Cloudflare Workers runtime. It initializes the bundled Wasm module
