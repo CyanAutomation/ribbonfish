@@ -84,16 +84,32 @@ function formatClock(value: string | null | undefined): string | undefined {
   return `${date.toISOString().slice(11, 16)} UTC`;
 }
 
+function formatUtcTimestamp(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return undefined;
+  return date.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+}
+
 function formatFetched(value: string): string | undefined {
   const time = formatClock(value);
   return time ? `Checked ${time}` : undefined;
 }
 
-function lastSuccessfulUpdate(source: DashboardSource): string | undefined {
+function lastSuccessfulTimestamp(source: DashboardSource): string | undefined {
   const timestamps = Object.values(source.cache ?? {}).map((metadata) => metadata?.contentFetchedAt)
     .filter((value): value is string => Boolean(value) && Number.isFinite(Date.parse(value)));
   if (!timestamps.length) return undefined;
-  return formatClock(timestamps.sort((a, b) => Date.parse(b) - Date.parse(a))[0]);
+  return timestamps.toSorted((a, b) => Date.parse(b) - Date.parse(a))[0];
+}
+
+function lastSuccessfulUpdate(source: DashboardSource): string | undefined {
+  return formatClock(lastSuccessfulTimestamp(source));
+}
+
+function lastSuccessfulCheck(source: DashboardSource): string {
+  const timestamp = formatUtcTimestamp(lastSuccessfulTimestamp(source));
+  return timestamp ? `Last successful check: ${timestamp}` : "Last successful check unknown";
 }
 
 function formatAge(sampledAt: string | null | undefined, fetchedAt: string): string | undefined {
@@ -105,6 +121,19 @@ function formatAge(sampledAt: string | null | undefined, fetchedAt: string): str
   if (hours && minutes) return `${hours}h ${minutes}m old`;
   if (hours) return `${hours}h old`;
   return `${minutes}m old`;
+}
+
+function formatDuration(startedAt: string | undefined, referenceAt: string): string | undefined {
+  if (!startedAt) return undefined;
+  const start = Date.parse(startedAt);
+  const end = Date.parse(referenceAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) return undefined;
+  const minutes = Math.round((end - start) / 60_000);
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  if (hours && remainder) return `${hours}h ${remainder}m`;
+  if (hours) return `${hours}h`;
+  return `${minutes}m`;
 }
 
 function freshnessColor(source: DashboardSource): string {
@@ -143,7 +172,10 @@ function compactServiceTally(source: DashboardSource): string {
   const total = services.length;
   if (source.disabled) return `Disabled · ${total} services`;
   if (source.freshness === "unavailable") return `Feed unavailable · ${total} cached`;
-  if (source.freshness === "stale") return `Stale · ${total} unconfirmed`;
+  if (source.freshness === "stale") {
+    const timestamp = formatUtcTimestamp(lastSuccessfulTimestamp(source));
+    return [`Stale · ${total} unconfirmed`, timestamp ? `last check ${timestamp}` : "last check unknown"].join(" · ");
+  }
   const counts = statusCounts(services);
   const labels: Array<[Health, string]> = [["down", "down"], ["degraded", "degraded"], ["maintenance", "maint"], ["pending", "pending"], ["unknown", "unknown"]];
   return [`${counts.operational}/${total} operational`, ...labels.filter(([health]) => counts[health] > 0).map(([health, label]) => `${counts[health]} ${label}`)].join(" · ");
@@ -356,6 +388,7 @@ export function sourceHasHistoryStrip(source: DashboardSource): boolean {
 }
 
 function buildCardEvents(source: DashboardSource): SvgDashboardEvent[] {
+  if (source.disabled || source.freshness !== "fresh") return [];
   return [
     ...source.incidents.map((item) => ({ kind: "Incident" as const, name: item.name, status: item.status, impact: item.impact,
       color: item.impact === "critical" || item.impact === "major" ? colors.down : colors.degraded, updatedAt: item.updatedAt, referenceAt: source.fetchedAt })),
@@ -536,28 +569,45 @@ function serviceStatusPresentation(component: DashboardSource["components"][numb
   const state = serviceRowHealth(component, context);
   const stateLabel = healthLabel[state] ?? healthLabel.unknown;
   const unconfirmed = context.staleReading || context.unconfirmed;
-  const sampledAge = compactServiceAge(context.sampledAge);
-  const statusMeta = serviceRowStatusMeta(component, state, unconfirmed, sampledAge);
+  const sampledAge = source.freshness === "fresh" ? compactServiceAge(context.sampledAge) : undefined;
+  const statusMeta = serviceRowStatusMeta(component, state, unconfirmed, sampledAge, source.fetchedAt);
   const freshness = serviceRowFreshness(source, unconfirmed);
-  const lastKnown = serviceRowLastKnown(context, stateLabel, unconfirmed);
   return {
     status: stateLabel,
     color: unconfirmed ? colors.stale : colors[state] ?? colors.unknown,
     statusMeta,
     glyphState: state,
     staleOverlay: freshness.overlay,
-    ariaLabel: `${component.name}: ${lastKnown}; ${freshness.label}${sampledAge ? `; sample ${sampledAge} old` : ""}`,
+    ariaLabel: serviceStatusAriaLabel(component, context, stateLabel, unconfirmed, freshness.label, sampledAge, statusMeta),
   };
+}
+
+function serviceStatusAriaLabel(
+  component: DashboardSource["components"][number],
+  context: ServiceStatusContext,
+  stateLabel: string,
+  unconfirmed: boolean,
+  freshnessLabel: string,
+  sampledAge: string | undefined,
+  statusMeta: string | undefined,
+): string {
+  const statusStartedAt = statusMeta && !unconfirmed ? formatUtcTimestamp(component.statusChangedAt) : undefined;
+  return [
+    `${component.name}: ${serviceRowLastKnown(context, stateLabel, unconfirmed)}`,
+    freshnessLabel,
+    sampledAge ? `sample ${sampledAge} old` : undefined,
+    statusMeta ? `${statusMeta}${statusStartedAt ? `, since ${statusStartedAt}` : ""}` : undefined,
+  ].filter(Boolean).join("; ");
 }
 
 function serviceRowHealth(component: DashboardSource["components"][number], context: ServiceStatusContext): Health {
   return context.lastKnownStatus ?? (context.staleReading ? "unknown" : component.status);
 }
 
-function serviceRowStatusMeta(component: DashboardSource["components"][number], state: Health, unconfirmed: boolean, sampledAge: string | undefined): string | undefined {
+function serviceRowStatusMeta(component: DashboardSource["components"][number], state: Health, unconfirmed: boolean, sampledAge: string | undefined, referenceAt: string): string | undefined {
   if (unconfirmed) return sampledAge;
-  const changedTime = formatClock(component.statusChangedAt);
-  return changedTime && ["down", "degraded", "maintenance"].includes(state) ? `since ${changedTime.replace(" UTC", "")}` : undefined;
+  const duration = formatDuration(component.statusChangedAt, referenceAt);
+  return duration && ["down", "degraded", "maintenance"].includes(state) ? duration : undefined;
 }
 
 function serviceRowFreshness(source: DashboardSource, unconfirmed: boolean): { overlay: "stale" | "unavailable" | undefined; label: string } {
@@ -643,8 +693,7 @@ function renderUnavailableSourceNotice(layout: CardLayout): string {
 }
 
 function renderStaleSourceNotice(layout: CardLayout): string {
-  const lastSuccessful = lastSuccessfulUpdate(layout.source);
-  const details = [layout.sourceStatusLabel, layout.source.error, lastSuccessful ? `Last successful data ${lastSuccessful}` : undefined]
+  const details = [layout.sourceStatusLabel, lastSuccessfulCheck(layout.source), layout.source.error]
     .filter((detail): detail is string => typeof detail === "string");
   return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 84, width: layout.width - layout.pad * 2, scale: layout.scale,
     title: "Service data is stale; health unconfirmed", detail: details, color: colors.stale });

@@ -93,13 +93,14 @@ export function svgSourceNotice(input: { x: number; y: number; width: number; sc
   const { x, y, width, scale, title, detail, color, unavailable = false } = input;
   const detailParts = Array.isArray(detail) ? detail.filter(Boolean) : detail ? [detail] : [];
   const showDetail = unavailable || detailParts.length > 0;
-  const visibleDetails = detailParts.slice(0, unavailable ? 3 : 2);
+  const visibleDetails = detailParts.slice(0, 3);
   const height = showDetail ? 50 + visibleDetails.length * 19 : 48;
   const titleY = y + scale * (unavailable || showDetail ? 22 : 29);
   const detailY = y + scale * (unavailable || showDetail ? 48 : 43);
   const titleText = truncateText(title, Math.max(8, Math.floor((width - scale * 34) / (scale * 8.5))));
   const detailSvg = showDetail ? visibleDetails.map((part, index) => `<text x="${x + scale * 14}" y="${detailY + index * scale * 19}" fill="#d0dbea" font-size="${scale * 13}">${svgText(truncateText(part, Math.max(8, Math.floor((width - scale * 34) / (scale * 8.5)))))}</text>`).join("") : "";
-  return `<g role="status" aria-label="${svgText(title)}"><rect x="${x}" y="${y}" width="${width}" height="${scale * height}" rx="${scale * 9}" fill="${dashboardLayoutTokens.raised}" stroke="${svgText(color)}" stroke-width="${scale}"/><rect x="${x}" y="${y}" width="${scale * 4}" height="${scale * height}" rx="${scale * 2}" fill="${svgText(color)}"/>${svgHealthGlyph(x + scale * 24, y + scale * 23, scale * 17, unavailable ? "unavailable" : "stale")}<text x="${x + scale * 40}" y="${titleY}" fill="${svgText(color)}" font-size="${scale * 15}" font-weight="700">${svgText(titleText)}</text>${detailSvg}</g>`;
+  const accessibleLabel = [title, ...visibleDetails].join("; ");
+  return `<g role="status" aria-label="${svgText(accessibleLabel)}"><rect x="${x}" y="${y}" width="${width}" height="${scale * height}" rx="${scale * 9}" fill="${dashboardLayoutTokens.raised}" stroke="${svgText(color)}" stroke-width="${scale}"/><rect x="${x}" y="${y}" width="${scale * 4}" height="${scale * height}" rx="${scale * 2}" fill="${svgText(color)}"/>${svgHealthGlyph(x + scale * 24, y + scale * 23, scale * 17, unavailable ? "unavailable" : "stale")}<text x="${x + scale * 40}" y="${titleY}" fill="${svgText(color)}" font-size="${scale * 15}" font-weight="700">${svgText(titleText)}</text>${detailSvg}</g>`;
 }
 
 /** Prominent, readable health counts used above the detail cards. */
@@ -220,7 +221,7 @@ export function svgServiceRow(input: ServiceRowInput): string {
 }
 
 const historyLegendItems: Array<{ label: string; state?: GlyphState }> = [
-    { label: "13 UTC 2h buckets · oldest → source check" },
+    { label: "History · 2h intervals · oldest → latest check" },
     { label: "Operational", state: "operational" },
     { label: "Degraded", state: "degraded" },
     { label: "Down", state: "down" },
@@ -240,7 +241,7 @@ export function historyLegendMetrics(width: number, scale: number) {
   const markerTextGap = compact ? 6 : Math.max(7, scale * 8);
   const itemGap = compact ? 10 : Math.max(14, scale * 16);
   const visibleLabel = (label: string) => compact
-    ? ({ "13 UTC 2h buckets · oldest → source check": "UTC 2h · oldest → check", Maintenance: "Maint", Unavailable: "Unavail", "Partial data": "Partial" }[label] ?? label)
+    ? ({ "History · 2h intervals · oldest → latest check": "History · 2h · oldest → latest", Maintenance: "Maint", Unavailable: "Unavail", "Partial data": "Partial" }[label] ?? label)
     : label;
   const itemWidth = (label: string, state?: GlyphState) => (state ? markerSize + markerTextGap : 0) + visibleLabel(label).length * fontSize * 0.58 + itemGap;
   const positions: Array<{ row: number; offset: number }> = [];

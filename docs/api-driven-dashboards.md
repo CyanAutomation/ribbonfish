@@ -184,7 +184,7 @@ verified summary.
 The display uses 13 UTC buckets. The first bucket is aligned to UTC and can
 begin up to two hours before the rolling 24-hour cutoff; the current bucket is
 partial. Wide source strips show the UTC source-check time beside the axis,
-while the shared key labels the direction as oldest to source check. Accessible
+while the shared key labels the direction as oldest to latest check. Accessible
 strip labels include the exact UTC range and edge semantics. This is not an
 exact rolling 24-hour sample window. Group strips use only observed monitor
 data, retain each bucket's worst observed state, and show both how many windows
@@ -310,11 +310,15 @@ maintenance, pending, observed unknown, stale, unavailable, no data, and
 partial data. Hollow rectangles mark no observations and outlined, filled
 markers distinguish an observed unknown state. Color and shape both convey
 status. Wide source strips label their UTC check time; the shared key gives
-the oldest-to-check direction and bucket size without repeating the axis on
+the oldest-to-latest direction and bucket size without repeating the axis on
 each row. Compact cards use the key's concise axis label. Incident panels use
-the same glyph family and concise elapsed age. Non-fresh source cards show one
-source-level stale or unavailable notice, and accessible row labels preserve
-the last-known status separately from its freshness. The strip does not claim
+the same glyph family and concise elapsed age. A stale monitor in a fresh
+source shows its sample age; when the whole source is stale, rows omit repeated
+ages and one source-level notice gives the full UTC time of the last successful
+check, or says that it is unknown. Compact stale cards keep this timestamp in
+the source status line. Non-fresh cards also suppress cached incidents as
+active work, and accessible row labels preserve last-known health separately
+from freshness. The strip does not claim
 an uptime percentage. Service rows
 prioritize exceptions, then use configured component order; ties without a
 provider order use service name and component ID for deterministic display.

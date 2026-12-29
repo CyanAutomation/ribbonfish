@@ -230,6 +230,16 @@ function dashboardHeadline(overall: Health, counts: DashboardCounts, unavailable
   return `Service health: ${labels[overall]}`;
 }
 
+function downServicesHeadline(downServices: number): string | undefined {
+  if (!downServices) return undefined;
+  return `${downServices} service${downServices === 1 ? "" : "s"} down`;
+}
+
+function dashboardSummaryHeadline(overall: Health, counts: DashboardCounts, unavailable: boolean, compact: boolean): string {
+  const fullHeadline = downServicesHeadline(counts.downServices) ?? dashboardHeadline(overall, counts, unavailable);
+  return compact && overall === "stale" && fullHeadline === "Monitoring data delayed" ? "Data delayed" : fullHeadline;
+}
+
 type DashboardBadge = { label: string; color: string };
 
 function staleIssueBadge(counts: DashboardCounts): DashboardBadge | undefined {
@@ -245,8 +255,16 @@ function staleIssueBadge(counts: DashboardCounts): DashboardBadge | undefined {
   const criticalIssues = visibleIssues.filter(([, label]) => label === "down" || label === "degraded");
   const incidentLabel = (criticalIssues.length ? criticalIssues : visibleIssues)
     .map(([count, label]) => `${count} ${label}`).join(" · ");
-  const staleRegionLabel = `${counts.staleSources} stale ${counts.staleSources === 1 ? "region" : "regions"}`;
-  return { label: `${incidentLabel} · ${staleRegionLabel} · ${counts.staleServices} unconfirmed`, color: visibleIssues[0]![2] };
+  return { label: [incidentLabel, ...sourceFreshnessContext(counts)].join(" · "), color: visibleIssues[0]![2] };
+}
+
+function sourceFreshnessContext(counts: DashboardCounts): string[] {
+  const staleRegions = counts.activeSources.filter((source) => source.freshness === "stale").length;
+  return [
+    staleRegions ? `${staleRegions} stale ${staleRegions === 1 ? "region" : "regions"}` : undefined,
+    counts.unavailableSources ? `${counts.unavailableSources} unavailable ${counts.unavailableSources === 1 ? "feed" : "feeds"}` : undefined,
+    counts.staleServices ? `${counts.staleServices} unconfirmed` : undefined,
+  ].filter((label): label is string => Boolean(label));
 }
 
 function dashboardHealthBadge(overall: Health, counts: DashboardCounts): DashboardBadge {
@@ -288,8 +306,8 @@ function renderDashboardSummary(sources: DashboardSource[], width: number, scale
   const counts = summarizeSources(sources);
   const { activeSources } = counts;
   const incidentCount = activeSources.reduce((sum, source) => sum + activeIncidents(source).length, 0);
-  const fullHeadline = dashboardHeadline(overall, counts, activeSources.some((source) => source.freshness === "unavailable"));
-  const headline = scale <= 0.5 && overall === "stale" && fullHeadline === "Monitoring data delayed" ? "Data delayed" : fullHeadline;
+  const headlineHealth: Health = counts.downServices ? "down" : overall;
+  const headline = dashboardSummaryHeadline(overall, counts, activeSources.some((source) => source.freshness === "unavailable"), scale <= 0.5);
   const titleSize = Math.max(22, 44 * scale);
   const compactSummary = scale <= 0.5;
   const baselines = compactSummary
@@ -308,8 +326,8 @@ function renderDashboardSummary(sources: DashboardSource[], width: number, scale
   const sourceSummarySize = Math.max(13, Math.min(19 * scale, (width - 2 * pad) / (sourceSummary.length * 0.58)));
   let svg = `<text x="${pad}" y="${baselines.label}" fill="#c0cede" font-family="Ribbon Sans" font-size="${Math.max(13, 16 * scale)}" font-weight="700">OPERATIONS STATUS</text>`;
   svg += svgStatusBadge(width - pad - badgeWidth - scale, dashboardLayoutMetrics.safeInset * scale + scale, badgeWidth, 60 * scale, scale, badge.label, badge.color);
-  svg += svgHealthGlyph(pad + 8 * scale, baselines.headline - 15 * scale, 16 * scale, overall);
-  svg += `<text x="${pad + 28 * scale}" y="${baselines.headline}" fill="${dashboardColors[overall]}" font-family="Ribbon Sans" font-size="${titleSize}" font-weight="700">${svgText(headline)}</text>`;
+  svg += svgHealthGlyph(pad + 8 * scale, baselines.headline - 15 * scale, 16 * scale, headlineHealth);
+  svg += `<text x="${pad + 28 * scale}" y="${baselines.headline}" fill="${dashboardColors[headlineHealth]}" font-family="Ribbon Sans" font-size="${titleSize}" font-weight="700">${svgText(headline)}</text>`;
   svg += `<text x="${pad}" y="${baselines.source}" fill="#d2dae1" font-family="Ribbon Sans" font-size="${sourceSummarySize}">${svgText(sourceSummary)}</text>`;
   const details = dashboardSummaryDetails(sources, incidentCount, maintenanceCount);
   if (details) svg += `<text x="${pad}" y="${baselines.details}" fill="#b9c4cd" font-family="Ribbon Sans" font-size="${Math.max(14, 16 * scale)}">${svgText(details)}</text>`;

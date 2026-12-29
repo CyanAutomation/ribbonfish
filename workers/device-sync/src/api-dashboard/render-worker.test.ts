@@ -99,7 +99,7 @@ function inspectHistoryLayout(svg: string, width: number, height: number) {
     const h = attribute("height");
     return { left: x, right: x + w, centerY: y + h / 2 };
   });
-  const axis = texts.filter((node) => node.text.includes("oldest → source check") || node.text.includes("oldest → check"));
+  const axis = texts.filter((node) => node.text.startsWith("History · 2h"));
   const cardAxes = texts.filter((node) => node.text.includes("2h UTC ·") || node.text.includes("13 × 2h UTC ·"));
   assert.equal(axis.length, 1, `${width}x${height} has a single shared history axis`);
   assert.equal(cardAxes.length, width === 640 ? 0 : 2, `${width}x${height} uses one aligned axis per wide source strip`);

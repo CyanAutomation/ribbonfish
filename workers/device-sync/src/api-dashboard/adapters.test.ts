@@ -34,6 +34,41 @@ test("Uptime Kuma accepts up to 8,000 heartbeat records and explains when the li
   assert.match(overLimit.error ?? "", /reduce monitor history or count/i);
 });
 
+test("Kuma 304 reuses bounded cached components without treating summaries as raw records", async () => {
+  const config = await fixture("kuma-config.json");
+  const records = Array.from({ length: 8_000 }, () => ({ status: 1, time: "2026-01-02T03:04:00Z", ping: 87 }));
+  const first = await fetchSource(kumaConfig, allowed, fetchKumaRecordsWithValidators(config, records), new Date("2026-01-02T03:05:00Z"));
+  const cached = await fetchSource(kumaConfig, allowed, async () => new Response(null, { status: 304 }), new Date("2026-01-02T03:06:00Z"), first);
+
+  assert.equal(first.heartbeatSummary?.heartbeatCount, 8_000, "fresh raw payloads are counted against the 8,000-record limit");
+  assert.equal(cached.freshness, "fresh", "a 304 has no raw records to re-count and does not turn the cached data unavailable");
+  assert.equal(cached.heartbeatSummary?.heartbeatCount, 8_000, "the prior sanitized count is retained without expanding cached component objects");
+  assert.equal(cached.components[0]?.history, undefined, "cached data does not reintroduce raw history records");
+  assert.ok((cached.components[0]?.historyBuckets?.buckets.length ?? 0) <= 13, "the cached per-monitor history remains bounded");
+
+  const legacyCache = structuredClone(first);
+  Reflect.deleteProperty(legacyCache, "heartbeatSummary");
+  const cachedWithoutSummary = await fetchSource(kumaConfig, allowed, async () => new Response(null, { status: 304 }), new Date("2026-01-02T03:06:00Z"), legacyCache);
+  assert.equal(cachedWithoutSummary.heartbeatSummary, undefined, "304 with no saved summary does not manufacture a misleading zero count");
+});
+
+test("Kuma 304 drops an oversized cached history summary before reducing it", async () => {
+  const config = await fixture("kuma-config.json");
+  const previous = await fetchSource(kumaConfig, allowed, fetchKumaRecordsWithValidators(config, [
+    { status: 1, time: "2026-01-02T03:04:00Z", ping: 87 },
+  ]), new Date("2026-01-02T03:05:00Z"));
+  const component = previous.components[0]!;
+  component.historyBuckets = { version: 1, bucketMinutes: 120, buckets: Array.from({ length: 14 }, (_, index) => ({
+    start: Date.parse("2026-01-01T00:00:00Z") + index * 2 * 60 * 60_000,
+    status: "operational" as const,
+  })) };
+
+  const cached = await fetchSource(kumaConfig, allowed, async () => new Response(null, { status: 304 }), new Date("2026-01-02T03:06:00Z"), previous);
+
+  assert.equal(cached.components[0]?.historyBuckets, undefined, "cache validation rejects rather than iterating an oversized bucket array");
+  assert.equal(cached.components[0]?.history, undefined, "the 304 path keeps no raw heartbeat records");
+});
+
 test("Uptime Kuma maps latest heartbeat, group membership, latency, events and empty history", async () => {
   const [config, heartbeat] = await Promise.all([fixture("kuma-config.json"), fixture("kuma-heartbeat.json")]);
   const source = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat") ? heartbeat : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T03:05:00Z"));
