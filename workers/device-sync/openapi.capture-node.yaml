@@ -1,0 +1,437 @@
+openapi: 3.1.0
+info:
+  title: Ribbonfish Capture Node API
+  version: 1.0.0
+  description: |
+    Versioned protocol for separately packaged, self-hosted screenshot capture nodes.
+    This contract is additive and default-off. Requests are HTTPS only. Public node
+    requests use a distinct Ed25519 capture-node identity, not a display-device key
+    or administrator credential. The signature covers method, path and query,
+    node ID, timestamp, one-time nonce, and SHA-256 of the exact body bytes.
+    The service rejects query parameters, stale timestamps, replayed nonces,
+    revoked or paused nodes, malformed JSON, and oversized payloads.
+
+    The node has no browser endpoint. It polls the Worker over outbound HTTPS. A
+    successful claim is persisted before the response is returned. Result bytes
+    are validated by the Worker and passed to the common asset publication path;
+    nodes do not receive Queue, D1, or R2 credentials.
+x-feature-default: disabled
+x-node-role: capture_node
+x-node-capabilities: [capture_claim, capture_publish]
+x-browser-target-only: true
+servers:
+  - url: https://{worker_host}
+    variables:
+      worker_host:
+        default: management.example.invalid
+        description: Environment-specific management Worker hostname.
+tags:
+  - name: Capture node
+  - name: Operator management
+paths:
+  /v1/capture-nodes/enrollment-requests:
+    post:
+      tags: [Capture node]
+      operationId: submitCaptureNodeEnrollment
+      summary: Submit a signed node public key for operator approval
+      description: |
+        The private key remains on the node. A repeated request by the same node
+        and public key returns its current pending/approved/rejected state. A
+        pending enrollment cannot heartbeat, claim, or publish work.
+      parameters: &signed_parameters
+        - $ref: '#/components/parameters/NodeID'
+        - $ref: '#/components/parameters/Timestamp'
+        - $ref: '#/components/parameters/Nonce'
+        - $ref: '#/components/parameters/Signature'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EnrollmentRequest' }
+      responses:
+        '202':
+          description: Awaiting an administrator decision.
+          content: { application/json: { schema: { $ref: '#/components/schemas/EnrollmentState' } } }
+        '200':
+          description: The enrollment is already approved or rejected.
+          content: { application/json: { schema: { $ref: '#/components/schemas/EnrollmentState' } } }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/NodeAuthenticationFailed' }
+        '404': { $ref: '#/components/responses/FeatureDisabled' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /v1/capture-nodes/heartbeat:
+    post:
+      tags: [Capture node]
+      operationId: captureNodeHeartbeat
+      summary: Report version and one-slot availability
+      parameters: *signed_parameters
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HeartbeatRequest' }
+      responses:
+        '200':
+          description: Node status and server lease timing.
+          content: { application/json: { schema: { $ref: '#/components/schemas/HeartbeatResponse' } } }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/NodeAuthenticationFailed' }
+        '403': { $ref: '#/components/responses/NodeUnavailable' }
+        '404': { $ref: '#/components/responses/FeatureDisabled' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+  /v1/capture-nodes/jobs/claim:
+    post:
+      tags: [Capture node]
+      operationId: claimCaptureNodeJob
+      summary: Poll for one durably assigned screenshot job
+      description: |
+        The request body is empty. A node may have at most one active job. The
+        response includes server-approved URL, exact host allowlist, viewport,
+        readiness selector, timeout, lease, and fencing generation. There is no
+        generic URL or shell execution operation.
+      parameters: *signed_parameters
+      responses:
+        '200':
+          description: Assigned work or no work.
+          content: { application/json: { schema: { $ref: '#/components/schemas/ClaimResponse' } } }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/NodeAuthenticationFailed' }
+        '403': { $ref: '#/components/responses/NodeUnavailable' }
+        '404': { $ref: '#/components/responses/FeatureDisabled' }
+  /v1/capture-nodes/jobs/{job_id}/complete/{generation}:
+    parameters:
+      - $ref: '#/components/parameters/JobID'
+      - $ref: '#/components/parameters/Generation'
+      - $ref: '#/components/parameters/NodeID'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Nonce'
+      - $ref: '#/components/parameters/Signature'
+    post:
+      tags: [Capture node]
+      operationId: completeCaptureNodeJob
+      summary: Submit bounded PNG bytes for an owned assignment
+      description: |
+        The signature covers raw PNG bytes. The Worker checks the body digest,
+        PNG signature, exact requested dimensions, node identity, job ownership,
+        generation, lease expiry, and revocation before calling the common
+        publication boundary. Duplicate, late, and cross-node completions return
+        409. A node never writes directly to R2.
+      requestBody:
+        required: true
+        content:
+          image/png:
+            schema: { type: string, format: binary, maxLength: 33554432 }
+      responses:
+        '200': { description: Accepted and published through the common asset path. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/NodeAuthenticationFailed' }
+        '403': { $ref: '#/components/responses/NodeUnavailable' }
+        '404': { $ref: '#/components/responses/FeatureDisabled' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+  /v1/capture-nodes/jobs/{job_id}/failure:
+    parameters:
+      - $ref: '#/components/parameters/JobID'
+      - $ref: '#/components/parameters/NodeID'
+      - $ref: '#/components/parameters/Timestamp'
+      - $ref: '#/components/parameters/Nonce'
+      - $ref: '#/components/parameters/Signature'
+    post:
+      tags: [Capture node]
+      operationId: reportCaptureNodeFailure
+      summary: Report a bounded failure code for an owned assignment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FailureRequest' }
+      responses:
+        '200': { description: Failure state recorded for the current generation. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/NodeAuthenticationFailed' }
+        '403': { $ref: '#/components/responses/NodeUnavailable' }
+        '404': { $ref: '#/components/responses/FeatureDisabled' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+  /admin/api/capture-nodes:
+    get:
+      tags: [Operator management]
+      operationId: listCaptureNodes
+      summary: List node health and bounded latest capture outcome
+      description: |
+        Requires the existing Cloudflare Access identity and exact administrator
+        email allowlist. This operation does not accept capture-node signatures
+        as administrator identity.
+      responses:
+        '200':
+          description: Node registry and health summary.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/NodeSummary' }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/FeatureDisabled' }
+  /admin/api/capture-nodes/enrollment-requests:
+    get:
+      tags: [Operator management]
+      operationId: listPendingCaptureNodeEnrollments
+      summary: List signed enrollment requests awaiting an operator decision
+      description: Requires the existing Cloudflare Access identity and administrator allowlist.
+      responses:
+        '200':
+          description: Pending enrollment requests, with bounded fingerprints and software versions.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PendingEnrollmentSummary' }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/FeatureDisabled' }
+  /admin/api/capture-nodes/enrollment-requests/{request_id}/approve:
+    parameters:
+      - $ref: '#/components/parameters/RequestID'
+    post:
+      tags: [Operator management]
+      operationId: approveCaptureNodeEnrollment
+      summary: Approve one signed public key and create a capture-only role
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false } } }
+      responses:
+        '200': { description: Enrollment approved. }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/capture-nodes/enrollment-requests/{request_id}/reject:
+    parameters:
+      - $ref: '#/components/parameters/RequestID'
+    post:
+      tags: [Operator management]
+      operationId: rejectCaptureNodeEnrollment
+      summary: Reject one pending signed enrollment
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false } } }
+      responses:
+        '200': { description: Enrollment rejected. }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/capture-nodes/{node_id}/pause:
+    post:
+      tags: [Operator management]
+      operationId: pauseCaptureNode
+      summary: Disable new work on one approved node
+      parameters: [{ $ref: '#/components/parameters/NodePathID' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false } } }
+      responses:
+        '200': { description: Node paused. }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/capture-nodes/{node_id}/resume:
+    post:
+      tags: [Operator management]
+      operationId: resumeCaptureNode
+      summary: Resume a paused node after a fresh signed heartbeat
+      parameters: [{ $ref: '#/components/parameters/NodePathID' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false } } }
+      responses:
+        '200': { description: Node enabled; it remains unavailable until a fresh heartbeat. }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/capture-nodes/{node_id}/revoke:
+    post:
+      tags: [Operator management]
+      operationId: revokeCaptureNode
+      summary: Revoke one node key and reject all later requests
+      parameters: [{ $ref: '#/components/parameters/NodePathID' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false } } }
+      responses:
+        '200': { description: Node revoked. No credential rotation or fallback is performed. }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /admin/api/captures/{capture_id}/provider:
+    patch:
+      tags: [Operator management]
+      operationId: setScreenshotCaptureProvider
+      summary: Explicitly choose Cloudflare or an approved named capture node
+      description: API dashboard targets reject `capture_node`. Existing targets default to Cloudflare. Selecting an unavailable node is rejected; no silent provider fallback occurs.
+      parameters: [{ $ref: '#/components/parameters/CaptureID' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [provider]
+                  properties: { provider: { const: cloudflare } }
+                - type: object
+                  additionalProperties: false
+                  required: [provider, node_id]
+                  properties:
+                    provider: { const: capture_node }
+                    node_id: { $ref: '#/components/schemas/NodeID' }
+      responses:
+        '200': { description: Provider selection saved. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AdminAccessRequired' }
+        '403': { $ref: '#/components/responses/AdminAccessDenied' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+components:
+  parameters:
+    NodeID: { name: X-Ribbonfish-Node-ID, in: header, required: true, schema: { $ref: '#/components/schemas/NodeID' } }
+    Timestamp: { name: X-Ribbonfish-Timestamp, in: header, required: true, schema: { type: string, pattern: '^\\d{13}$' } }
+    Nonce: { name: X-Ribbonfish-Nonce, in: header, required: true, schema: { type: string, minLength: 22, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$' } }
+    Signature: { name: X-Ribbonfish-Signature, in: header, required: true, schema: { type: string, minLength: 86, maxLength: 86, pattern: '^[A-Za-z0-9_-]{86}$' } }
+    JobID: { name: job_id, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' } }
+    Generation: { name: generation, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    RequestID: { name: request_id, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{64}$' } }
+    NodePathID: { name: node_id, in: path, required: true, schema: { $ref: '#/components/schemas/NodeID' } }
+    CaptureID: { name: capture_id, in: path, required: true, schema: { $ref: '#/components/schemas/NodeID' } }
+  schemas:
+    NodeID: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' }
+    EnrollmentRequest:
+      type: object
+      additionalProperties: false
+      required: [protocol_version, node_id, public_key, software_version]
+      properties:
+        protocol_version: { const: v1 }
+        node_id: { $ref: '#/components/schemas/NodeID' }
+        public_key: { type: string, minLength: 43, maxLength: 43, pattern: '^[A-Za-z0-9_-]{43}$' }
+        software_version: { type: string, minLength: 1, maxLength: 64 }
+    EnrollmentState:
+      type: object
+      additionalProperties: false
+      required: [protocol_version, status, requestID, expiresAt]
+      properties:
+        protocol_version: { const: v1 }
+        status: { enum: [pending, approved, rejected] }
+        requestID: { type: string, pattern: '^[a-f0-9]{64}$' }
+        expiresAt: { type: integer }
+    HeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [protocol_version, software_version, available, active_job_id]
+      properties:
+        protocol_version: { const: v1 }
+        software_version: { type: string, minLength: 1, maxLength: 64 }
+        available: { type: boolean }
+        active_job_id: { oneOf: [{ type: string, maxLength: 128 }, { type: 'null' }] }
+    HeartbeatResponse:
+      type: object
+      additionalProperties: false
+      required: [protocol_version, server_time, lease_seconds, node_status]
+      properties:
+        protocol_version: { const: v1 }
+        server_time: { type: integer }
+        lease_seconds: { type: integer, minimum: 1, maximum: 300 }
+        node_status: { enum: [pending, approved, paused, revoked] }
+    ClaimResponse:
+      type: object
+      additionalProperties: false
+      required: [protocol_version, server_time, job]
+      properties:
+        protocol_version: { const: v1 }
+        server_time: { type: integer }
+        job: { oneOf: [{ $ref: '#/components/schemas/AssignedJob' }, { type: 'null' }] }
+    AssignedJob:
+      type: object
+      additionalProperties: false
+      required: [protocol_version, job_id, capture_id, generation, lease_until, render]
+      properties:
+        protocol_version: { const: v1 }
+        job_id: { type: string, maxLength: 128 }
+        capture_id: { $ref: '#/components/schemas/NodeID' }
+        generation: { type: integer, minimum: 1 }
+        lease_until: { type: integer }
+        render: { $ref: '#/components/schemas/RenderSpec' }
+    RenderSpec:
+      type: object
+      additionalProperties: false
+      required: [url, allowed_hosts, viewport, wait_for_selector, timeout_ms]
+      properties:
+        url: { type: string, format: uri, pattern: '^https://' }
+        allowed_hosts:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items: { type: string, format: hostname }
+        viewport:
+          type: object
+          additionalProperties: false
+          required: [width, height]
+          properties:
+            width: { type: integer, minimum: 320, maximum: 3840 }
+            height: { type: integer, minimum: 240, maximum: 2160 }
+        wait_for_selector: { oneOf: [{ type: string, maxLength: 256 }, { type: 'null' }] }
+        timeout_ms: { type: integer, minimum: 1000, maximum: 45000 }
+    FailureRequest:
+      type: object
+      additionalProperties: false
+      required: [protocol_version, generation, code]
+      properties:
+        protocol_version: { const: v1 }
+        generation: { type: integer, minimum: 1 }
+        code: { enum: [browser_launch_failed, navigation_failed, selector_timeout, capture_timeout, egress_denied, payload_invalid, internal_error] }
+    NodeSummary:
+      type: object
+      additionalProperties: false
+      required: [node_id, status, fingerprint, software_version, capabilities, available, last_heartbeat_at, last_capture_at, last_capture_outcome, last_error_code]
+      properties:
+        node_id: { $ref: '#/components/schemas/NodeID' }
+        status: { enum: [approved, paused, revoked, pending] }
+        fingerprint: { type: string, maxLength: 64 }
+        software_version: { type: string, maxLength: 64 }
+        capabilities: { type: array, items: { enum: [capture_claim, capture_publish] } }
+        available: { type: boolean }
+        last_heartbeat_at: { oneOf: [{ type: integer }, { type: 'null' }] }
+        last_capture_at: { oneOf: [{ type: integer }, { type: 'null' }] }
+        last_capture_outcome: { oneOf: [{ enum: [succeeded, failed] }, { type: 'null' }] }
+        last_error_code: { oneOf: [{ type: string, maxLength: 64 }, { type: 'null' }] }
+    PendingEnrollmentSummary:
+      type: object
+      additionalProperties: false
+      required: [request_id, node_id, fingerprint, software_version, expires_at]
+      properties:
+        request_id: { type: string, pattern: '^[a-f0-9]{64}$' }
+        node_id: { $ref: '#/components/schemas/NodeID' }
+        fingerprint: { type: string, maxLength: 64 }
+        software_version: { type: string, maxLength: 64 }
+        expires_at: { type: integer }
+  responses:
+    InvalidRequest: { description: Invalid, malformed, or stale request. }
+    NodeAuthenticationFailed: { description: Missing, malformed, stale, replayed, or invalid Ed25519 signature. }
+    NodeUnavailable: { description: Node identity is pending, paused, revoked, or missing required capability. }
+    FeatureDisabled: { description: Capture-node support is disabled. }
+    PayloadTooLarge: { description: JSON exceeds 4 KiB or PNG exceeds 32 MiB. }
+    UnsupportedMediaType: { description: Unsupported content type. }
+    Conflict: { description: Stale, duplicate, expired, cross-node, or incompatible operation. }
+    AdminAccessRequired: { description: Existing Cloudflare Access identity is missing. }
+    AdminAccessDenied: { description: Access identity is outside ADMIN_ALLOWED_EMAILS. }
+    NotFound: { description: Requested enrollment, node, or capture target not found. }
