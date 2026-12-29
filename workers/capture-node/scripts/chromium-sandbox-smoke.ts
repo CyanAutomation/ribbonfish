@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { launchCaptureBrowser } from "../src/render.ts";
 
 assert.equal(process.getuid?.(), 1000, "the Chromium smoke must run as the image's nonroot user");
@@ -38,19 +38,28 @@ try {
 
 const browser = await launchCaptureBrowser();
 try {
-  const session = await browser.newBrowserCDPSession();
-  try {
-    const commandLine = await session.send("Browser.getBrowserCommandLine") as { arguments?: unknown };
-    assert.ok(Array.isArray(commandLine.arguments), "Chromium must expose its actual launch arguments");
-    const args = commandLine.arguments.filter((value): value is string => typeof value === "string");
-    const disabledSandboxArguments = new Set([
-      "--no-sandbox", "--disable-setuid-sandbox", "--disable-namespace-sandbox", "--disable-seccomp-filter-sandbox",
-    ]);
-    assert.deepEqual(args.filter((argument) => disabledSandboxArguments.has(argument)), [],
-      "the launched Chromium process must not disable any sandbox layer");
-  } finally {
-    await session.detach();
+  const browserRoot = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  assert.ok(browserRoot, "the image must declare the pinned Playwright browser directory");
+  const chromiumProcessArgs: string[][] = [];
+  for (const entry of readdirSync("/proc", { withFileTypes: true })) {
+    if (!/^\d+$/.test(entry.name)) continue;
+    try {
+      const args = readFileSync(`/proc/${entry.name}/cmdline`).toString("utf8").split("\0").filter(Boolean);
+      const executable = args[0];
+      if (executable?.startsWith(`${browserRoot}/`) && /^(chrome|chromium)/i.test(basename(executable))) {
+        chromiumProcessArgs.push(args);
+      }
+    } catch {
+      // Processes may exit between listing /proc and reading their command line.
+    }
   }
+  assert.ok(chromiumProcessArgs.length > 0, "the actual Playwright-launched Chromium process must be visible in /proc");
+  const disabledSandboxArguments = new Set([
+    "--no-sandbox", "--disable-setuid-sandbox", "--disable-namespace-sandbox", "--disable-seccomp-filter-sandbox",
+  ]);
+  const args = chromiumProcessArgs.flat();
+  assert.deepEqual(args.filter((argument) => disabledSandboxArguments.has(argument)), [],
+    "the launched Chromium processes must not disable any sandbox layer");
 
   const sandboxPage = await browser.newPage();
   await sandboxPage.goto("chrome://sandbox/");
