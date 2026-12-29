@@ -1772,6 +1772,87 @@ test("daily browser budget defers queued work until the next UTC day", async () 
   }
 });
 
+test("an empty daily budget setting defaults to the limit and prevents a Browser Run capture", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    let browserCalls = 0;
+    const { env, messages } = environment(sqlite, {
+      async quickAction() {
+        browserCalls += 1;
+        return new Response(screenshot, { headers: { "Content-Type": "image/png" } });
+      },
+    });
+    env.DAILY_BROWSER_BUDGET_MS = "";
+    env.CAPTURE_BUDGET_RESERVE_MS = "";
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    await handleAdminRequest(await request("/admin/api/active-playlist", {
+      method: "PUT", body: { playlist_id: "operations", revision: created.body.revision },
+    }), env);
+    const now = Date.now();
+    await scheduledHandler({ scheduledTime: now }, env);
+    sqlite.prepare(
+      "INSERT INTO capture_usage (singleton, usage_day, browser_ms, last_started_at) VALUES (1, ?, 600000, NULL) " +
+      "ON CONFLICT(singleton) DO UPDATE SET usage_day = excluded.usage_day, browser_ms = excluded.browser_ms, last_started_at = NULL",
+    ).run(new Date(now).toISOString().slice(0, 10));
+    const message = { body: messages[0], acked: false, ack() { this.acked = true; }, retry() { throw new Error("budget deferral should not retry a queue message"); } };
+
+    await handleCaptureQueue({ messages: [message] }, env, now);
+
+    assert.equal(browserCalls, 0);
+    assert.equal(message.acked, true);
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs").get().status, "deferred");
+    assert.ok(sqlite.prepare("SELECT next_due_at FROM capture_targets WHERE capture_id = ?").get(captureID).next_due_at > now);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("Browser Run timing stops at response arrival while usage and total capture time stay distinct", async () => {
+  const sqlite = await freshDatabase();
+  let releaseBody: (() => void) | undefined;
+  try {
+    let markBodyRead: (() => void) | undefined;
+    const bodyRead = new Promise<void>((resolve) => { markBodyRead = resolve; });
+    const bodyRelease = new Promise<void>((resolve) => { releaseBody = resolve; });
+    const { env } = environment(sqlite, {
+      async quickAction() {
+        return new Response(new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            markBodyRead?.();
+            await bodyRelease;
+            controller.enqueue(screenshot);
+            controller.close();
+          },
+        }), { headers: { "Content-Type": "image/png", "X-Browser-Ms-Used": "321" } });
+      },
+    });
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    const queued = sqlite.prepare("SELECT job_id FROM capture_jobs WHERE capture_id = ? AND status = 'queued'").get(captureID);
+    assert.ok(queued);
+    const message = { body: { job_id: queued.job_id }, acked: false, ack() { this.acked = true; }, retry() { throw new Error("unexpected queue retry"); } };
+
+    const pending = handleCaptureQueue({ messages: [message] }, env, Date.now());
+    await bodyRead;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    releaseBody?.();
+    await pending;
+
+    const sample = sqlite.prepare(
+      "SELECT browser_ms, browser_ms_header_status, browser_run_elapsed_ms, capture_elapsed_ms FROM capture_duration_samples WHERE job_id = ?",
+    ).get(queued.job_id);
+    assert.equal(message.acked, true);
+    assert.equal(sample.browser_ms, 321, "billed usage comes from the Browser Run response header");
+    assert.equal(sample.browser_ms_header_status, "present");
+    assert.ok(sample.capture_elapsed_ms - sample.browser_run_elapsed_ms >= 200,
+      "overall capture work includes the body drain while Browser Run timing ends at response arrival");
+  } finally {
+    releaseBody?.();
+    sqlite.close();
+  }
+});
+
 test("retention removes captures older than 30 days and restores their holding asset", async () => {
   const sqlite = await freshDatabase();
   try {

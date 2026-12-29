@@ -31,7 +31,10 @@ export interface CaptureRenderResult {
   readonly png: Uint8Array;
   readonly width: number;
   readonly height: number;
-  /** Provider render elapsed time, excluding common R2/D1 publication. */
+  /**
+   * Provider timing evidence. Browser Run measures through Quick Action response arrival,
+   * before PNG body drain; the common capture duration includes body drain and publication.
+   */
   readonly elapsed_ms: number;
   readonly usage?: BrowserRunUsageEvidence;
 }

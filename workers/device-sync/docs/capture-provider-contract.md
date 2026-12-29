@@ -32,7 +32,14 @@ export interface CaptureProvider {
 The Worker validates the target URL, allowlist membership, viewport, and
 selector before calling a provider. The provider must honor the timeout and
 return bounded PNG bytes whose reported dimensions match the PNG IHDR. It also
-reports elapsed render time and may return provider-specific usage evidence.
+reports elapsed timing and may return provider-specific usage evidence. For
+Browser Run, `elapsed_ms` measures from the Quick Action call through response
+arrival. It is recorded before the PNG response body is drained. The common
+`capture_elapsed_ms` duration includes body drain and shared asset publication;
+`browser_ms` remains the separately billed value from `X-Browser-Ms-Used` (or
+the existing reserve when that header is absent or invalid). These measurements
+have different boundaries and are not substituted for one another. Other
+providers should define their own `elapsed_ms` boundary in their adapter docs.
 Failures use `CaptureProviderError` with a stable classification, retryability,
 optional HTTP status, whether provider work started, elapsed time, and optional
 usage evidence.
