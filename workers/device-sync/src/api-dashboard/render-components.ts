@@ -11,6 +11,18 @@ export const dashboardLayoutTokens = {
   subtle: "#95a1aa",
 } as const;
 
+export const dashboardLayoutMetrics = {
+  safeInset: 48,
+  summaryLabelBaseline: 64,
+  summaryHeadlineBaseline: 112,
+  summarySourceBaseline: 144,
+  summaryDetailsBaseline: 165,
+  summaryHealthBaseline: 194,
+  summaryHeaderHeight: 226,
+  summaryHistoryHeaderHeight: 226,
+  historyLegendBottomGap: 8,
+} as const;
+
 export function svgText(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[char]!);
 }
@@ -74,6 +86,12 @@ export function svgStatusBadge(x: number, y: number, width: number, height: numb
   const shownLabel = truncateText(label, maxCharacters);
   const baseline = y + height / 2 + fontSize * 0.35;
   return `<g role="status" aria-label="${svgText(label)}" data-health-badge="true"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="${dashboardLayoutTokens.panel}" stroke="${svgText(color)}" stroke-width="${2 * scale}"/>${svgStatusDot(x + 34 * scale, y + height / 2, 9 * scale, color)}<text x="${textX}" y="${baseline}" fill="${svgText(color)}" font-family="Ribbon Sans" font-size="${fontSize}" font-weight="700">${svgText(shownLabel)}</text></g>`;
+}
+
+export function svgStatusBadgeWidth(label: string, scale: number, preferredWidth: number, availableWidth: number): number {
+  const fontSize = Math.max(12, 20 * scale);
+  const requiredWidth = Math.ceil(72 * scale + label.length * fontSize * 0.62);
+  return Math.min(availableWidth, Math.max(preferredWidth, requiredWidth));
 }
 
 /** Compact, reusable feed-health label kept visually distinct from service status. */

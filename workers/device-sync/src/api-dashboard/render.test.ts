@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dashboardSVG, renderDashboardPNG } from "./render.ts";
 import { dashboardColors } from "./render-health.ts";
-import { dashboardLayoutTokens, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusDot, svgText, truncateText } from "./render-components.ts";
+import { dashboardLayoutMetrics, dashboardLayoutTokens, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusBadgeWidth, svgStatusDot, svgText, truncateText } from "./render-components.ts";
 import type { DashboardDisplayModel, DashboardSource } from "./model.ts";
 
 const sample: DashboardSource = { id: "source-1", provider: "uptime-kuma", displayName: "<SCRIPT>alert('x')</SCRIPT>", fetchedAt: "2026-01-01T00:00:00.000Z", freshness: "fresh", status: "operational", statusDescription: "All systems operational", incidents: [], maintenance: [], components: [
@@ -60,7 +60,7 @@ test("summary badge gives a deterministic all-service tally without green uncert
       sources[1].status = "stale";
       for (const component of sources[1].components) component.status = "stale";
     } },
-    { name: "unavailable", expected: "Feed unavailable · 0 confirmed", color: dashboardColors.stale, mutate: (sources: DashboardSource[]) => {
+    { name: "unavailable", expected: "Unavailable", color: dashboardColors.stale, mutate: (sources: DashboardSource[]) => {
       for (const source of sources) {
         source.freshness = "unavailable";
         source.status = "stale";
@@ -88,19 +88,62 @@ test("summary badge reflows beside the title without clipping at office and comp
   }));
   for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
     const svg = dashboardSVG(unavailable, width, height);
-    const badge = svg.match(/<g role="status" aria-label="([^"]+)" data-health-badge="true"><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/);
+    const badge = svg.match(/<g role="status" aria-label="([^"]+)" data-health-badge="true"><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"[^>]*stroke-width="([\d.]+)"/);
     assert.ok(badge, `${width}x${height} renders an accessible health badge`);
     const badgeX = Number(badge![2]);
     const badgeY = Number(badge![3]);
     assert.ok(badgeX >= 0 && badgeX + Number(badge![4]) <= width, `${width}x${height} badge stays inside the viewport`);
     assert.ok(badgeY >= 0 && badgeY + Number(badge![5]) <= height, `${width}x${height} badge stays inside the viewport`);
-    assert.equal(badge![1], "Feed unavailable · 0 confirmed");
+    const scale = Number(badge![5]) / 60;
+    const stroke = Number(badge![6]);
+    const paintedTop = badgeY - stroke / 2;
+    const paintedRight = badgeX + Number(badge![4]) + stroke / 2;
+    assert.ok(Math.abs(paintedTop - dashboardLayoutMetrics.safeInset * scale) < 0.01,
+      `${width}x${height} painted outline respects the shared top safe inset`);
+    assert.ok(Math.abs(width - paintedRight - dashboardLayoutMetrics.safeInset * scale) < 0.01,
+      `${width}x${height} painted outline respects the shared content right inset`);
+    assert.ok(badgeY + Number(badge![5]) + stroke / 2 < Math.max(dashboardLayoutMetrics.summaryHeaderHeight * scale, 116),
+      `${width}x${height} badge stays within the reserved summary header`);
+    assert.equal(Number(svg.match(/<text x="[\d.]+" y="([\d.]+)" fill="#c0cede"[^>]*>OPERATIONS STATUS/ )?.[1]),
+      dashboardLayoutMetrics.summaryLabelBaseline * scale, `${width}x${height} left header label aligns with the safe area`);
+    assert.equal(Number(svg.match(/<text x="[\d.]+" y="([\d.]+)" fill="#[0-9a-f]+" font-family="Ribbon Sans" font-size="[\d.]+" font-weight="700">Monitoring data unavailable/ )?.[1]),
+      dashboardLayoutMetrics.summaryHeadlineBaseline * scale, `${width}x${height} headline keeps its spacing below the header label`);
+    assert.equal(badge![1], "Unavailable");
     const title = svg.match(/<text x="([\d.]+)" y="([\d.]+)" fill="#[0-9a-f]+" font-family="Ribbon Sans" font-size="([\d.]+)" font-weight="700">Monitoring data unavailable<\/text>/);
     assert.ok(title, `${width}x${height} retains the unavailable headline`);
     assert.ok(Number(title![1]) + "Monitoring data unavailable".length * Number(title![3]) * 0.6 <= badgeX,
       `${width}x${height} title leaves room for the right-side badge`);
     const textY = [...svg.matchAll(/<text x="[^"]+" y="([\d.]+)"/g)].map((match) => Number(match[1]));
     assert.ok(textY.every((value) => value > 0 && value < height), `${width}x${height} badge and summary text stay on screen`);
+  }
+});
+
+test("unavailable summary badge keeps the complete service tally at compact sizes", () => {
+  const stale: DashboardSource = {
+    ...sample,
+    id: "stale-region",
+    freshness: "stale",
+    status: "stale",
+    components: Array.from({ length: 6 }, (_, index) => ({ ...sample.components[0], id: `stale-${index}`, status: "stale" })),
+  };
+  const unavailable: DashboardSource = {
+    ...sample,
+    id: "unavailable-region",
+    freshness: "unavailable",
+    status: "stale",
+    components: [],
+  };
+
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
+    const svg = dashboardSVG([stale, unavailable], width, height);
+    const badge = svg.match(/<g role="status" aria-label="([^"]+)" data-health-badge="true">([\s\S]*?)<\/g>/);
+    assert.equal(badge?.[1], "Unavailable · 0/6");
+    const visibleLabel = badge?.[2].match(/<text\b[^>]*>(.*?)<\/text>/)?.[1];
+    assert.equal(visibleLabel, "Unavailable · 0/6", `${width}x${height} shows the complete truthful tally`);
+    if (width === 640) {
+      assert.ok(svgStatusBadgeWidth("Unavailable · 0/6", width / 1920, 420 * width / 1920, width - 32) > 420 * width / 1920,
+        "shared badge sizing grows enough to keep its compact status/count readable");
+    }
   }
 });
 

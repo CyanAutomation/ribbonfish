@@ -288,6 +288,16 @@ and the restored blue card and comparison renders below.
 | Uptime Kuma cards | [`office-uptime-kuma-cards-1920x1080.png`](../examples/api-dashboard/visual-samples/office-uptime-kuma-cards-1920x1080.png) | [`office-uptime-kuma-cards-1280x720.png`](../examples/api-dashboard/visual-samples/office-uptime-kuma-cards-1280x720.png) |
 | Statuspage + Uptime Kuma comparison | [`office-statuspage-kuma-comparison-1920x1080.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-1920x1080.png) | [`office-statuspage-kuma-comparison-1280x720.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-1280x720.png) |
 
+The current renderer uses a shared 48-pixel safe inset at 1920 by 1080, scaled
+to 32 pixels at 1280 by 720. These comparison images use the same synthetic
+fixture to show the former 24-pixel top / 48-pixel right inset beside the
+current 48-pixel top and right option:
+
+| Safe-area option | 1920 × 1080 | 1280 × 720 |
+| --- | --- | --- |
+| Current: 48 top / 48 right | [`office-statuspage-kuma-comparison-1920x1080.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-1920x1080.png) | [`office-statuspage-kuma-comparison-1280x720.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-1280x720.png) |
+| Reference: 24 top / 48 right | [`office-statuspage-kuma-comparison-top24-right48-1920x1080.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-top24-right48-1920x1080.png) | [`office-statuspage-kuma-comparison-top24-right48-1280x720.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-top24-right48-1280x720.png) |
+
 The comparison regression set also includes
 [`comparison-incidents-1280x720.png`](../examples/api-dashboard/visual-samples/comparison-incidents-1280x720.png).
 Physical monitor scaling, glare, and viewing-distance checks still need to be
