@@ -88,7 +88,7 @@ function inspectHistoryLayout(svg: string, width: number, height: number) {
     const anchor = attribute("text-anchor") ?? "start";
     const text = decodeSvgTextOnce(rawText!);
     const estimatedWidth = text.length * fontSize * 0.58;
-    return { text, y, left: anchor === "end" ? x - estimatedWidth : anchor === "middle" ? x - estimatedWidth / 2 : x,
+    return { text, y, fontSize, left: anchor === "end" ? x - estimatedWidth : anchor === "middle" ? x - estimatedWidth / 2 : x,
       right: anchor === "end" ? x : anchor === "middle" ? x + estimatedWidth / 2 : x + estimatedWidth };
   });
   const pips = [...svg.matchAll(/<rect\b([^>]*data-state="(?:operational|degraded|down|maintenance|pending|unknown|stale|no-data)"[^>]*)>/g)].map(([, attributes]) => {
@@ -112,6 +112,8 @@ function inspectHistoryLayout(svg: string, width: number, height: number) {
     assert.ok(label.y < firstMarker && firstMarker - label.y <= 80 * scale,
       `${width}x${height} history axis sits just above the first pip row`);
   }
+  assertTalliesClearHistoryAxes(texts, cardAxes, width, height);
+  assertStaleNoticeClearsHistoryAxis(svg, cardAxes, width, height);
   for (const text of texts.filter((node) => node.text.startsWith("Synthetic service") || /^(?:\d+h|\d+m|since )/.test(node.text))) {
     const rowMarkers = pips.filter((pip) => Math.abs(pip.centerY - text.y) <= 12 * scale);
     for (const marker of rowMarkers) {
@@ -120,6 +122,25 @@ function inspectHistoryLayout(svg: string, width: number, height: number) {
     }
     assert.ok(text.left >= 0 && text.right <= width, `${width}x${height} text “${text.text}” stays inside the viewport`);
   }
+}
+
+type SvgTextBounds = { text: string; y: number; fontSize: number; left: number; right: number };
+
+function assertTalliesClearHistoryAxes(texts: SvgTextBounds[], axes: SvgTextBounds[], width: number, height: number): void {
+  const overlaps = texts.filter((node) => /^\d+\/\d+ operational(?: ·|$)/.test(node.text)).some((tally) =>
+    axes.some((axis) => tally.left < axis.right && axis.left < tally.right
+      && tally.y - tally.fontSize < axis.y && axis.y - axis.fontSize < tally.y));
+  assert.ok(!overlaps, `${width}x${height} history axis clears current status counts`);
+}
+
+function assertStaleNoticeClearsHistoryAxis(svg: string, axes: SvgTextBounds[], width: number, height: number): void {
+  const staleBanner = /<g role="status" aria-label="Service data is stale; health unconfirmed"><rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"/.exec(svg);
+  if (!staleBanner) return;
+  const right = Number(staleBanner[1]) + Number(staleBanner[3]);
+  const bottom = Number(staleBanner[2]) + Number(staleBanner[4]);
+  const axis = axes.find((node) => node.right > right - Number(staleBanner[3]) * 0.6);
+  assert.ok(axis && axis.y - axis.fontSize >= bottom,
+    `${width}x${height} history axis clears the stale-source banner`);
 }
 
 test("Worker render inspection decodes exactly one XML entity layer", () => {

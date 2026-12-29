@@ -612,7 +612,8 @@ function renderCardRows(layout: CardLayout): string {
   if (!layout.showIndividualHistory) return rows;
   const right = layout.x + layout.width - layout.pad;
   const historyWidth = layout.scale * 160;
-  const axis = svgHistoryAxis({ x: right - historyWidth, y: layout.contentY - layout.scale * 23, width: historyWidth,
+  const axisY = layout.visibleRows[0]?.kind === "group" ? layout.contentY : layout.contentY - layout.scale * 23;
+  const axis = svgHistoryAxis({ x: right - historyWidth, y: axisY, width: historyWidth,
     scale: layout.scale, referenceAt: layout.source.fetchedAt });
   return `${axis}${rows}`;
 }
@@ -645,7 +646,7 @@ function renderStaleSourceNotice(layout: CardLayout): string {
   const lastSuccessful = lastSuccessfulUpdate(layout.source);
   const details = [layout.sourceStatusLabel, layout.source.error, lastSuccessful ? `Last successful data ${lastSuccessful}` : undefined]
     .filter((detail): detail is string => typeof detail === "string");
-  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
+  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 84, width: layout.width - layout.pad * 2, scale: layout.scale,
     title: "Service data is stale; health unconfirmed", detail: details, color: colors.stale });
 }
 
