@@ -24,16 +24,14 @@ assert.match(`${chrootAttempt.stdout ?? ""}\n${chrootAttempt.stderr ?? ""}`, /op
 
 const mountDirectory = mkdtempSync(join(tmpdir(), "archerfish-seccomp-"));
 try {
-  const mountAttempt = spawnSync("mount", ["-t", "tmpfs", "-o", "size=1m,nosuid,nodev", "tmpfs", mountDirectory],
-    { encoding: "utf8", timeout: 3000 });
-  assert.equal(mountAttempt.error, undefined, "the mount negative check must execute");
-  if (mountAttempt.status === 0) {
-    const unmountAttempt = spawnSync("umount", [mountDirectory], { encoding: "utf8", timeout: 3000 });
-    assert.equal(unmountAttempt.status, 0, "unexpectedly successful test mount must be cleaned up");
-  }
-  assert.notEqual(mountAttempt.status, 0, "mount must remain unavailable without CAP_SYS_ADMIN");
-  assert.match(`${mountAttempt.stdout ?? ""}\n${mountAttempt.stderr ?? ""}`, /operation not permitted|permission denied/i,
-    "the kernel or CAP_SYS_ADMIN-gated seccomp rule must reject mount");
+  const mountAttempt = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "mount", "-t", "tmpfs",
+    "-o", "size=1m,nosuid,nodev", "tmpfs", mountDirectory], { encoding: "utf8", timeout: 3000 });
+  assert.equal(mountAttempt.error, undefined, "the nested user-namespace mount negative check must execute");
+  const mountOutput = `${mountAttempt.stdout ?? ""}\n${mountAttempt.stderr ?? ""}`;
+  assert.notEqual(mountAttempt.status, 0, "CAP_SYS_ADMIN in a nested user namespace must not bypass the seccomp gate");
+  assert.match(mountOutput, /^mount: /m, "unshare must launch mount so the check exercises the protected syscall");
+  assert.match(mountOutput, /operation not permitted|permission denied/i,
+    "the CAP_SYS_ADMIN-gated seccomp rule must reject mount after the nested user namespace grants its local capability");
 } finally {
   rmSync(mountDirectory, { recursive: true, force: true });
 }
