@@ -81,6 +81,12 @@ test("migration 0030 installs a default-open singleton and atomically guards old
   const admissionMigrationIndex = names.indexOf("0030_capture_admission_hold.sql");
   assert.notEqual(admissionMigrationIndex, -1, "this additive prerequisite owns migration 0030");
   assert.equal(names[admissionMigrationIndex - 1]?.slice(0, 4), "0029", "admission hold follows migration 0029 while later migrations remain allowed");
+  assert.deepEqual(names.slice(admissionMigrationIndex, admissionMigrationIndex + 4), [
+    "0030_capture_admission_hold.sql",
+    "0031_capture_nodes.sql",
+    "0032_capture_node_completion_witness.sql",
+    "0033_capture_node_failure_witness.sql",
+  ], "Archerfish migration numbering follows the already-applied hold without a collision");
 
   const migration = await readFile(join(packageRoot, "migrations/0030_capture_admission_hold.sql"), "utf8");
   const setup = join(persistTo, "capture-admission-setup.sql");

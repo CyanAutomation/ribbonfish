@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,11 +11,96 @@ import { withoutCaptureNodeExecutionTriggers } from "./migration-fixtures.ts";
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const wrangler = createRequire(import.meta.url).resolve("wrangler");
 
-test("0030-0032 apply in local D1 without changing cloud rows and preserve recovered node work", async (t) => {
+test("0030-0033 apply one at a time through Wrangler and record ordered local D1 ledger entries", async (t) => {
+  const persistTo = await mkdtemp(join(tmpdir(), "ribbonfish-capture-node-sequence-"));
+  t.after(() => rm(persistTo, { recursive: true, force: true }));
+  const operatorRoot = join(persistTo, "operator");
+  const migrationDir = join(operatorRoot, "migrations");
+  const config = join(operatorRoot, "wrangler.toml");
+  await mkdir(migrationDir, { recursive: true });
+  await writeFile(config, `[[d1_databases]]\nbinding = "DB"\ndatabase_name = "ribbonfish-devices"\n` +
+    `database_id = "f17f5835-614a-4896-bb4c-12edc1b3546a"\nmigrations_dir = "migrations"\n`);
+  const base = join(persistTo, "base.sql");
+  await writeFile(base, `
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE capture_targets (
+      capture_id TEXT PRIMARY KEY, capture_type TEXT NOT NULL DEFAULT 'browser-screenshot', variant_key TEXT NOT NULL,
+      url TEXT NOT NULL, capture_interval_seconds INTEGER NOT NULL DEFAULT 900, viewport_width INTEGER NOT NULL DEFAULT 1280,
+      viewport_height INTEGER NOT NULL DEFAULT 720, wait_for_selector TEXT, enabled INTEGER NOT NULL DEFAULT 1,
+      validator_etag TEXT, validator_last_modified TEXT, current_sha256 TEXT, current_size INTEGER,
+      created_at INTEGER NOT NULL, next_due_at INTEGER NOT NULL, last_attempt_at INTEGER, last_success_at INTEGER,
+      last_error TEXT, failure_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE capture_jobs (
+      job_id TEXT PRIMARY KEY, capture_id TEXT NOT NULL REFERENCES capture_targets(capture_id),
+      status TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','failed','deferred')),
+      attempts INTEGER NOT NULL DEFAULT 0, retry_cycle_attempts INTEGER NOT NULL DEFAULT 0,
+      recovery_attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, started_at INTEGER,
+      lease_until INTEGER, finished_at INTEGER, retry_after_at INTEGER, result_kind TEXT NOT NULL DEFAULT 'screenshot', error TEXT,
+      queue_dispatch_attempts INTEGER NOT NULL DEFAULT 0, queue_dispatch_after_at INTEGER, queue_dispatch_lease_until INTEGER,
+      scheduled_due_at INTEGER
+    );
+    CREATE TABLE capture_history (
+      capture_id TEXT NOT NULL REFERENCES capture_targets(capture_id), job_id TEXT NOT NULL REFERENCES capture_jobs(job_id),
+      sha256 TEXT NOT NULL, size INTEGER NOT NULL, captured_at INTEGER NOT NULL,
+      browser_ms INTEGER NOT NULL DEFAULT 0, browser_ms_source TEXT NOT NULL DEFAULT 'unknown',
+      PRIMARY KEY (capture_id, job_id)
+    );
+    INSERT INTO capture_targets (capture_id, variant_key, url, created_at, next_due_at)
+      VALUES ('legacy-site', 'legacy-v1', 'https://status.example.test/', 10, 20);
+    INSERT INTO capture_jobs (job_id, capture_id, status, created_at, finished_at)
+      VALUES ('legacy-job', 'legacy-site', 'succeeded', 10, 20);
+    INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source)
+      VALUES ('legacy-site', 'legacy-job', '${"a".repeat(64)}', 10, 20, 600, 'response_header');
+  `);
+  const run = (args: string[]) => spawnSync(process.execPath, [wrangler, ...args], {
+    cwd: packageRoot,
+    env: { ...process.env, CI: "1", XDG_CONFIG_HOME: join(persistTo, "config-home"), WRANGLER_HIDE_BANNER: "true" },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  const initialized = run(["d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+    "--config", config, "--file", base]);
+  assert.ifError(initialized.error);
+  assert.equal(initialized.status, 0, `${initialized.stdout}\n${initialized.stderr}`);
+
+  const names = ["0030_capture_admission_hold.sql", "0031_capture_nodes.sql",
+    "0032_capture_node_completion_witness.sql", "0033_capture_node_failure_witness.sql"];
+  for (let index = 0; index < names.length; index += 1) {
+    const name = names[index];
+    await rm(migrationDir, { recursive: true, force: true });
+    await mkdir(migrationDir, { recursive: true });
+    await writeFile(join(migrationDir, name), await readFile(join(packageRoot, "migrations", name), "utf8"));
+    const applied = run(["d1", "migrations", "apply", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+      "--config", config, "--force"]);
+    assert.ifError(applied.error);
+    assert.equal(applied.status, 0, `${name}: ${applied.stdout}\n${applied.stderr}`);
+    assert.match(applied.stdout, new RegExp(name.replaceAll(".", "\\.")));
+    const ledger = run(["d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+      "--config", config, "--command", "SELECT name FROM d1_migrations ORDER BY id", "--json"]);
+    assert.ifError(ledger.error);
+    assert.equal(ledger.status, 0, `${ledger.stdout}\n${ledger.stderr}`);
+    for (const expected of names.slice(0, index + 1)) assert.ok(ledger.stdout.includes(expected), `${name} ledger must contain ${expected}`);
+    assert.ok(!ledger.stdout.includes(names[index + 1] ?? "never-a-migration.sql"), `${name} must not apply later migrations`);
+  }
+  const final = run(["d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+    "--config", config, "--command", `SELECT CASE WHEN
+      (SELECT paused FROM capture_admission_control WHERE singleton = 1) = 0 AND
+      (SELECT capture_provider FROM capture_targets WHERE capture_id = 'legacy-site') = 'cloudflare' AND
+      (SELECT browser_ms FROM capture_history WHERE job_id = 'legacy-job') = 600 AND
+      (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'capture_jobs_admission_%') = 3
+      THEN 1 ELSE 0 END AS safe_defaults`, "--json"]);
+  assert.ifError(final.error);
+  assert.equal(final.status, 0, `${final.stdout}\n${final.stderr}`);
+  assert.match(final.stdout, /"safe_defaults": 1/);
+});
+
+test("0030 admission hold and 0031-0033 Archerfish migrations preserve cloud rows, guards, and recovered work in local D1", async (t) => {
   const persistTo = await mkdtemp(join(tmpdir(), "ribbonfish-capture-node-d1-"));
   t.after(() => rm(persistTo, { recursive: true, force: true }));
-  const migrations = await Promise.all(["0030_capture_nodes.sql", "0031_capture_node_completion_witness.sql",
-    "0032_capture_node_failure_witness.sql"].map((name) => readFile(join(packageRoot, "migrations", name), "utf8")));
+  const [admissionMigration, ...migrations] = await Promise.all(["0030_capture_admission_hold.sql", "0031_capture_nodes.sql",
+    "0032_capture_node_completion_witness.sql", "0033_capture_node_failure_witness.sql"]
+    .map((name) => readFile(join(packageRoot, "migrations", name), "utf8")));
   const fixture = join(persistTo, "capture-node-phase2.sql");
   await writeFile(fixture, `
     PRAGMA foreign_keys = ON;
@@ -45,6 +130,7 @@ test("0030-0032 apply in local D1 without changing cloud rows and preserve recov
     INSERT INTO capture_jobs (job_id, capture_id, status, created_at, finished_at) VALUES ('cloud-job', 'cloud-site', 'succeeded', 10, 20);
     INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source)
       VALUES ('cloud-site', 'cloud-job', '${"a".repeat(64)}', 12, 20, 600, 'response_header');
+    ${admissionMigration}
     ${migrations.join("\n")}
     INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at,
       approved_by, last_heartbeat_at, available) VALUES ('node-one', 'key-one', 'fingerprint-one', 'approved', '1.0.0', 1000, 1000,
@@ -92,11 +178,13 @@ test("0030-0032 apply in local D1 without changing cloud rows and preserve recov
   `);
 
   const run = (args: string[]) => spawnSync(process.execPath, [wrangler, ...args], {
-    cwd: packageRoot, env: { ...process.env, CI: "1" }, encoding: "utf8", timeout: 30_000,
+    cwd: packageRoot, env: { ...process.env, CI: "1", XDG_CONFIG_HOME: join(persistTo, "config"), WRANGLER_HIDE_BANNER: "true" },
+    encoding: "utf8", timeout: 30_000,
   });
   const runAsync = (args: string[]) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [wrangler, ...args], {
-      cwd: packageRoot, env: { ...process.env, CI: "1" }, stdio: ["ignore", "pipe", "pipe"],
+      cwd: packageRoot, env: { ...process.env, CI: "1", XDG_CONFIG_HOME: join(persistTo, "config"), WRANGLER_HIDE_BANNER: "true" },
+      stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
@@ -120,6 +208,58 @@ test("0030-0032 apply in local D1 without changing cloud rows and preserve recov
     assert.ifError(result.error);
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   };
+  const expectRejectedSql = async (name: string, sql: string, reason: string) => {
+    const path = join(persistTo, `${name}.sql`);
+    await writeFile(path, sql);
+    const result = run(["d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+      "--config", "wrangler.management.toml", "--file", path]);
+    assert.ifError(result.error);
+    assert.notEqual(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(`${result.stdout}\n${result.stderr}`, new RegExp(reason));
+  };
+
+  await executeSql("admission-open-compatibility", `
+    CREATE TABLE admission_migration_assertions (passed INTEGER NOT NULL CHECK (passed = 1));
+    INSERT INTO admission_migration_assertions SELECT CASE WHEN
+      (SELECT paused FROM capture_admission_control WHERE singleton = 1) = 0 AND
+      (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'capture_jobs_admission_%') = 3 AND
+      (SELECT capture_provider FROM capture_targets WHERE capture_id = 'cloud-site') = 'cloudflare'
+    THEN 1 ELSE 0 END;
+    INSERT OR IGNORE INTO capture_jobs (job_id, capture_id, status, created_at)
+      VALUES ('legacy-worker-after-all-migrations', 'cloud-site', 'queued', 2000);
+  `);
+  await executeSql("admission-hold-drains-accepted", `
+    INSERT OR IGNORE INTO capture_jobs (job_id, capture_id, status, created_at)
+      VALUES ('accepted-before-local-hold', 'cloud-site', 'queued', 2001);
+    UPDATE capture_admission_control SET paused = 1, changed_at = 2002, changed_by = 'test-operator' WHERE singleton = 1;
+    UPDATE capture_jobs SET status = 'succeeded', finished_at = 2004, lease_until = NULL WHERE job_id = 'accepted-before-local-hold';
+  `);
+  await expectRejectedSql("admission-held-old-worker-insert",
+    "INSERT OR IGNORE INTO capture_jobs (job_id, capture_id, status, created_at) VALUES ('blocked-by-hold', 'cloud-site', 'queued', 2005);",
+    "capture_admission_paused");
+  await executeSql("admission-remove-control", "DELETE FROM capture_admission_control WHERE singleton = 1;");
+  await expectRejectedSql("admission-missing-old-worker-insert",
+    "INSERT OR IGNORE INTO capture_jobs (job_id, capture_id, status, created_at) VALUES ('blocked-missing-control', 'cloud-site', 'queued', 2006);",
+    "capture_admission_control_missing");
+  await executeSql("admission-invalid-control", `
+    INSERT INTO capture_admission_control (singleton, paused, changed_at, changed_by) VALUES (1, 0, 0, 'recovery');
+    PRAGMA ignore_check_constraints = ON;
+    UPDATE capture_admission_control SET changed_at = 'invalid' WHERE singleton = 1;
+  `);
+  await expectRejectedSql("admission-invalid-old-worker-insert",
+    "INSERT OR IGNORE INTO capture_jobs (job_id, capture_id, status, created_at) VALUES ('blocked-invalid-control', 'cloud-site', 'queued', 2007);",
+    "capture_admission_control_invalid");
+  await executeSql("admission-restore-control", `
+    DELETE FROM capture_admission_control WHERE singleton = 1;
+    INSERT INTO capture_admission_control (singleton, paused, changed_at, changed_by) VALUES (1, 0, 0, 'recovery');
+    CREATE TABLE admission_drain_assertions (passed INTEGER NOT NULL CHECK (passed = 1));
+    INSERT INTO admission_drain_assertions SELECT CASE WHEN
+      (SELECT status FROM capture_jobs WHERE job_id = 'accepted-before-local-hold') = 'succeeded' AND
+      (SELECT status FROM capture_jobs WHERE job_id = 'legacy-worker-after-all-migrations') = 'queued' AND
+      (SELECT COUNT(*) FROM capture_jobs WHERE job_id IN ('blocked-by-hold', 'blocked-missing-control', 'blocked-invalid-control')) = 0
+    THEN 1 ELSE 0 END;
+  `);
+
   const raceSql = async (name: string, sql: string) => {
     const path = join(persistTo, `${name}.sql`);
     await writeFile(path, sql);

@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
-const migration = await readFile(new URL("../migrations/0030_capture_nodes.sql", import.meta.url), "utf8");
-const completionMigration = await readFile(new URL("../migrations/0031_capture_node_completion_witness.sql", import.meta.url), "utf8");
-const failureMigration = await readFile(new URL("../migrations/0032_capture_node_failure_witness.sql", import.meta.url), "utf8");
+const admissionMigration = await readFile(new URL("../migrations/0030_capture_admission_hold.sql", import.meta.url), "utf8");
+const migration = await readFile(new URL("../migrations/0031_capture_nodes.sql", import.meta.url), "utf8");
+const completionMigration = await readFile(new URL("../migrations/0032_capture_node_completion_witness.sql", import.meta.url), "utf8");
+const failureMigration = await readFile(new URL("../migrations/0033_capture_node_failure_witness.sql", import.meta.url), "utf8");
+
+test("Archerfish migrations follow the admission hold with unique sequential numbers", async () => {
+  const names = (await readdir(new URL("../migrations/", import.meta.url))).sort();
+  assert.deepEqual(names.filter((name) => /^003[0-3]_/.test(name)), [
+    "0030_capture_admission_hold.sql",
+    "0031_capture_nodes.sql",
+    "0032_capture_node_completion_witness.sql",
+    "0033_capture_node_failure_witness.sql",
+  ]);
+});
 
 function migrationDatabase() {
   const database = new DatabaseSync(":memory:");
@@ -31,6 +42,7 @@ function migrationDatabase() {
     INSERT INTO capture_targets (capture_id, capture_type, variant_key, url) VALUES ('api-1', 'api-dashboard', 'v2', 'https://status.example.test/');
     INSERT INTO capture_jobs (job_id, capture_id) VALUES ('job-1', 'browser-1');
     INSERT INTO capture_history VALUES ('browser-1', 'job-1', 'a', 10, 20);
+    ${admissionMigration}
     ${migration}
     ${completionMigration}
     ${failureMigration}
@@ -59,6 +71,32 @@ test("capture-node migration keeps legacy Cloudflare defaults and creates a free
     assert.equal(database.prepare("SELECT capture_provider FROM capture_targets WHERE capture_id = 'browser-1'").get()?.capture_provider, "cloudflare");
     assert.equal(database.prepare("SELECT capture_provider FROM capture_targets WHERE capture_id = 'api-1'").get()?.capture_provider, "cloudflare");
     assert.equal(database.prepare("SELECT generation, owner_type FROM capture_execution_slot WHERE singleton = 1").get()?.generation, 0);
+    assert.equal(database.prepare("SELECT paused FROM capture_admission_control WHERE singleton = 1").get()?.paused, 0);
+    assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'capture_jobs_admission_%'").get()?.count, 3);
+    database.prepare("INSERT OR IGNORE INTO capture_jobs (job_id, capture_id) VALUES ('legacy-worker-job', 'browser-1')").run();
+    assert.equal(database.prepare("SELECT status FROM capture_jobs WHERE job_id = 'legacy-worker-job'").get()?.status, "queued");
+  } finally { database.close(); }
+});
+
+test("Archerfish migrations preserve default-open, fail-closed admission guards, and drain accepted work", () => {
+  const database = migrationDatabase();
+  try {
+    database.prepare("INSERT OR IGNORE INTO capture_jobs (job_id, capture_id) VALUES ('accepted-before-hold', 'browser-1')").run();
+    database.prepare("UPDATE capture_admission_control SET paused = 1, changed_at = 10, changed_by = 'operator' WHERE singleton = 1").run();
+    assert.throws(() => database.prepare("INSERT OR IGNORE INTO capture_jobs (job_id, capture_id) VALUES ('blocked', 'browser-1')").run(),
+      /capture_admission_paused/);
+    database.prepare("UPDATE capture_jobs SET status = 'running', started_at = 11, lease_until = 100 WHERE job_id = 'accepted-before-hold'").run();
+    database.prepare("UPDATE capture_jobs SET status = 'succeeded', finished_at = 12, lease_until = NULL WHERE job_id = 'accepted-before-hold'").run();
+    assert.equal(database.prepare("SELECT status FROM capture_jobs WHERE job_id = 'accepted-before-hold'").get()?.status, "succeeded");
+
+    database.prepare("DELETE FROM capture_admission_control WHERE singleton = 1").run();
+    assert.throws(() => database.prepare("INSERT OR IGNORE INTO capture_jobs (job_id, capture_id) VALUES ('missing-state', 'browser-1')").run(),
+      /capture_admission_control_missing/);
+    database.prepare("INSERT INTO capture_admission_control (singleton, paused, changed_at, changed_by) VALUES (1, 0, 0, 'recovery')").run();
+    database.exec("PRAGMA ignore_check_constraints = ON;");
+    database.prepare("UPDATE capture_admission_control SET changed_at = 'invalid' WHERE singleton = 1").run();
+    assert.throws(() => database.prepare("INSERT OR IGNORE INTO capture_jobs (job_id, capture_id) VALUES ('invalid-state', 'browser-1')").run(),
+      /capture_admission_control_invalid/);
   } finally { database.close(); }
 });
 
