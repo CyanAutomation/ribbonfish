@@ -43,17 +43,15 @@ const glyphColors: Record<GlyphState, string> = {
   "no-data": "#cbd5e1", partial: "#cbd5e1",
 };
 
+const glyphLabelStates: Array<[RegExp, GlyphState]> = [
+  [/unavailable/, "unavailable"], [/(?:stale|delayed)/, "stale"], [/degraded/, "degraded"],
+  [/(?:maintenance|maint)/, "maintenance"], [/pending/, "pending"], [/unknown/, "unknown"],
+  [/down/, "down"], [/(?:operational|healthy|data fresh)/, "operational"],
+];
+
 function glyphStateFromLabel(value: string): GlyphState {
   const label = value.toLowerCase();
-  if (label.includes("unavailable")) return "unavailable";
-  if (label.includes("stale") || label.includes("delayed")) return "stale";
-  if (label.includes("degraded")) return "degraded";
-  if (label.includes("maintenance") || label.includes("maint")) return "maintenance";
-  if (label.includes("pending")) return "pending";
-  if (label.includes("unknown")) return "unknown";
-  if (label.includes("down")) return "down";
-  if (label.includes("operational") || label.includes("healthy") || label.includes("data fresh")) return "operational";
-  return "unknown";
+  return glyphLabelStates.find(([pattern]) => pattern.test(label))?.[1] ?? "unknown";
 }
 
 /** Small shape-led state glyph shared by the dashboard key, cards and events. */
@@ -168,28 +166,37 @@ function serviceHistoryLayout(history: HistoryPipState[] | undefined, scale: num
 
 type ServiceRowInput = { x: number; y: number; right: number; scale: number; textScale?: number; name: string; status: string; color: string; statusMeta?: string; glyphState?: string; staleOverlay?: "stale" | "unavailable"; ariaLabel?: string; compact?: boolean; showStatus?: boolean; history?: HistoryPipState[] };
 
-function serviceRowTextLayout(input: ServiceRowInput) {
-  const { x, right, scale, name, status, statusMeta, history } = input;
+function serviceRowStatusLayout(input: ServiceRowInput) {
+  const { x, right, scale, status, statusMeta, history } = input;
   const compact = input.compact ?? false;
-  const showStatus = input.showStatus ?? false;
-  const statusLabel = [showStatus ? status : undefined, statusMeta].filter(Boolean).join(" · ");
+  const statusLabel = [input.showStatus ? status : undefined, statusMeta].filter(Boolean).join(" · ");
+  if (!statusLabel) return { statusLabel, shownStatus: "", statusColumnWidth: 0 };
   const textScale = input.textScale ?? scale;
   const statusCharWidth = textScale * (compact ? 7 : 9.5);
-  const statusColumnWidth = statusLabel
-    ? Math.min(scale * (compact ? 90 : 170), (right - x) * (history?.length ? 0.3 : serviceStatusShare(statusLabel)))
-    : 0;
-  const maxStatusChars = Math.floor(statusColumnWidth / statusCharWidth);
-  const shownStatus = statusLabel ? truncateText(statusLabel, maxStatusChars) : "";
+  const statusColumnWidth = Math.min(scale * (compact ? 90 : 170), (right - x) * (history?.length ? 0.3 : serviceStatusShare(statusLabel)));
+  return { statusLabel, shownStatus: truncateText(statusLabel, Math.floor(statusColumnWidth / statusCharWidth)), statusColumnWidth };
+}
+
+function serviceRowGeometry(input: ServiceRowInput, statusLabel: string, statusColumnWidth: number) {
+  const { x, right, scale, history } = input;
+  const compact = input.compact ?? false;
+  const textScale = input.textScale ?? scale;
   const historyLayout = serviceHistoryLayout(history, scale, compact);
   const glyphSize = Math.max(16, scale * 22);
   const glyphX = x + scale * 2;
-  const glyphCenterX = glyphX + glyphSize / 2;
   const textX = glyphX + glyphSize + scale * 8;
   const historyX = right - historyLayout.width;
   const statusRight = history?.length ? historyX - historyLayout.gap : right;
-  const nameRight = statusLabel ? statusRight - statusColumnWidth - scale * 8 : history?.length ? historyX - historyLayout.gap : right;
+  let nameRight = history?.length ? historyX - historyLayout.gap : right;
+  if (statusLabel) nameRight = statusRight - statusColumnWidth - scale * 8;
   const maxName = Math.max(8, Math.floor((nameRight - textX) / (textScale * 12)));
-  return { statusLabel, shownStatus, textScale, glyphSize, glyphX, glyphCenterX, textX, historyX, maxName, statusRight, historyLayout };
+  return { textScale, glyphSize, glyphX, glyphCenterX: glyphX + glyphSize / 2, textX, historyX, maxName, statusRight, historyLayout };
+}
+
+function serviceRowTextLayout(input: ServiceRowInput) {
+  const status = serviceRowStatusLayout(input);
+  const geometry = serviceRowGeometry(input, status.statusLabel, status.statusColumnWidth);
+  return { ...status, ...geometry };
 }
 
 function serviceRowAccessibleLabel(input: ServiceRowInput): string {
@@ -198,7 +205,7 @@ function serviceRowAccessibleLabel(input: ServiceRowInput): string {
 }
 
 export function svgServiceRow(input: ServiceRowInput): string {
-  const { x, y, right, scale, name, status, color, history } = input;
+  const { y, scale, name, status, color, history } = input;
   const { textScale, glyphSize, glyphX, glyphCenterX, textX, historyX, maxName, statusRight, historyLayout, shownStatus } = serviceRowTextLayout(input);
   const compact = input.compact ?? false;
   const accessibleLabel = serviceRowAccessibleLabel(input);

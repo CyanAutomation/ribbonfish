@@ -208,10 +208,29 @@ function overflowLines(source: DashboardSource, hidden: DashboardSource["compone
 }
 
 const historyBucketMs = 2 * 60 * 60_000;
+const historyHealthRank: Record<Health, number> = {
+  down: 0, degraded: 1, maintenance: 2, pending: 3, unknown: 4, operational: 5, stale: 6,
+};
 
 function componentHasHistory(component: DashboardSource["components"][number]): boolean {
   return Boolean(component.historyBuckets?.version === 1 && component.historyBuckets.buckets.length)
     || Boolean(component.history?.length);
+}
+
+function recentComponentStatus(component: DashboardSource["components"][number], start: number): Health | undefined {
+  const statuses: Health[] = [];
+  const savedBuckets = component.historyBuckets?.version === 1 && component.historyBuckets.bucketMinutes === 120
+    ? component.historyBuckets.buckets
+    : [];
+  for (const bucket of savedBuckets) {
+    if (bucket.start === start && bucket.status !== "stale") statuses.push(bucket.status);
+  }
+  for (const beat of component.history ?? []) {
+    const timestamp = Date.parse(beat.at);
+    if (!Number.isFinite(timestamp) || Math.floor(timestamp / historyBucketMs) * historyBucketMs !== start || beat.status === "stale") continue;
+    statuses.push(beat.status);
+  }
+  return statuses.toSorted((left, right) => historyHealthRank[left] - historyHealthRank[right])[0];
 }
 
 function recentGroupChecks(components: DashboardSource["components"], fetchedAt: string): HistoryPipState[] {
@@ -222,29 +241,14 @@ function recentGroupChecks(components: DashboardSource["components"], fetchedAt:
   const lastStart = Math.floor(reference / historyBucketMs) * historyBucketMs;
   const starts: number[] = [];
   for (let start = firstStart; start <= lastStart; start += historyBucketMs) starts.push(start);
-  const rank = (health: Health) => ({ down: 0, degraded: 1, maintenance: 2, pending: 3, unknown: 4, operational: 5, stale: 6 })[health];
-  const statusFor = (component: DashboardSource["components"][number], start: number): Health | undefined => {
-    let worst: Health | undefined;
-    if (component.historyBuckets?.version === 1 && component.historyBuckets.bucketMinutes === 120) {
-      for (const bucket of component.historyBuckets.buckets) {
-        if (bucket.start === start && bucket.status !== "stale" && (!worst || rank(bucket.status) < rank(worst))) worst = bucket.status;
-      }
-    }
-    for (const beat of component.history ?? []) {
-      const timestamp = Date.parse(beat.at);
-      if (Number.isFinite(timestamp) && Math.floor(timestamp / historyBucketMs) * historyBucketMs === start
-        && beat.status !== "stale" && (!worst || rank(beat.status) < rank(worst))) worst = beat.status;
-    }
-    return worst;
-  };
   return starts.map((start) => {
     let observedCount = 0;
     let worst: Health | undefined;
     for (const component of monitors) {
-      const status = statusFor(component, start);
+      const status = recentComponentStatus(component, start);
       if (!status) continue;
       observedCount += 1;
-      if (!worst || rank(status) < rank(worst)) worst = status;
+      if (!worst || historyHealthRank[status] < historyHealthRank[worst]) worst = status;
     }
     return { status: worst ?? null, observedCount, totalCount: monitors.length, start, edgeAt: reference };
   });
@@ -295,11 +299,19 @@ function addGroupRows(
   }
 }
 
-function buildServiceRows(source: DashboardSource, showIndividualHistory: boolean, compact = false): ServiceDisplayRow[] {
+function compactKumaSummaryRows(source: DashboardSource): ServiceDisplayRow[] {
   const services = source.components.filter((component) => !component.isGroup);
-  if (compact && source.provider === "uptime-kuma") {
-    return [{ kind: "summary", count: services.length, components: services, label: "services", history: recentGroupChecks(services, source.fetchedAt) }];
-  }
+  return [{ kind: "summary", count: services.length, components: services, label: "services", history: recentGroupChecks(services, source.fetchedAt) }];
+}
+
+function buildCardServiceRows(source: DashboardSource, showIndividualHistory: boolean, compact: boolean): ServiceDisplayRow[] {
+  return compact && source.provider === "uptime-kuma"
+    ? compactKumaSummaryRows(source)
+    : buildServiceRows(source, showIndividualHistory);
+}
+
+function buildServiceRows(source: DashboardSource, showIndividualHistory: boolean): ServiceDisplayRow[] {
+  const services = source.components.filter((component) => !component.isGroup);
   const parentGroups = (source.groups ?? source.components.filter((component) => component.isGroup)
     .map((component) => ({ id: component.id, name: component.name, order: component.groupOrder ?? component.componentOrder ?? 0 })))
     .sort((a, b) => a.order - b.order);
@@ -345,6 +357,11 @@ function buildCardEvents(source: DashboardSource): SvgDashboardEvent[] {
     ...source.incidents.map((item) => ({ kind: "Incident" as const, name: item.name, status: item.status, impact: item.impact,
       color: item.impact === "critical" || item.impact === "major" ? colors.down : colors.degraded, updatedAt: item.updatedAt, referenceAt: source.fetchedAt })),
   ];
+}
+
+function showIndividualKumaHistory(source: DashboardSource, services: DashboardSource["components"], compact: boolean, width: number, scale: number): boolean {
+  if (compact || source.provider !== "uptime-kuma" || width < scale * 720) return false;
+  return source.freshness === "fresh" || services.some(componentHasHistory);
 }
 
 function visibleRows(rows: ServiceDisplayRow[], maxLines: number): ServiceDisplayRow[] {
@@ -405,9 +422,8 @@ function buildCardLayout(props: CardProps): CardLayout {
   const left = x + pad;
   const services = source.components.filter((component) => !component.isGroup);
   const hasParentGroups = Boolean(source.groups?.length || source.components.some((component) => component.isGroup));
-  const showIndividualHistory = !compact && source.provider === "uptime-kuma" && width >= scale * 720
-    && (source.freshness === "fresh" || services.some(componentHasHistory));
-  const serviceRows = buildServiceRows(source, showIndividualHistory, compact);
+  const showIndividualHistory = showIndividualKumaHistory(source, services, compact, width, scale);
+  const serviceRows = buildCardServiceRows(source, showIndividualHistory, compact);
   const events = buildCardEvents(source);
   const visibleEvents = events.slice(0, 3);
   const eventAreaHeight = visibleEvents.length && !compact ? s(18 + visibleEvents.length * 54) : 0;

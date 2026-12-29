@@ -34,17 +34,24 @@ function observedStatus(index: number, hour: number): number | string {
   return 1;
 }
 
+function includeSyntheticMonitor(region: SyntheticRegion, index: number, hour: number, initial: boolean): boolean {
+  if (initial) return region.count === 51 ? [0, 1, 5, 17, 25, 50].includes(index) : [0, 1, 5].includes(index);
+  if (region.count === 51 && hour >= 11 && hour <= 16) return false;
+  return region.count !== 9 || hour < 6 || hour > 9 || ![1, 4, 7].includes(index);
+}
+
+function syntheticMonitorHeartbeats(index: number, endAt: number, hour: number) {
+  return Array.from({ length: beatsPerMonitor }, (_, sample) => ({
+    status: observedStatus(index, hour),
+    time: new Date(endAt - (beatsPerMonitor - 1 - sample) * sampleIntervalMs).toISOString(),
+    ping: sample % 4 === 0 ? null : 35 + (index % 9) * 7 + (sample % 13),
+  }));
+}
+
 function heartbeatMap(region: SyntheticRegion, endAt: number, hour: number, initial = false) {
   const records: Record<string, Array<{ status: number | string; time: string; ping: number | null }>> = {};
   for (let index = 0; index < region.count; index += 1) {
-    if (initial && (region.count === 51 ? ![0, 1, 5, 17, 25, 50].includes(index) : ![0, 1, 5].includes(index))) continue;
-    if (region.count === 51 && hour >= 11 && hour <= 16) continue;
-    if (region.count === 9 && hour >= 6 && hour <= 9 && [1, 4, 7].includes(index)) continue;
-    records[String(index + 1)] = Array.from({ length: beatsPerMonitor }, (_, sample) => ({
-      status: observedStatus(index, hour),
-      time: new Date(endAt - (beatsPerMonitor - 1 - sample) * sampleIntervalMs).toISOString(),
-      ping: sample % 4 === 0 ? null : 35 + (index % 9) * 7 + (sample % 13),
-    }));
+    if (includeSyntheticMonitor(region, index, hour, initial)) records[String(index + 1)] = syntheticMonitorHeartbeats(index, endAt, hour);
   }
   return records;
 }

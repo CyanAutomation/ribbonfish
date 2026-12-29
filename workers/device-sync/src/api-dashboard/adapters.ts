@@ -417,16 +417,16 @@ function addKumaHistoryBucket(buckets: Map<number, Exclude<Health, "stale">>, st
   if (!existing || kumaHistoryRank[observed] < kumaHistoryRank[existing]) buckets.set(start, observed);
 }
 
+function savedKumaBucketStart(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (typeof value === "string") return Date.parse(value);
+  return Number.NaN;
+}
+
 function addSavedKumaBuckets(buckets: Map<number, Exclude<Health, "stale">>, previous: DashboardComponent | undefined, now: Date): void {
   const summary = previous?.historyBuckets;
-  if (summary?.version === 1 && summary.bucketMinutes === 120 && Array.isArray(summary.buckets)) {
-    for (const bucket of summary.buckets) {
-      // Keep one read path for the short-lived string form used by early local previews.
-      const start = typeof bucket?.start === "number" ? bucket.start
-        : typeof bucket?.start === "string" ? Date.parse(bucket.start) : Number.NaN;
-      addKumaHistoryBucket(buckets, start, bucket?.status, now);
-    }
-  }
+  if (summary?.version !== 1 || summary.bucketMinutes !== 120 || !Array.isArray(summary.buckets)) return;
+  for (const bucket of summary.buckets) addKumaHistoryBucket(buckets, savedKumaBucketStart(bucket?.start), bucket?.status, now);
 }
 
 function addLegacyKumaHistory(buckets: Map<number, Exclude<Health, "stale">>, previous: DashboardComponent | undefined, now: Date): void {
