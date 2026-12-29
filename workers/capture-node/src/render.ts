@@ -12,7 +12,9 @@ export class CaptureNodeRenderError extends Error {
   }
 }
 
-export function launchCaptureBrowser(proxyServer?: string, launch: typeof chromium.launch = chromium.launch): Promise<Browser> {
+const launchChromium: typeof chromium.launch = (options) => chromium.launch(options);
+
+export function launchCaptureBrowser(proxyServer?: string, launch: typeof chromium.launch = launchChromium): Promise<Browser> {
   return launch({
     headless: true,
     chromiumSandbox: true,
@@ -26,7 +28,7 @@ export async function renderAssignedCapture(
   job: AssignedCaptureJob,
   configuredHosts: readonly string[],
   proxyServer: string,
-  launch: typeof chromium.launch = chromium.launch,
+  launch: typeof chromium.launch = launchChromium,
 ): Promise<CaptureRenderResult> {
   if (job.protocol_version !== "v1" || !validateCaptureRenderSpec(job.render).ok ||
       job.render.allowed_hosts.some((host) => !configuredHosts.includes(host))) {

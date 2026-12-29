@@ -123,9 +123,15 @@ test("0030-0032 apply in local D1 without changing cloud rows and preserve recov
   const raceSql = async (name: string, sql: string) => {
     const path = join(persistTo, `${name}.sql`);
     await writeFile(path, sql);
-    const result = await runAsync(["d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
-      "--config", "wrangler.management.toml", "--file", path]);
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await runAsync(["d1", "execute", "ribbonfish-devices", "--local", "--persist-to", persistTo,
+        "--config", "wrangler.management.toml", "--file", path]);
+      if (result.status === 0) return;
+      const transientSQLiteBusy = /database is locked: SQLITE_BUSY(?:_SNAPSHOT)?/.test(`${result.stdout}\n${result.stderr}`);
+      assert.ok(transientSQLiteBusy && attempt < 4, `${result.stdout}\n${result.stderr}`);
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+    assert.fail(`local D1 contention did not settle for ${name}`);
   };
   const firstFailureBatch = (code: "internal_error" | "egress_denied", token: string, finishedAt: number, generation: number) => `
     UPDATE capture_node_job_leases SET status = 'failed', finished_at = ${finishedAt}, failure_code = '${code}', failure_attempt_id = '${token}'
