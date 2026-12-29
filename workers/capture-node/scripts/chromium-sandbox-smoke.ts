@@ -68,25 +68,33 @@ try {
 
   const page = await browser.newPage({ viewport: { width: 320, height: 240 } });
   await page.setContent("<!doctype html><main>Archerfish offline sandbox smoke</main>");
-  let renderer: ChromiumProcess | undefined;
+  const processSession = await browser.newBrowserCDPSession();
+  let rendererPID: number | undefined;
   for (let attempt = 0; attempt < 50; attempt += 1) {
-    renderer = listChromiumProcesses(browserRoot).find(({ args: processArgs }) => processArgs.includes("--type=renderer"));
-    if (renderer) break;
+    const processInfo = await processSession.send("SystemInfo.getProcessInfo") as {
+      processInfo?: Array<{ id: number; type: string }>;
+    };
+    rendererPID = processInfo.processInfo?.find(({ type }) => type.toLowerCase() === "renderer")?.id;
+    if (rendererPID !== undefined) break;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert.ok(renderer, "Chromium must create a renderer process for the offline page");
-  const rendererStatus = readFileSync(`/proc/${renderer.pid}/status`, "utf8");
-  assert.match(rendererStatus, /^NoNewPrivs:\s+1$/m, "Chromium's renderer must keep no-new-privileges active");
-  assert.match(rendererStatus, /^Seccomp:\s+2$/m, "Chromium's renderer must run under seccomp-BPF");
-  const outerFilterCount = Number(processStatus.match(/^Seccomp_filters:\s+(\d+)$/m)?.[1]);
-  const rendererFilterCount = Number(rendererStatus.match(/^Seccomp_filters:\s+(\d+)$/m)?.[1]);
-  assert.ok(Number.isInteger(outerFilterCount) && outerFilterCount > 0, "the kernel must report the container seccomp filter count");
-  assert.ok(Number.isInteger(rendererFilterCount) && rendererFilterCount > outerFilterCount,
-    "Chromium's renderer must add its seccomp-BPF filter to the container filter");
-  for (const namespace of ["user", "pid", "net"]) {
-    const outerNamespace = readlinkSync(`/proc/self/ns/${namespace}`);
-    const rendererNamespace = readlinkSync(`/proc/${renderer.pid}/ns/${namespace}`);
-    assert.notEqual(rendererNamespace, outerNamespace, `Chromium's renderer must have a separate ${namespace} namespace`);
+  assert.ok(rendererPID !== undefined, "Chromium must create a renderer process for the offline page");
+  try {
+    const rendererStatus = readFileSync(`/proc/${rendererPID}/status`, "utf8");
+    assert.match(rendererStatus, /^NoNewPrivs:\s+1$/m, "Chromium's renderer must keep no-new-privileges active");
+    assert.match(rendererStatus, /^Seccomp:\s+2$/m, "Chromium's renderer must run under seccomp-BPF");
+    const outerFilterCount = Number(processStatus.match(/^Seccomp_filters:\s+(\d+)$/m)?.[1]);
+    const rendererFilterCount = Number(rendererStatus.match(/^Seccomp_filters:\s+(\d+)$/m)?.[1]);
+    assert.ok(Number.isInteger(outerFilterCount) && outerFilterCount > 0, "the kernel must report the container seccomp filter count");
+    assert.ok(Number.isInteger(rendererFilterCount) && rendererFilterCount > outerFilterCount,
+      "Chromium's renderer must add its seccomp-BPF filter to the container filter");
+    for (const namespace of ["user", "pid", "net"]) {
+      const outerNamespace = readlinkSync(`/proc/self/ns/${namespace}`);
+      const rendererNamespace = readlinkSync(`/proc/${rendererPID}/ns/${namespace}`);
+      assert.notEqual(rendererNamespace, outerNamespace, `Chromium's renderer must have a separate ${namespace} namespace`);
+    }
+  } finally {
+    await processSession.detach();
   }
 
   const png = await page.screenshot({ type: "png" });
