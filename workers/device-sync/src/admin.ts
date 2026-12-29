@@ -10,8 +10,11 @@ import { readAdminJSON as readJSON } from "./admin-request.ts";
 import { parseMetadata } from "./admin-metadata.ts";
 import { auditStatement } from "./admin-audit.ts";
 import {
-  CaptureAdmissionControlUnavailableError,
+  CaptureAdmissionControlInvalidError,
+  CaptureAdmissionControlMissingError,
+  CaptureAdmissionControlReadError,
   CaptureAdmissionPausedError,
+  CaptureAdmissionUpdateIndeterminateError,
   readCaptureAdmissionState,
   updateCaptureAdmissionState,
 } from "./capture-admission.ts";
@@ -300,8 +303,17 @@ function captureAdmissionErrorResponse(error: unknown): Response | null {
   if (error instanceof CaptureAdmissionPausedError) {
     return jsonResponse({ error: "capture_admission_paused", message: "Capture admission is paused for maintenance; existing capture jobs continue to drain." }, 503);
   }
-  if (error instanceof CaptureAdmissionControlUnavailableError) {
-    return jsonResponse({ error: "capture_admission_control_unavailable", message: "Capture admission control is unavailable; new capture requests are blocked." }, 503);
+  if (error instanceof CaptureAdmissionControlReadError) {
+    return jsonResponse({ error: "capture_admission_read_failed", message: "Capture admission state could not be read; new capture requests are blocked." }, 503);
+  }
+  if (error instanceof CaptureAdmissionControlMissingError) {
+    return jsonResponse({ error: "capture_admission_control_missing", message: "Capture admission control is missing; new capture requests are blocked." }, 503);
+  }
+  if (error instanceof CaptureAdmissionControlInvalidError) {
+    return jsonResponse({ error: "capture_admission_control_invalid", message: "Capture admission control is invalid; new capture requests are blocked." }, 503);
+  }
+  if (error instanceof CaptureAdmissionUpdateIndeterminateError) {
+    return jsonResponse({ error: "capture_admission_update_indeterminate", message: "The change outcome is unknown. Read the current state before retrying this PATCH." }, 503);
   }
   return null;
 }

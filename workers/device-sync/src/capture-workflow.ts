@@ -10,10 +10,19 @@ import { parseApiDashboardConfig, loadDashboardSources } from "./api-dashboard/i
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
 import { isPNG, storePngAsset, MAX_ASSET_BYTES } from "./asset-store.ts";
 import type { ApiHostRequestStats, DashboardDisplayModel, DashboardSource } from "./api-dashboard/model.ts";
-import { CaptureAdmissionPausedError, readCaptureAdmissionState } from "./capture-admission.ts";
+import {
+  CaptureAdmissionControlInvalidError,
+  CaptureAdmissionControlMissingError,
+  CaptureAdmissionControlReadError,
+  CaptureAdmissionPausedError,
+  readCaptureAdmissionState,
+} from "./capture-admission.ts";
 
 type CaptureEnv = ManagementBindings;
 type DueTarget = { capture_id: string; next_due_at: number; capture_type: string };
+const CAPTURE_ADMISSION_OPEN_SQL =
+  "AND EXISTS (SELECT 1 FROM capture_admission_control c WHERE c.singleton = 1 AND typeof(c.paused) = 'integer' AND c.paused = 0 " +
+  "AND typeof(c.changed_at) = 'integer' AND c.changed_at >= 0 AND typeof(c.changed_by) = 'text' AND length(c.changed_by) BETWEEN 1 AND 254)";
 type CaptureJob = CaptureTarget & { job_id: string; capture_id: string; status: string; attempts: number; retry_cycle_attempts: number; recovery_attempts: number; retry_after_at: number | null; lease_until: number | null; scheduled_due_at: number | null; enabled: number; capture_interval_seconds: number; current_sha256: string | null; current_size: number | null; validator_etag: string | null; validator_last_modified: string | null; capture_type: string; api_sources_json: string | null; api_status_json: string | null; api_content_hash: string | null };
 type RecoveryJob = Pick<CaptureJob, "job_id" | "capture_id" | "status" | "recovery_attempts" | "retry_after_at" | "lease_until" | "scheduled_due_at" | "enabled" | "capture_interval_seconds">;
 type ValidatorTarget = Pick<CaptureJob, "url" | "current_sha256" | "current_size" | "validator_etag" | "validator_last_modified">;
@@ -121,18 +130,26 @@ async function insertCaptureJob(
       "VALUES (?, ?, 'queued', 0, ?, 'unknown', 'screenshot', ?, 0, 0, 0, 0)",
     ).bind(jobID, captureID, now, scheduledDueAt).run();
   } catch (error) {
-    if ((error instanceof Error ? error.message : String(error)).includes("capture_admission_paused")) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes("capture_admission_paused")) {
       throw new CaptureAdmissionPausedError();
     }
+    if (message.includes("capture_admission_control_missing")) throw new CaptureAdmissionControlMissingError();
+    if (message.includes("capture_admission_control_invalid")) throw new CaptureAdmissionControlInvalidError();
     throw error;
   }
 }
 
 async function captureDispatchSkip(env: CaptureEnv): Promise<{ reason?: string } | null> {
-  if (!env.CAPTURE_QUEUE || typeof env.CAPTURE_QUEUE.send !== "function") return {};
+  if (!env.CAPTURE_QUEUE || typeof env.CAPTURE_QUEUE.send !== "function") {
+    return { reason: "capture_queue_unavailable" };
+  }
   try {
     return (await readCaptureAdmissionState(env)).paused ? { reason: "capture_admission_paused" } : null;
-  } catch {
+  } catch (error) {
+    if (error instanceof CaptureAdmissionControlMissingError) return { reason: "capture_admission_control_missing" };
+    if (error instanceof CaptureAdmissionControlInvalidError) return { reason: "capture_admission_control_invalid" };
+    if (error instanceof CaptureAdmissionControlReadError) return { reason: "capture_admission_read_failed" };
     return { reason: "capture_admission_unavailable" };
   }
 }
@@ -418,7 +435,8 @@ async function consumeApprovedCaptureSkip(target: DueTarget, env: CaptureEnv, no
       "AND EXISTS (SELECT 1 FROM capture_skip_approvals a WHERE a.capture_id = capture_targets.capture_id AND a.due_at = ? AND a.actor_id = ?) " +
       "AND (? = 0 OR EXISTS (SELECT 1 FROM capture_decisions d WHERE d.capture_id = capture_targets.capture_id " +
       "AND d.due_at = ? AND d.action = 'defer_once' AND d.execution_status = 'pending' AND d.action_next_due_at = ?)) " +
-      "AND NOT EXISTS (SELECT 1 FROM capture_jobs j WHERE j.capture_id = capture_targets.capture_id AND j.status IN ('queued', 'running'))",
+      "AND NOT EXISTS (SELECT 1 FROM capture_jobs j WHERE j.capture_id = capture_targets.capture_id AND j.status IN ('queued', 'running')) " +
+      CAPTURE_ADMISSION_OPEN_SQL,
     ).bind(nextDueAt, target.capture_id, approval.due_at, targetRow.capture_interval_seconds,
       targetRow.current_sha256, targetRow.current_size, targetRow.last_success_at, approval.due_at, approval.actor_id,
       automatic ? 1 : 0, approval.due_at, nextDueAt),
@@ -439,9 +457,11 @@ async function consumeApprovedCaptureSkip(target: DueTarget, env: CaptureEnv, no
       "UPDATE capture_decisions SET execution_status = 'cancelled', executed_at = ?, " +
       "execution_reason = 'The schedule changed before the one-time skip could be applied.' " +
       "WHERE capture_id = ? AND due_at = ? AND execution_status = 'pending' AND ? = 1 " +
-      "AND NOT EXISTS (SELECT 1 FROM audit_events WHERE event_id = ?)",
+      "AND NOT EXISTS (SELECT 1 FROM audit_events WHERE event_id = ?) " + CAPTURE_ADMISSION_OPEN_SQL,
     ).bind(now, target.capture_id, approval.due_at, automatic ? 1 : 0, eventID),
-    env.DB.prepare("DELETE FROM capture_skip_approvals WHERE capture_id = ? AND due_at = ?")
+    env.DB.prepare(
+      "DELETE FROM capture_skip_approvals WHERE capture_id = ? AND due_at = ? " + CAPTURE_ADMISSION_OPEN_SQL,
+    )
       .bind(target.capture_id, approval.due_at),
   ]);
   return result[0]?.meta?.changes === 1;

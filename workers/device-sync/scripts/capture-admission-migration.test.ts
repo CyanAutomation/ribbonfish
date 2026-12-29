@@ -65,7 +65,7 @@ test("migration 0030 installs a default-open singleton and atomically guards old
     SELECT CASE WHEN
       (SELECT paused FROM capture_admission_control WHERE singleton = 1) = 0 AND
       (SELECT COUNT(*) FROM capture_jobs) = 2 AND
-      (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'capture_jobs_admission_guard') = 1
+      (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'capture_jobs_admission_%') = 3
     THEN 1 ELSE 0 END;
   `);
   const setupResult = executeLocalD1(persistTo, setup);
@@ -129,10 +129,27 @@ test("migration 0030 installs a default-open singleton and atomically guards old
   const missingResult = executeLocalD1(persistTo, missingInsert);
   assert.ifError(missingResult.error);
   assert.notEqual(missingResult.status, 0, `${missingResult.stdout}\n${missingResult.stderr}`);
-  assert.match(`${missingResult.stdout}\n${missingResult.stderr}`, /capture_admission_paused/);
+  assert.match(`${missingResult.stdout}\n${missingResult.stderr}`, /capture_admission_control_missing/);
+
+  const invalidState = join(persistTo, "capture-admission-invalid-state.sql");
+  await writeFile(invalidState, `
+    INSERT INTO capture_admission_control (singleton, paused, changed_at, changed_by) VALUES (1, 0, 0, 'recovery');
+    PRAGMA ignore_check_constraints = ON;
+    UPDATE capture_admission_control SET changed_at = 'invalid' WHERE singleton = 1;
+  `);
+  const invalidStateResult = executeLocalD1(persistTo, invalidState);
+  assert.ifError(invalidStateResult.error);
+  assert.equal(invalidStateResult.status, 0, `${invalidStateResult.stdout}\n${invalidStateResult.stderr}`);
+  const invalidInsert = join(persistTo, "capture-admission-invalid-insert.sql");
+  await writeFile(invalidInsert, "INSERT OR IGNORE INTO capture_jobs VALUES ('old-worker-invalid-state-insert', 'queued');");
+  const invalidResult = executeLocalD1(persistTo, invalidInsert);
+  assert.ifError(invalidResult.error);
+  assert.notEqual(invalidResult.status, 0, `${invalidResult.stdout}\n${invalidResult.stderr}`);
+  assert.match(`${invalidResult.stdout}\n${invalidResult.stderr}`, /capture_admission_control_invalid/);
 
   const resume = join(persistTo, "capture-admission-resume.sql");
   await writeFile(resume, `
+    DELETE FROM capture_admission_control WHERE singleton = 1;
     INSERT INTO capture_admission_control (singleton, paused, changed_at, changed_by) VALUES (1, 0, 0, 'recovery');
     INSERT OR IGNORE INTO capture_jobs VALUES ('old-worker-resumed-insert', 'queued');
     CREATE TABLE admission_resume_assertions (passed INTEGER NOT NULL CHECK (passed = 1));

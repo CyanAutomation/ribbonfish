@@ -2,8 +2,9 @@
 
 `0030_capture_admission_hold.sql` adds one durable D1 singleton, initially
 unpaused, and a `BEFORE INSERT` trigger on `capture_jobs`. The trigger is the
-cross-instance admission fence: it permits new jobs only while the singleton
-exists and says `paused = 0`. Existing capture rows are untouched. Updates to
+cross-instance admission fence: it permits new jobs only while one valid
+singleton exists and says `paused = 0`. Missing and malformed rows have distinct
+trigger diagnostics. Existing capture rows are untouched. Updates to
 accepted jobs remain available to Queue consumers, retries, the D1 outbox, and
 stale-job recovery. The trigger also applies to older Worker versions that
 insert jobs without reading the new setting.
@@ -14,10 +15,24 @@ The management API uses the existing Cloudflare Access identity and
 * `GET /admin/api/capture-admission` returns the durable state.
 * `PATCH /admin/api/capture-admission` accepts exactly `{ "paused": boolean }`.
   A real transition and its actor-attributed audit event commit together. A
-  repeated request is idempotent and does not add an audit event.
-* Missing or unreadable control state returns 503 and blocks admission. A
-  manual capture blocked by the hold returns 503 with
-  `error: "capture_admission_paused"`.
+  repeated same-state request is idempotent, keeps the existing actor and time,
+  and does not add an audit event. Concurrent pause/resume writes serialize in
+  D1 and each response contains the state snapshot selected by its own batch.
+* A missing row returns 503 with `error: "capture_admission_control_missing"`;
+  malformed state returns `capture_admission_control_invalid`; a failed D1 read
+  returns `capture_admission_read_failed`. All block new admissions and expose
+  no raw D1 payloads or error details.
+* If PATCH cannot confirm the D1 batch result, it returns
+  `capture_admission_update_indeterminate`. The operator must GET the current
+  state before deciding whether to retry; the Worker never retries a PATCH
+  after an ambiguous transport failure.
+* A manual or scheduled admission blocked by a valid active hold returns or
+  reports `capture_admission_paused`. Scheduled dispatch reports a distinct
+  `capture_queue_unavailable` when the native queue binding is absent.
+* A due-time skip approval is a schedule mutation, so its D1 batch checks the
+  same open, valid admission state while advancing `next_due_at`, applying the
+  automatic decision, and consuming the approval. If a hold races with that
+  batch, the approval and due time stay pending for the next dispatch attempt.
 
 ## Migration and deployment
 
@@ -39,8 +54,9 @@ The management API uses the existing Cloudflare Access identity and
    admitting work. It does not need a capture drain. Do not include Archerfish
    migrations `0030`–`0032` from PR #224; they must be renumbered to `0031`–
    `0033` after this migration is reviewed and applied.
-3. Verify the new table has exactly singleton `1`, `paused = 0`, and the
-   `capture_jobs_admission_guard` trigger exists. Verify existing queued and
+3. Verify the new table has exactly singleton `1`, `paused = 0`, and the three
+   `capture_jobs_admission_control_missing`, `capture_jobs_admission_control_invalid`,
+   and `capture_jobs_admission_guard` triggers exist. Verify existing queued and
    running capture rows were preserved. Then deploy the hold-capable Worker
    with its regular deployment controls. Do not change Queue consumers or
    schedules as part of this migration.
