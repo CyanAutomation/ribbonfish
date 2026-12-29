@@ -158,7 +158,7 @@ function serviceStatusShare(statusLabel: string): number {
   return longStatus ? 0.96 : 0.48;
 }
 
-export type HistoryPipState = string | null | { status: string | null; observedCount: number; totalCount: number; start?: number };
+export type HistoryPipState = string | null | { status: string | null; observedCount: number; totalCount: number; start?: number; edgeAt?: number };
 
 function serviceHistoryLayout(history: HistoryPipState[] | undefined, scale: number, compact: boolean) {
   if (!history?.length) return { width: 0, labelFontSize: 0, labelReserve: 0, gap: 0 };
@@ -166,29 +166,54 @@ function serviceHistoryLayout(history: HistoryPipState[] | undefined, scale: num
   return { width, labelFontSize: 0, labelReserve: 0, gap: scale * 12 };
 }
 
-export function svgServiceRow(input: { x: number; y: number; right: number; scale: number; textScale?: number; name: string; status: string; color: string; statusMeta?: string; glyphState?: string; compact?: boolean; showStatus?: boolean; history?: HistoryPipState[] }): string {
-  const { x, y, right, scale, name, status, color, statusMeta, compact = false, showStatus = false, history } = input;
-  const statusLabel = status === "Operational" && !showStatus ? "" : [status, statusMeta].filter(Boolean).join(" · ");
+type ServiceRowInput = { x: number; y: number; right: number; scale: number; textScale?: number; name: string; status: string; color: string; statusMeta?: string; glyphState?: string; staleOverlay?: "stale" | "unavailable"; ariaLabel?: string; compact?: boolean; showStatus?: boolean; history?: HistoryPipState[] };
+
+function serviceRowTextLayout(input: ServiceRowInput) {
+  const { x, right, scale, name, status, statusMeta, history } = input;
+  const compact = input.compact ?? false;
+  const showStatus = input.showStatus ?? false;
+  const statusLabel = [showStatus ? status : undefined, statusMeta].filter(Boolean).join(" · ");
   const textScale = input.textScale ?? scale;
   const statusCharWidth = textScale * (compact ? 7 : 9.5);
-  const statusShare = history?.length ? 0.34 : serviceStatusShare(statusLabel);
-  const statusColumnWidth = (right - x) * statusShare;
+  const statusColumnWidth = statusLabel
+    ? Math.min(scale * (compact ? 90 : 170), (right - x) * (history?.length ? 0.3 : serviceStatusShare(statusLabel)))
+    : 0;
   const maxStatusChars = Math.floor(statusColumnWidth / statusCharWidth);
   const shownStatus = statusLabel ? truncateText(statusLabel, maxStatusChars) : "";
   const historyLayout = serviceHistoryLayout(history, scale, compact);
-  const maxName = Math.max(8, Math.floor((right - x - scale * 38 - statusColumnWidth - historyLayout.width - historyLayout.gap) / (textScale * 12)));
-  let row = svgHealthGlyph(x + scale * 7, y - scale * 5, scale * 14, input.glyphState ?? status);
-  row += `<text x="${x + scale * 22}" y="${y}" fill="${dashboardLayoutTokens.text}" font-size="${textScale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`;
-  if (history?.length) {
-    const historyX = right - statusColumnWidth - historyLayout.gap - historyLayout.width;
-    row += svgCheckHistory({ x: historyX, y: y - scale * 19, width: historyLayout.width, height: Math.max(9, scale * 14), states: history, scale, subject: name });
-  }
-  if (shownStatus) row += `<text x="${right}" y="${y}" text-anchor="end" fill="${svgText(color)}" font-size="${textScale * (compact ? 13 : 17)}" font-weight="700">${svgText(shownStatus)}</text>`;
-  return row;
+  const glyphSize = Math.max(16, scale * 22);
+  const glyphX = x + scale * 2;
+  const glyphCenterX = glyphX + glyphSize / 2;
+  const textX = glyphX + glyphSize + scale * 8;
+  const historyX = right - historyLayout.width;
+  const statusRight = history?.length ? historyX - historyLayout.gap : right;
+  const nameRight = statusLabel ? statusRight - statusColumnWidth - scale * 8 : history?.length ? historyX - historyLayout.gap : right;
+  const maxName = Math.max(8, Math.floor((nameRight - textX) / (textScale * 12)));
+  return { statusLabel, shownStatus, textScale, glyphSize, glyphX, glyphCenterX, textX, historyX, maxName, statusRight, historyLayout };
+}
+
+function serviceRowAccessibleLabel(input: ServiceRowInput): string {
+  if (input.ariaLabel) return input.ariaLabel;
+  return `${input.name}: ${input.status}${input.staleOverlay ? ", data is unconfirmed" : ""}${input.statusMeta ? `, ${input.statusMeta}` : ""}`;
+}
+
+export function svgServiceRow(input: ServiceRowInput): string {
+  const { x, y, right, scale, name, status, color, history } = input;
+  const { textScale, glyphSize, glyphX, glyphCenterX, textX, historyX, maxName, statusRight, historyLayout, shownStatus } = serviceRowTextLayout(input);
+  const compact = input.compact ?? false;
+  const accessibleLabel = serviceRowAccessibleLabel(input);
+  const row = [`<g role="img" aria-label="${svgText(accessibleLabel)}">`,
+    svgHealthGlyph(glyphCenterX, y - scale * 7, glyphSize, input.glyphState ?? status)];
+  if (input.staleOverlay) row.push(svgHealthGlyph(glyphX + glyphSize * 0.8, y - scale * 15, Math.max(9, scale * 11), input.staleOverlay));
+  row.push(`<text x="${textX}" y="${y}" fill="${dashboardLayoutTokens.text}" font-size="${textScale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`);
+  if (history?.length) row.push(svgCheckHistory({ x: historyX, y: y - scale * 19, width: historyLayout.width, height: Math.max(9, scale * 14), states: history, scale, subject: name }));
+  if (shownStatus) row.push(`<text x="${statusRight}" y="${y}" text-anchor="end" fill="${svgText(color)}" font-size="${textScale * (compact ? 13 : 17)}" font-weight="700">${svgText(shownStatus)}</text>`);
+  row.push("</g>");
+  return row.join("");
 }
 
 const historyLegendItems: Array<{ label: string; state?: GlyphState }> = [
-    { label: "24h → Now" },
+    { label: "13 UTC 2h buckets · oldest → source check" },
     { label: "Operational", state: "operational" },
     { label: "Degraded", state: "degraded" },
     { label: "Down", state: "down" },
@@ -204,10 +229,12 @@ const historyLegendItems: Array<{ label: string; state?: GlyphState }> = [
 export function historyLegendMetrics(width: number, scale: number) {
   const compact = scale <= 0.5;
   const fontSize = compact ? 10 : Math.max(12, scale * 14);
-  const markerSize = compact ? 8 : Math.max(9, scale * 12);
-  const markerTextGap = compact ? 4 : Math.max(5, scale * 6);
-  const itemGap = compact ? 5 : Math.max(10, scale * 12);
-  const visibleLabel = (label: string) => compact ? ({ Maintenance: "Maint", Unavailable: "Unavail", "Partial data": "Partial" }[label] ?? label) : label;
+  const markerSize = compact ? 12 : Math.max(14, scale * 16);
+  const markerTextGap = compact ? 6 : Math.max(7, scale * 8);
+  const itemGap = compact ? 10 : Math.max(14, scale * 16);
+  const visibleLabel = (label: string) => compact
+    ? ({ "13 UTC 2h buckets · oldest → source check": "UTC 2h · oldest → check", Maintenance: "Maint", Unavailable: "Unavail", "Partial data": "Partial" }[label] ?? label)
+    : label;
   const itemWidth = (label: string, state?: GlyphState) => (state ? markerSize + markerTextGap : 0) + visibleLabel(label).length * fontSize * 0.58 + itemGap;
   const positions: Array<{ row: number; offset: number }> = [];
   let row = 0;
@@ -241,10 +268,25 @@ export function svgHistoryLegend(input: { x: number; y: number; scale: number; w
     const markerY = rowY - metrics.markerSize + 1;
     const marker = item.state ? svgHealthGlyph(cursor + metrics.markerSize / 2, markerY + metrics.markerSize / 2, metrics.markerSize, item.state) : "";
     const textX = cursor + (item.state ? metrics.markerSize + metrics.markerTextGap : 0);
-    const ariaLabel = item.state ? item.label : "History direction: oldest at left, now at right";
+    const ariaLabel = item.state ? item.label : "13 UTC-aligned 2-hour buckets; the first may begin 26 hours before the source check, the current bucket is partial; oldest at left and source check at right";
     result += `<g role="img" aria-label="${ariaLabel}">${marker}<text x="${textX}" y="${rowY}" fill="#c0cede" font-size="${metrics.fontSize}"${item.state ? "" : ' font-weight="700"'}>${metrics.visibleLabel(item.label)}</text></g>`;
   });
   return `${result}</g>`;
+}
+
+export function svgHistoryAxis(input: { x: number; y: number; width: number; scale: number; referenceAt: string }): string {
+  const reference = Date.parse(input.referenceAt);
+  if (!Number.isFinite(reference)) return "";
+  const bucketMs = 2 * 60 * 60_000;
+  const firstStart = Math.floor((reference - 24 * 60 * 60_000) / bucketMs) * bucketMs;
+  const edge = new Date(reference).toISOString();
+  const start = new Date(firstStart).toISOString();
+  const ageHours = (reference - firstStart) / 60 / 60_000;
+  const wholeHours = `${Math.floor(ageHours)}–${Math.ceil(ageHours)}`;
+  const accessible = `13 UTC-aligned 2-hour buckets from ${start} through source check ${edge}; spans ${wholeHours} hours; first edge may include up to 2 hours before the 24-hour cutoff and the current bucket is partial`;
+  const clock = edge.slice(11, 16);
+  const label = input.scale <= 0.75 ? `2h UTC · ${clock}Z` : `13 × 2h UTC · ${clock}Z`;
+  return `<text role="img" aria-label="${svgText(accessible)}" data-history-axis="13-utc-buckets" x="${input.x + input.width}" y="${input.y}" text-anchor="end" fill="#c0cede" font-size="${Math.max(9, input.scale * 12)}" font-weight="700">${label}</text>`;
 }
 
 type GroupHistoryCoverage = { withData: number; noData: number; totalCount?: number; minimum: number; maximum: number };
@@ -297,8 +339,8 @@ function renderGroupCoverage(input: { x: number; y: number; right: number; scale
 
 function renderGroupHistory(input: { x: number; y: number; right: number; scale: number; history: HistoryPipState[]; historyX: number; historyWidth: number; showAxis: boolean; axisGap: number; axisFontSize: number; nowFontSize: number; summaryFontSize: number; historyReserve: number; rowHeight?: number; coverage: GroupHistoryCoverage }): string {
   const { x, y, right, scale, history, historyX, historyWidth, showAxis, axisGap, axisFontSize, nowFontSize, summaryFontSize, historyReserve, coverage } = input;
-  const axis = showAxis ? `<text x="${historyX - axisGap}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${axisFontSize}">24h</text>` : "";
-  const now = showAxis ? `<text x="${right}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${nowFontSize}">Now</text>` : "";
+  const axis = showAxis ? `<text x="${historyX - axisGap}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${axisFontSize}">UTC</text>` : "";
+  const now = showAxis ? `<text x="${right}" y="${y}" text-anchor="end" fill="#c0cede" font-size="${nowFontSize}">check</text>` : "";
   const pips = svgCheckHistory({ x: historyX, y: y - scale * 14, width: historyWidth, height: Math.max(9, scale * 13), states: history, scale });
   const summary = renderGroupCoverage({ x, y, right, scale, historyLength: history.length, summaryFontSize, historyReserve, rowHeight: input.rowHeight, coverage });
   return `${axis}${pips}${now}${summary}`;
@@ -311,13 +353,13 @@ export function svgGroupSummary(input: { x: number; y: number; right: number; sc
   const showAxis = input.showAxis ?? true;
   const historyWidth = input.historyWidth ?? scale * 174;
   const nowFontSize = Math.max(11, scale * 12);
-  const nowTextWidth = "Now".length * nowFontSize * 0.58;
+  const nowTextWidth = "check".length * nowFontSize * 0.58;
   const nowGap = Math.max(8, scale * 10);
   const historyRight = right - nowTextWidth - nowGap;
   const historyX = input.historyX ?? historyRight - historyWidth;
   const historyLabelFontSize = Math.max(11, scale * 14);
   const historyLabelGap = Math.max(6, scale * 8);
-  const historyLabelWidth = showAxis ? "24h".length * historyLabelFontSize * 0.58 : 0;
+  const historyLabelWidth = showAxis ? "UTC".length * historyLabelFontSize * 0.58 : 0;
   const historyReserve = right - historyX + (showAxis ? historyLabelGap + historyLabelWidth : 0);
   const summaryWidth = right - x - (history.length ? historyReserve : 0);
   const summaryFontSize = summaryLabel
@@ -600,9 +642,13 @@ export function svgCheckHistory(input: { x: number; y: number; width: number; he
   const windowSize = hoursPerWindow === 2 ? "two" : String(Number(hoursPerWindow.toFixed(1)));
   const hasBucketSummaries = states.some((state) => typeof state === "object" && state !== null);
   const describes = states.map((state, index) => describeHistoryState(state, index, hoursPerWindow, hasBucketSummaries));
+  const edgeState = states.find((state) => typeof state === "object" && state !== null && typeof state.edgeAt === "number");
+  const firstStart = states.find((state) => typeof state === "object" && state !== null && typeof state.start === "number");
+  const edgeAt = edgeState && typeof edgeState === "object" ? new Date(edgeState.edgeAt!).toISOString() : undefined;
+  const startAt = firstStart && typeof firstStart === "object" ? new Date(firstStart.start!).toISOString() : undefined;
   const historyDescription = hasBucketSummaries
-    ? `24-hour view${subject ? ` for ${subject}` : ""}; UTC-aligned 2-hour buckets, with partial edge windows. Direction: 24h to Now, oldest to newest: ${describes.join("; ")}`
-    : `24-hour history${subject ? ` for ${subject}` : ""} in ${states.length} ${windowSize}-hour windows, oldest to newest: ${describes.join("; ")}`;
+    ? `${states.length} UTC-aligned 2-hour buckets${subject ? ` for ${subject}` : ""}${startAt && edgeAt ? ` from ${startAt} through source check ${edgeAt}; spans about 24–26 hours; first edge may include up to 2 hours before the 24-hour cutoff and the current bucket is partial` : "; source check edge unavailable"}. Direction: oldest to newest: ${describes.join("; ")}`
+    : `${states.length} ${windowSize}-hour windows${subject ? ` for ${subject}` : ""}, oldest to newest: ${describes.join("; ")}`;
   const pips = states.map((state, index) => renderHistoryPip({ state, index, x: x + index * (cellWidth + gap), y, width: cellWidth, height, scale, hoursPerWindow, hasBucketSummaries })).join("");
   return `<g role="img" aria-label="${svgText(historyDescription)}"><title>${svgText(historyDescription)}</title>${pips}</g>`;
 }

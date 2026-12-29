@@ -14,6 +14,12 @@ import type { DashboardSource } from "./model.ts";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const wrangler = createRequire(import.meta.url).resolve("wrangler");
 
+const svgEntities: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&apos;": "'" };
+
+function decodeSvgTextOnce(value: string): string {
+  return value.replace(/&(amp|lt|gt|quot|apos);/g, (entity) => svgEntities[entity] ?? entity);
+}
+
 async function postWhenReady(child: ChildProcess, payload: unknown, workerURL: () => string | undefined, readLogs: () => string) {
   const deadline = Date.now() + 20_000;
   let lastError: unknown;
@@ -80,7 +86,7 @@ function inspectHistoryLayout(svg: string, width: number, height: number) {
     const y = Number(attribute("y"));
     const fontSize = Number(attribute("font-size"));
     const anchor = attribute("text-anchor") ?? "start";
-    const text = rawText!.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    const text = decodeSvgTextOnce(rawText!);
     const estimatedWidth = text.length * fontSize * 0.58;
     return { text, y, left: anchor === "end" ? x - estimatedWidth : anchor === "middle" ? x - estimatedWidth / 2 : x,
       right: anchor === "end" ? x : anchor === "middle" ? x + estimatedWidth / 2 : x + estimatedWidth };
@@ -93,11 +99,20 @@ function inspectHistoryLayout(svg: string, width: number, height: number) {
     const h = attribute("height");
     return { left: x, right: x + w, centerY: y + h / 2 };
   });
-  const axis = texts.filter((node) => node.text === "24h → Now");
+  const axis = texts.filter((node) => node.text.includes("oldest → source check") || node.text.includes("oldest → check"));
+  const cardAxes = texts.filter((node) => node.text.includes("2h UTC ·") || node.text.includes("13 × 2h UTC ·"));
   assert.equal(axis.length, 1, `${width}x${height} has a single shared history axis`);
+  assert.equal(cardAxes.length, width === 640 ? 0 : 2, `${width}x${height} uses one aligned axis per wide source strip`);
   assert.ok(pips.length > 0, `${width}x${height} has history markers`);
   assert.ok(pips.every((pip) => pip.left >= 0 && pip.right <= width), `${width}x${height} history markers stay inside the viewport`);
-  for (const text of texts.filter((node) => node.text.startsWith("Synthetic service") || /^(?:Last:|Down|Degraded|Pending|Unknown|Maintenance|Stale)/.test(node.text))) {
+  for (const label of cardAxes) {
+    const sameStrip = pips.filter((pip) => Math.abs(pip.right - label.right) < 0.01);
+    assert.ok(sameStrip.length > 0, `${width}x${height} history axis ends at the right edge of its pips`);
+    const firstMarker = Math.min(...sameStrip.map((pip) => pip.centerY));
+    assert.ok(label.y < firstMarker && firstMarker - label.y <= 80 * scale,
+      `${width}x${height} history axis sits just above the first pip row`);
+  }
+  for (const text of texts.filter((node) => node.text.startsWith("Synthetic service") || /^(?:\d+h|\d+m|since )/.test(node.text))) {
     const rowMarkers = pips.filter((pip) => Math.abs(pip.centerY - text.y) <= 12 * scale);
     for (const marker of rowMarkers) {
       assert.ok(text.right <= marker.left || marker.right <= text.left,
@@ -106,6 +121,10 @@ function inspectHistoryLayout(svg: string, width: number, height: number) {
     assert.ok(text.left >= 0 && text.right <= width, `${width}x${height} text “${text.text}” stays inside the viewport`);
   }
 }
+
+test("Worker render inspection decodes exactly one XML entity layer", () => {
+  assert.equal(decodeSvgTextOnce("&amp;lt;literal&amp;gt; &amp;amp;"), "&lt;literal&gt; &amp;");
+});
 
 function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-statuspage", count: number): DashboardSource {
   return {
@@ -258,6 +277,10 @@ test("Worker raster output is valid and renders adapter-built Kuma history at wa
   assert.equal(adapterScenarios.unavailable[1]?.freshness, "unavailable");
   assert.equal(adapterScenarios.populated[0]?.freshness, "fresh");
   assert.equal(adapterScenarios.populated[1]?.freshness, "stale", "the nine-monitor feed is an adapter-generated stale cache");
+  assert.ok(adapterScenarios.populated[0]!.components.some((component) => component.status === "down"),
+    "the fresh 51-monitor region retains its live down exceptions while the second region is stale");
+  assert.ok(adapterScenarios.populated[1]!.components.some((component) => component.status === "operational" && component.lastObservedStatus === "operational"),
+    "the stale nine-monitor region visibly retains a verified last-known operational service");
   const states = new Set(adapterScenarios.populated.flatMap((source) => source.components.flatMap((component) => component.historyBuckets?.buckets.map((bucket) => bucket.status) ?? [])));
   for (const state of ["operational", "degraded", "down", "maintenance", "pending", "unknown"]) assert.ok(states.has(state), `synthetic adapter history contains ${state}`);
   assert.ok(adapterScenarios.populated[0]!.components.some((component) => !component.historyBuckets?.buckets.some((bucket) => bucket.start === Date.parse("2026-01-02T14:00:00.000Z"))),

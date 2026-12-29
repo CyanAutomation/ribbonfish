@@ -24,6 +24,7 @@ function statusPage(region: SyntheticRegion, now: Date) {
 }
 
 function observedStatus(index: number, hour: number): number | string {
+  if (hour >= 26 && index < 4) return 1;
   const state = (index + Math.floor(hour / 2)) % 17;
   if (state === 0) return 0;
   if (state === 1) return "degraded";

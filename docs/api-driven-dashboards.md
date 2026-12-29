@@ -181,10 +181,11 @@ future records are ignored, and bucket expiry runs even when a poll returns 304
 or a monitor has no new data. A missing monitor keeps only its previously
 verified summary.
 
-The 24-hour display can cover 13 UTC buckets because the oldest and newest
-two-hour buckets may cross the exact rolling-window edges. The shared axis says
-`24h → Now`; the visible key names the fixed two-hour UTC buckets, and the
-accessible strip labels include each bucket's UTC endpoints. This is not an
+The display uses 13 UTC buckets. The first bucket is aligned to UTC and can
+begin up to two hours before the rolling 24-hour cutoff; the current bucket is
+partial. Wide source strips show the UTC source-check time beside the axis,
+while the shared key labels the direction as oldest to source check. Accessible
+strip labels include the exact UTC range and edge semantics. This is not an
 exact rolling 24-hour sample window. Group strips use only observed monitor
 data, retain each bucket's worst observed state, and show both how many windows
 have observations and how many monitors were observed in those windows. A
@@ -285,9 +286,10 @@ unavailable sources with unknown totals.
 Unavailable sources show a reusable notice with the feed error, the last
 successful cached-data time when available, and an explanation that service
 health cannot be confirmed; feed failures use the stale-data accent,
-while red remains reserved for confirmed service outages. Stale readings show
-their sample time and age. Narrow source cards put the freshness label on its
-own line so it does not crowd the source hostname. The complete status key
+while red remains reserved for confirmed service outages. Stale service rows
+show a compact age beside the last-known state glyph; accessible row labels
+include the full sample age. Narrow source cards put the freshness label on
+its own line so it does not crowd the source hostname. The complete status key
 remains available at lower visual weight. Statuspage
 groups list affected components first and show healthy component names when
 the card has room; overflow is calculated from rows that actually fit. Healthy
@@ -297,21 +299,23 @@ and mark healthy overflow as `N more operational`. If omitted rows contain
 exceptions, the overflow shows the exact hidden count and status breakdown. A
 stale or unavailable source labels hidden rows as unconfirmed. These summaries
 never fold exceptions into healthy overflow. Kuma rows do not include response
-times. Rows for down, degraded, or
-maintenance states show their last transition time when heartbeat history
-contains one. Pending, unknown, and stale rows show their latest sample time.
+times. Rows for down, degraded, or maintenance states show a compact
+`since HH:mm` cue when heartbeat history contains a transition time. Other
+states rely on the shared glyph key, while stale rows show a compact age.
 Group summaries show 13 UTC-aligned history slots from available Kuma
 heartbeats. Wide, non-compact Kuma cards show a full timeline on each monitor
-row; compact cards use one labelled group strip with observed-window coverage.
+row; compact cards use a labelled group strip with observed-window coverage.
 The shared shape-led key distinguishes operational, degraded, down,
 maintenance, pending, observed unknown, stale, unavailable, no data, and
 partial data. Hollow rectangles mark no observations and outlined, filled
 markers distinguish an observed unknown state. Color and shape both convey
-status. A single shared `24h → Now` axis appears with the key, rather than on
-each row. Incident panels use the same glyph family and concise elapsed age;
-non-fresh source cards show one source-level stale or unavailable notice and
-short `Last:` labels for the last known state. The strip does not claim an
-uptime percentage. Service rows
+status. Wide source strips label their UTC check time; the shared key gives
+the oldest-to-check direction and bucket size without repeating the axis on
+each row. Compact cards use the key's concise axis label. Incident panels use
+the same glyph family and concise elapsed age. Non-fresh source cards show one
+source-level stale or unavailable notice, and accessible row labels preserve
+the last-known status separately from its freshness. The strip does not claim
+an uptime percentage. Service rows
 prioritize exceptions, then use configured component order; ties without a
 provider order use service name and component ID for deterministic display.
 Groups also prioritize the most severe current service state, then use

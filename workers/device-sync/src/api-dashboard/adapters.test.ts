@@ -83,6 +83,84 @@ test("Kuma merges bounded, timestamp-deduplicated history and reports sanitized 
   assert.deepEqual(repeated.components[0].historyBuckets?.buckets, next.components[0].historyBuckets?.buckets);
 });
 
+test("Kuma older overlapping payloads update history without regressing the latest sample", async () => {
+  const config = await fixture("kuma-config.json");
+  const fetchWith = (records: unknown[]) => async (input: RequestInfo | URL) => new Response(JSON.stringify(
+    String(input).includes("heartbeat") ? { heartbeatList: { "101": records } } : config,
+  ), { headers: { "Content-Type": "application/json" } });
+  const first = await fetchSource(kumaConfig, allowed, fetchWith([
+    { status: 1, time: "2026-01-02T03:04:00Z", ping: 87 },
+  ]), new Date("2026-01-02T03:05:00Z"));
+  const older = await fetchSource(kumaConfig, allowed, fetchWith([
+    { status: 0, time: "2026-01-02T03:03:00Z", ping: 2 },
+  ]), new Date("2026-01-02T03:06:00Z"), first);
+
+  assert.equal(older.components[0]?.status, "operational");
+  assert.equal(older.components[0]?.sampledAt, "2026-01-02T03:04:00.000Z");
+  assert.equal(older.components[0]?.latencyMs, 87);
+  assert.equal(older.components[0]?.statusChangedAt, first.components[0]?.statusChangedAt);
+  assert.equal(older.components[0]?.historyBuckets?.buckets[0]?.status, "down",
+    "an older observation still contributes its real worst state to the bucket");
+});
+
+test("Kuma resolves conflicting duplicate timestamps conservatively and ignores future samples", async () => {
+  const config = await fixture("kuma-config.json");
+  const fetchWith = (records: unknown[]) => async (input: RequestInfo | URL) => new Response(JSON.stringify(
+    String(input).includes("heartbeat") ? { heartbeatList: { "101": records } } : config,
+  ), { headers: { "Content-Type": "application/json" } });
+  const source = await fetchSource(kumaConfig, allowed, fetchWith([
+    { status: 1, time: "2026-01-02T03:04:00Z", ping: 87 },
+    { status: 0, time: "2026-01-02T03:04:00Z", ping: null },
+    { status: 1, time: "2026-01-02T03:06:00Z", ping: 90 },
+  ]), new Date("2026-01-02T03:05:00Z"));
+
+  assert.equal(source.components[0]?.status, "down", "a same-time conflict keeps the worst actually observed status");
+  assert.equal(source.components[0]?.sampledAt, "2026-01-02T03:04:00.000Z", "future heartbeats cannot become the current sample");
+  assert.equal(source.components[0]?.latencyMs, undefined, "the conflict does not borrow latency from a future sample");
+  assert.equal(source.components[0]?.historyBuckets?.buckets[0]?.status, "down");
+});
+
+test("Kuma stale 304 keeps sample age and recovers on the first new heartbeat", async () => {
+  const config = await fixture("kuma-config.json");
+  const payload = (records: unknown[]) => async (input: RequestInfo | URL) => new Response(JSON.stringify(
+    String(input).includes("heartbeat") ? { heartbeatList: { "101": records } } : config,
+  ), { headers: { "Content-Type": "application/json", ETag: String(input).includes("heartbeat") ? '"beats"' : '"config"' } });
+  const first = await fetchSource(kumaConfig, allowed, payload([
+    { status: 1, time: "2026-01-02T03:04:00Z", ping: 87 },
+  ]), new Date("2026-01-02T03:05:00Z"));
+  const stale = await fetchSource(kumaConfig, allowed, payload([]), new Date("2026-01-02T03:20:00Z"), first);
+  assert.equal(stale.components[0]?.status, "stale");
+  assert.equal(stale.components[0]?.sampledAt, first.components[0]?.sampledAt);
+  const cached = await fetchSource(kumaConfig, allowed, async () => new Response(null, { status: 304 }),
+    new Date("2026-01-02T03:30:00Z"), stale);
+  assert.equal(cached.components[0]?.status, "stale");
+  assert.equal(cached.components[0]?.sampledAt, first.components[0]?.sampledAt, "a cached validation cannot refresh observation age");
+  const recovered = await fetchSource(kumaConfig, allowed, payload([
+    { status: 0, time: "2026-01-02T03:31:00Z", ping: null },
+  ]), new Date("2026-01-02T03:32:00Z"), cached);
+  assert.equal(recovered.freshness, "fresh");
+  assert.equal(recovered.components[0]?.status, "down");
+  assert.equal(recovered.components[0]?.sampledAt, "2026-01-02T03:31:00.000Z");
+  assert.equal(recovered.components[0]?.statusChangedAt, "2026-01-02T03:31:00.000Z");
+});
+
+test("Kuma cached definitions discard expired derived history and legacy raw beats", async () => {
+  const config = await fixture("kuma-config.json");
+  const first = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(
+    String(input).includes("heartbeat")
+      ? { heartbeatList: { "101": [{ status: 1, time: "2026-01-02T03:04:00Z" }] } }
+      : config,
+  ), { headers: { "Content-Type": "application/json", ETag: String(input).includes("heartbeat") ? '"beats"' : '"config"' } }), new Date("2026-01-02T03:05:00Z"));
+  const cached = structuredClone(first);
+  cached.components[0]!.history = [{ at: "2026-01-02T03:04:00.000Z", status: "operational" }];
+  const expired = await fetchSource(kumaConfig, allowed, async () => new Response(null, { status: 304 }),
+    new Date("2026-01-04T03:05:00Z"), cached);
+
+  assert.equal(expired.components[0]?.history, undefined, "the 304 path never carries legacy raw heartbeat arrays forward");
+  assert.equal(expired.components[0]?.historyBuckets, undefined, "expired buckets are removed even when cached definitions are reused");
+  assert.equal(expired.components[0]?.status, "stale", "expired data remains unconfirmed");
+});
+
 test("Kuma compact history keeps normalized states, latest-sample details, and old observed values", async () => {
   const config = await fixture("kuma-config.json");
   const fetchWith = (heartbeatMap: Record<string, unknown>) => async (input: RequestInfo | URL) => new Response(JSON.stringify(

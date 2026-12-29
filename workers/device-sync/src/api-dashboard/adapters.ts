@@ -348,7 +348,7 @@ function kumaMonitorDefinitions(groups: Array<{ value: Record<string, any>; inde
 function kumaDefinitions(response: JSONResponse, previous?: DashboardSource): { definitions: DashboardComponent[]; groups: DashboardGroup[] } {
   if (response.notModified) {
     return {
-      definitions: (previous?.components ?? []).map((component) => ({ ...component })),
+      definitions: (previous?.components ?? []).map(kumaMonitorDefinition),
       groups: previous?.groups ?? [],
     };
   }
@@ -357,8 +357,21 @@ function kumaDefinitions(response: JSONResponse, previous?: DashboardSource): { 
   return { definitions: kumaMonitorDefinitions(groups), groups: normalizeKumaGroups(groups) };
 }
 
-function kumaHeartbeatMap(response: JSONResponse, previous?: DashboardSource): Record<string, any> {
-  if (response.notModified) return Object.fromEntries((previous?.components ?? []).map((component) => [component.id, component]));
+function kumaMonitorDefinition(component: DashboardComponent): DashboardComponent {
+  return {
+    id: component.id,
+    name: component.name,
+    status: "unknown",
+    sampledAt: null,
+    groupId: component.groupId ?? null,
+    groupName: component.groupName ?? null,
+    ...(component.groupOrder !== undefined ? { groupOrder: component.groupOrder } : {}),
+    ...(component.componentOrder !== undefined ? { componentOrder: component.componentOrder } : {}),
+  };
+}
+
+function kumaHeartbeatMap(response: JSONResponse): Record<string, unknown> {
+  if (response.notModified) throw new Error("Cached Kuma heartbeats do not contain fresh heartbeat records.");
   const heartbeatData = record(response.value);
   if (!heartbeatData.heartbeatList || typeof heartbeatData.heartbeatList !== "object" || Array.isArray(heartbeatData.heartbeatList)) {
     throw new Error("Uptime Kuma heartbeat response has an unexpected schema.");
@@ -366,8 +379,9 @@ function kumaHeartbeatMap(response: JSONResponse, previous?: DashboardSource): R
   return record(heartbeatData.heartbeatList);
 }
 
-function assertKumaHeartbeatLimit(heartbeatMap: Record<string, any>): void {
-  const count = Object.values(heartbeatMap).reduce((sum, value) => sum + (Array.isArray(value) ? value.length : 0), 0);
+function assertKumaHeartbeatLimit(heartbeatMap: Record<string, unknown>): void {
+  let count = 0;
+  for (const value of Object.values(heartbeatMap)) if (Array.isArray(value)) count += value.length;
   if (count > MAX_HEARTBEAT_RECORDS) {
     throw new Error(`Kuma status page returned ${count.toLocaleString("en-US")} heartbeat records; dashboard limit is ${MAX_HEARTBEAT_RECORDS.toLocaleString("en-US")}. Reduce monitor history or count.`);
   }
@@ -383,7 +397,7 @@ function observedHistoryStatus(value: unknown): Exclude<Health, "stale"> | undef
     : undefined;
 }
 
-function previousKumaStatus(previous: DashboardComponent | undefined, now: Date): Health | undefined {
+function previousKumaStatus(previous: DashboardComponent | undefined, now: Date): Exclude<Health, "stale"> | undefined {
   const explicit = observedHistoryStatus(previous?.lastObservedStatus);
   if (explicit) return explicit;
   const status = observedHistoryStatus(previous?.status);
@@ -431,6 +445,10 @@ function addFreshKumaHistory(buckets: Map<number, Exclude<Health, "stale">>, rec
   }
 }
 
+function kumaObservedBeatStatus(beat: Record<string, any>): Exclude<Health, "stale"> {
+  return observedHistoryStatus(kumaHealth(beat.status)) ?? "unknown";
+}
+
 function kumaHistoryBuckets(previous: DashboardComponent | undefined, freshRecords: Array<{ beat: Record<string, any>; at: string }>, now: Date): KumaHistoryBuckets | undefined {
   const buckets = new Map<number, Exclude<Health, "stale">>();
   addSavedKumaBuckets(buckets, previous, now);
@@ -470,7 +488,11 @@ function kumaStatusChangedAt(records: Array<{ beat: Record<string, any>; at: str
 function freshKumaRecords(heartbeatMap: Record<string, any>, monitorID: string, now: Date): Array<{ beat: Record<string, any>; at: string }> {
   const byTimestamp = new Map<string, { beat: Record<string, any>; at: string }>();
   for (const item of kumaHeartbeatRecords(heartbeatMap[monitorID])) {
-    if (Date.parse(item.at) <= now.getTime()) byTimestamp.set(item.at, item);
+    if (Date.parse(item.at) > now.getTime()) continue;
+    const saved = byTimestamp.get(item.at);
+    const savedStatus = saved ? kumaObservedBeatStatus(saved.beat) : undefined;
+    const nextStatus = kumaObservedBeatStatus(item.beat);
+    if (!saved || kumaHistoryRank[nextStatus] < kumaHistoryRank[savedStatus!]) byTimestamp.set(item.at, item);
   }
   return [...byTimestamp.values()].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
@@ -482,13 +504,34 @@ function kumaSampleLatency(latest: { beat: Record<string, any> } | undefined, pr
   return undefined;
 }
 
+function currentKumaRecords(records: Array<{ beat: Record<string, any>; at: string }>, sampledAt: string | null | undefined) {
+  const previousSampleTime = sampledAt ? Date.parse(sampledAt) : Number.NaN;
+  const current = Number.isFinite(previousSampleTime)
+    ? records.filter((item) => Date.parse(item.at) >= previousSampleTime)
+    : records;
+  return { current, previousSampleTime };
+}
+
+function latestKumaRecord(
+  records: Array<{ beat: Record<string, any>; at: string }>,
+  previousStatus: Exclude<Health, "stale"> | undefined,
+  previousSampleTime: number,
+) {
+  const latest = records.at(-1);
+  const sameSample = latest && Date.parse(latest.at) === previousSampleTime;
+  const sameOrBetterStatus = latest && previousStatus
+    && kumaHistoryRank[kumaObservedBeatStatus(latest.beat)] >= kumaHistoryRank[previousStatus];
+  return sameSample && sameOrBetterStatus ? undefined : latest;
+}
+
 function freshKumaComponent(definition: DashboardComponent, heartbeatMap: Record<string, any>, previous: DashboardComponent | undefined, now: Date): DashboardComponent {
   const records = freshKumaRecords(heartbeatMap, definition.id, now);
-  const latest = records.at(-1);
   const previousStatus = previousKumaStatus(previous, now);
-  const latestStatus = latest ? kumaHealth(latest.beat.status) : previousStatus;
+  const { current: currentRecords, previousSampleTime } = currentKumaRecords(records, previous?.sampledAt);
+  const latest = latestKumaRecord(currentRecords, previousStatus, previousSampleTime);
+  const latestStatus = latest ? kumaObservedBeatStatus(latest.beat) : previousStatus;
   const statusChangedAt = latest
-    ? kumaStatusChangedAt(records, latestStatus, previousStatus, previous?.statusChangedAt)
+    ? kumaStatusChangedAt(currentRecords, latestStatus, previousStatus, previous?.statusChangedAt)
     : previous?.statusChangedAt;
   const historyBuckets = kumaHistoryBuckets(previous, records, now);
   const component: DashboardComponent = { ...definition, status: latestStatus ?? "unknown", sampledAt: latest?.at ?? previous?.sampledAt ?? null };
@@ -565,8 +608,7 @@ async function fetchKumaSource(context: SourceFetchContext): Promise<DashboardSo
   const { previous, now } = context;
   const { statusResponse, heartbeatResponse } = await fetchKumaResponses(context);
   const normalized = kumaDefinitions(statusResponse, previous);
-  const heartbeatMap = kumaHeartbeatMap(heartbeatResponse, previous);
-  assertKumaHeartbeatLimit(heartbeatMap);
+  const heartbeatMap = freshKumaHeartbeatMap(heartbeatResponse);
   const previousByID = new Map((previous?.components ?? []).map((component) => [component.id, component]));
   const components = normalized.definitions.map((definition) => kumaComponent(definition, heartbeatMap, heartbeatResponse.notModified, previousByID, now));
   const aged = markStaleKumaHeartbeats(components, now);
@@ -575,15 +617,31 @@ async function fetchKumaSource(context: SourceFetchContext): Promise<DashboardSo
     freshness: aged.stale ? "stale" : "fresh",
     status: aged.stale ? "stale" : kumaHealthStatus(components),
     statusDescription: "Latest monitor heartbeats",
-    heartbeatSummary: heartbeatResponse.notModified
-      ? previous?.heartbeatSummary ?? kumaHeartbeatSummary(heartbeatMap, now)
-      : kumaHeartbeatSummary(heartbeatMap, now),
+    heartbeatSummary: kumaHeartbeatSummaryFor(heartbeatResponse, heartbeatMap, previous, now),
     cache: { statusPage: statusResponse.cache ?? undefined, heartbeat: heartbeatResponse.cache ?? undefined },
     components: aged.components,
     groups: normalized.groups,
     incidents: statusResponse.notModified ? previous?.incidents ?? [] : incidentList(statusData?.incidents),
     maintenance: statusResponse.notModified ? previous?.maintenance ?? [] : incidentList(statusData?.maintenanceList),
   });
+}
+
+function freshKumaHeartbeatMap(response: JSONResponse): Record<string, unknown> {
+  if (response.notModified) return {};
+  const heartbeatMap = kumaHeartbeatMap(response);
+  assertKumaHeartbeatLimit(heartbeatMap);
+  return heartbeatMap;
+}
+
+function kumaHeartbeatSummaryFor(
+  response: JSONResponse,
+  heartbeatMap: Record<string, any>,
+  previous: DashboardSource | undefined,
+  now: Date,
+): KumaHeartbeatSummary {
+  return response.notModified && previous?.heartbeatSummary
+    ? previous.heartbeatSummary
+    : kumaHeartbeatSummary(heartbeatMap, now);
 }
 
 function statuspageSummaryData(value: any): Omit<FreshSourceData, "freshness" | "cache" | "etag"> {

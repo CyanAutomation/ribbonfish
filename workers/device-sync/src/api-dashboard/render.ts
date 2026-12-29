@@ -230,7 +230,28 @@ function dashboardHeadline(overall: Health, counts: DashboardCounts, unavailable
   return `Service health: ${labels[overall]}`;
 }
 
-function dashboardHealthBadge(overall: Health, counts: DashboardCounts): { label: string; color: string } {
+type DashboardBadge = { label: string; color: string };
+
+function staleIssueBadge(counts: DashboardCounts): DashboardBadge | undefined {
+  const confirmedIssues = [
+    [counts.downServices, "down", dashboardColors.down],
+    [counts.degradedServices, "degraded", dashboardColors.degraded],
+    [counts.pendingServices, "pending", dashboardColors.pending],
+    [counts.maintenanceServices, "maintenance", dashboardColors.maintenance],
+    [counts.unknownServices, "unknown", dashboardColors.unknown],
+  ] as const;
+  const visibleIssues = confirmedIssues.filter(([count]) => count > 0);
+  if (!visibleIssues.length || (!counts.staleSources && !counts.staleServices)) return undefined;
+  const criticalIssues = visibleIssues.filter(([, label]) => label === "down" || label === "degraded");
+  const incidentLabel = (criticalIssues.length ? criticalIssues : visibleIssues)
+    .map(([count, label]) => `${count} ${label}`).join(" · ");
+  const staleRegionLabel = `${counts.staleSources} stale ${counts.staleSources === 1 ? "region" : "regions"}`;
+  return { label: `${incidentLabel} · ${staleRegionLabel} · ${counts.staleServices} unconfirmed`, color: visibleIssues[0]![2] };
+}
+
+function dashboardHealthBadge(overall: Health, counts: DashboardCounts): DashboardBadge {
+  const incidentBadge = staleIssueBadge(counts);
+  if (incidentBadge) return incidentBadge;
   const operationalServices = countServices(counts.activeSources, "operational");
   const tally = `${operationalServices}/${counts.totalServices}`;
   const candidates = [
@@ -267,7 +288,8 @@ function renderDashboardSummary(sources: DashboardSource[], width: number, scale
   const counts = summarizeSources(sources);
   const { activeSources } = counts;
   const incidentCount = activeSources.reduce((sum, source) => sum + activeIncidents(source).length, 0);
-  const headline = dashboardHeadline(overall, counts, activeSources.some((source) => source.freshness === "unavailable"));
+  const fullHeadline = dashboardHeadline(overall, counts, activeSources.some((source) => source.freshness === "unavailable"));
+  const headline = scale <= 0.5 && overall === "stale" && fullHeadline === "Monitoring data delayed" ? "Data delayed" : fullHeadline;
   const titleSize = Math.max(22, 44 * scale);
   const compactSummary = scale <= 0.5;
   const baselines = compactSummary
@@ -279,7 +301,8 @@ function renderDashboardSummary(sources: DashboardSource[], width: number, scale
         details: dashboardLayoutMetrics.summaryDetailsBaseline * scale,
         health: dashboardLayoutMetrics.summaryHealthBaseline * scale,
       };
-  const badge = dashboardHealthBadge(overall, counts);
+  const fullBadge = dashboardHealthBadge(overall, counts);
+  const badge = scale <= 0.5 ? { ...fullBadge, label: fullBadge.label.replace(/ · \d+ stale regions?/, "") } : fullBadge;
   const badgeWidth = svgStatusBadgeWidth(badge.label, scale, 420 * scale, width - 2 * pad);
   const sourceSummary = dashboardSourceSummary(sources.length, counts);
   const sourceSummarySize = Math.max(13, Math.min(19 * scale, (width - 2 * pad) / (sourceSummary.length * 0.58)));

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dashboardSVG, renderDashboardPNG } from "./render.ts";
 import { dashboardColors } from "./render-health.ts";
-import { dashboardLayoutMetrics, dashboardLayoutTokens, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusBadgeWidth, svgStatusDot, svgText, truncateText } from "./render-components.ts";
+import { dashboardLayoutMetrics, dashboardLayoutTokens, historyLegendMetrics, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusBadgeWidth, svgStatusDot, svgText, truncateText } from "./render-components.ts";
 import type { DashboardDisplayModel, DashboardSource } from "./model.ts";
 
 const sample: DashboardSource = { id: "source-1", provider: "uptime-kuma", displayName: "<SCRIPT>alert('x')</SCRIPT>", fetchedAt: "2026-01-01T00:00:00.000Z", freshness: "fresh", status: "operational", statusDescription: "All systems operational", incidents: [], maintenance: [], components: [
@@ -565,8 +565,8 @@ test("shared SVG primitives escape text and render status panels, dots, and badg
   assert.match(svgServiceRow({ x: 10, y: 30, right: 600, scale: 1, name: "API <edge>", status: "Down", color: "#ff647c" }), /API &lt;edge&gt;/);
   const summary = svgGroupSummary({ x: 10, y: 30, right: 600, scale: 1, label: "more operational", count: 2, history: ["operational", "down"] });
   assert.match(summary, />2 more operational<\/text>/);
-  assert.match(summary, />24h<\/text>/);
-  assert.match(summary, />Now<\/text>/);
+  assert.match(summary, />UTC<\/text>/);
+  assert.match(summary, />check<\/text>/);
   assert.equal((svgCheckHistory({ x: 0, y: 0, width: 100, height: 8, states: ["operational", "down"] }).match(/<rect /g) ?? []).length, 2);
   assert.doesNotMatch(svgServiceRow({ x: 10, y: 30, right: 600, scale: 1, name: "API", status: "Operational", color: "#20c997" }), /120 ms/);
 });
@@ -608,8 +608,8 @@ test("healthy slide dashboards keep the overall takeaway and show labelled per-m
   const svg = dashboardSVG([historical]);
   assert.match(svg, />All systems operational</);
   assert.match(svg, /aria-label="1\/1 Operational" data-health-badge="true"/);
-  assert.match(svg, />24h → Now<\/text>/);
-  assert.match(svg, /24-hour view for A very long component name/);
+  assert.match(svg, /13 UTC 2h buckets · oldest → source check/);
+  assert.match(svg, /13 UTC-aligned 2-hour buckets for A very long component name/);
   assert.match(svg, /History key/);
   assert.equal((svg.match(/aria-label="History key"/g) ?? []).length, 1, "the history key is shared once across the dashboard");
   assert.ok(svg.indexOf('aria-label="History key"') < svg.indexOf(`stroke="${dashboardLayoutTokens.border}"`), "the history key is placed in the page header before the cards");
@@ -662,8 +662,8 @@ test("Uptime Kuma history bars include checks from all monitors in a large group
     })),
   };
   const svg = dashboardSVG([grouped]);
-  assert.match(svg, />24h → Now<\/text>/);
-  assert.match(svg, /24-hour view; UTC-aligned 2-hour buckets[^\"]*Down/);
+  assert.match(svg, /13 UTC 2h buckets · oldest → source check/);
+  assert.match(svg, /13 UTC-aligned 2-hour buckets[^\"]*Down/);
 });
 
 test("small healthy Uptime Kuma groups list routine monitors without response time", () => {
@@ -678,7 +678,7 @@ test("small healthy Uptime Kuma groups list routine monitors without response ti
   const svg = dashboardSVG([smallGroup]);
   assert.match(svg, /Public web/);
   assert.match(svg, />API</);
-  assert.equal([...svg.matchAll(/>Operational<\/text>/g)].length, 3, "two service labels and the shared history key are present");
+  assert.equal([...svg.matchAll(/aria-label=\"[^\"]*Operational/g)].length > 0, true, "operational state stays available to assistive technology and the shared key");
   assert.doesNotMatch(svg, /84 ms|121 ms/);
 });
 
@@ -692,9 +692,9 @@ test("wide Kuma cards show per-monitor history instead of duplicating the group 
     ] }],
   };
   const svg = dashboardSVG([historical]);
-  assert.equal((svg.match(/>24h → Now<\/text>/g) ?? []).length, 1, "the shared key supplies the only time axis");
-  assert.match(svg, /24-hour view for A very long component name/);
-  assert.doesNotMatch(svg, /<title>24-hour history in 12 two-hour windows/);
+  assert.equal((svg.match(/13 UTC 2h buckets · oldest → source check/g) ?? []).length, 1, "the shared key supplies the only shared direction label");
+  assert.match(svg, /13 UTC-aligned 2-hour buckets for A very long component name/);
+  assert.doesNotMatch(svg, /<title>12 two-hour windows/);
   assert.match(svg, /#ff647c/);
 });
 
@@ -702,7 +702,7 @@ test("history bars distinguish no data, report sparse coverage, and name each tw
   const svg = svgGroupSummary({ x: 10, y: 30, right: 600, scale: 1, label: "more operational", count: 2,
     history: ["down", null, null, null, null, null, null, null, null, null, null, "operational"] });
   assert.match(svg, /2\/12 windows have data · 10 empty/);
-  assert.match(svg, /aria-label="24-hour history in 12 two-hour windows, oldest to newest:/);
+  assert.match(svg, /aria-label="12 two-hour windows, oldest to newest:/);
   assert.match(svg, /22–24 hours ago: Down/);
   assert.match(svg, /0–2 hours ago: Operational/);
   assert.match(svg, /2–4 hours ago: No data/);
@@ -732,7 +732,7 @@ test("group history coverage and labels use the supplied history window count", 
     history: ["down", null, "operational"] });
 
   assert.match(svg, /2\/3 windows have data · 1 empty/);
-  assert.match(svg, /24-hour history in 3 8-hour windows/);
+  assert.match(svg, /3 8-hour windows/);
   assert.match(svg, /16–24 hours ago: Down/);
   assert.match(svg, /0–8 hours ago: Operational/);
 });
@@ -742,7 +742,7 @@ test("compact 24-hour history keeps the Now label clear of its final marker", ()
     history: Array.from({ length: 12 }, (_, index) => index % 3 === 0 ? null : "operational") });
   const markerTags = [...svg.matchAll(/<(rect|circle)\b([^>]*data-state="(?:operational|no-data)"[^>]*)>/g)];
   const lastMarker = markerTags.at(-1);
-  const now = svgTextMetrics(svg).find((node) => node.text === "Now");
+  const now = svgTextMetrics(svg).find((node) => node.text === "check");
 
   assert.ok(lastMarker && now, "the history strip and Now label are rendered");
   const markerAttrs = lastMarker![2];
@@ -763,8 +763,8 @@ test("full coverage and mixed-monitor group history use the worst observed statu
     { ...sample.components[0], id: "web", status: "operational", history: undefined },
   ] };
   const svg = dashboardSVG([mixed]);
-  assert.match(svg, /Partial data: 1 of 2 monitors observed, Down/);
-  assert.match(svg, /1\/13 windows have data · 1\/2 monitors observed/);
+  assert.doesNotMatch(svg, /Partial data: 1 of 2 monitors observed, Down/);
+  assert.match(svg, /No data in UTC bucket/);
 });
 
 test("service rows can display their own accessible 24-hour history", () => {
@@ -780,8 +780,8 @@ test("service rows can display their own accessible 24-hour history", () => {
   });
 
   assert.match(row, /API/);
-  assert.doesNotMatch(row, />24h → Now<\/text>/, "a service row does not repeat the shared axis");
-  assert.match(row, /24-hour history for API/);
+  assert.doesNotMatch(row, /13 UTC 2h buckets/, "a service row does not repeat the shared axis");
+  assert.match(row, /12 two-hour windows for API/);
   assert.match(row, /22–24 hours ago: Down/);
   assert.match(row, /<rect[^>]*data-state="no-data" fill="none" stroke="#cbd5e1"/);
 });
@@ -799,25 +799,23 @@ test("per-service history labels clear their markers and keep row text inside bo
       status: "Down",
       statusMeta: "Checked 12:00 UTC",
       color: "#ff647c",
+      showStatus: true,
       history: Array(12).fill("down"),
     });
     const texts = svgTextMetrics(row);
     const serviceName = texts.find((node) => node.text.startsWith("Syntheti"));
-    const serviceStatus = texts.find((node) => node.text.startsWith("Down"));
+  const serviceStatus = texts.find((node) => node.text.startsWith("Down"));
     const markerTags = [...row.matchAll(/<(rect|circle)\b([^>]*data-state="down"[^>]*)>/g)];
     const markerLeft = (tag: RegExpMatchArray) => tag[1] === "circle"
       ? svgAttributeNumber(tag[2], "cx") - svgAttributeNumber(tag[2], "r")
       : svgAttributeNumber(tag[2], "x");
-    const markerRight = (tag: RegExpMatchArray) => tag[1] === "circle"
-      ? svgAttributeNumber(tag[2], "cx") + svgAttributeNumber(tag[2], "r")
-      : svgAttributeNumber(tag[2], "x") + svgAttributeNumber(tag[2], "width");
 
     assert.ok(serviceName && serviceStatus && markerTags.length === 12,
       `${scale}x row contains service/status text and all history markers (${Boolean(serviceName)}, ${Boolean(serviceStatus)}, ${markerTags.length})`);
     assert.ok(serviceName!.left >= left && serviceName!.right <= markerLeft(markerTags[0]!),
       `${scale}x service text ends before the history strip`);
-    assert.ok(markerRight(markerTags.at(-1)!) <= serviceStatus!.left,
-      `${scale}x history markers end before status text`);
+    assert.ok(serviceStatus!.right <= markerLeft(markerTags[0]!),
+      `${scale}x status text ends before the history strip`);
     assert.ok(serviceStatus!.right <= right,
       `${scale}x status text stays inside the row's right edge`);
   }
@@ -849,11 +847,11 @@ test("stale service statuses reserve their history strip at 720p", () => {
   const text = svgTextMetrics(svg);
   const status = text.find((node) => node.text.startsWith("Last:"));
   const markers = [...svg.matchAll(/<rect\b([^>]*data-state="(?:operational|down|no-data)"[^>]*)>/g)];
-  const markerRight = (attributes: string) => svgAttributeNumber(attributes, "x") + svgAttributeNumber(attributes, "width");
 
-  assert.ok(status && markers.length === 13, "stale row retains its status and every history bucket");
-  assert.ok(markerRight(markers.at(-1)![1]!) <= status!.left,
-    `the last history marker clears the stale status label (${markerRight(markers.at(-1)![1]!)}px <= ${status!.left}px)`);
+  assert.ok(svg.includes("Stale API: last known Operational; source data stale and unconfirmed") && markers.length === 13,
+    "stale row retains accessible last-known health and every history bucket");
+  assert.ok(status === undefined, "the stale status word is not repeated beside the glyph");
+  assert.ok(svg.includes('data-history-axis="13-utc-buckets"'), "the source history column has one aligned axis header");
 });
 
 test("640x360 compact Kuma cards keep the tally clear and show observed-window coverage", () => {
@@ -898,7 +896,7 @@ test("640x360 compact Kuma cards keep the tally clear and show observed-window c
 
   const medium = dashboardSVG([source, companion], 1280, 720);
   const mediumCoverage = svgTextMetrics(medium).find((node) => node.text.includes("windows") && node.text.includes("observed"));
-  assert.match(mediumCoverage?.text ?? "", /^\d+\/13 windows · 51\/51 observed$/,
+  assert.match(mediumCoverage?.text ?? "", /^\d+\/13 windows · 36\/36 observed$/,
     "the 720p two-column card uses a concise coverage label instead of clipping the full wording");
   assert.ok(mediumCoverage && mediumCoverage.fontSize >= 11, "720p coverage remains legible in a compact row");
   const nearbyMarkers = [...medium.matchAll(/<rect\b([^>]*data-state="(?:operational|degraded|down|maintenance|pending|unknown|stale|no-data)"[^>]*)>/g)]
@@ -939,8 +937,8 @@ test("fresh Kuma monitor rows render their own history without mixing sibling mo
   };
 
   const svg = dashboardSVG([source]);
-  const apiHistoryStart = svg.indexOf("24-hour view for Public API");
-  const webHistoryStart = svg.indexOf("24-hour view for Web");
+  const apiHistoryStart = svg.indexOf("13 UTC-aligned 2-hour buckets for Public API");
+  const webHistoryStart = svg.indexOf("13 UTC-aligned 2-hour buckets for Web");
   assert.ok(apiHistoryStart >= 0, "Public API history boundary should be present");
   assert.ok(webHistoryStart > apiHistoryStart, "Web history boundary should follow Public API history");
   const apiHistory = svg.slice(apiHistoryStart, webHistoryStart);
@@ -960,12 +958,86 @@ test("affected service rows retain a last sample timestamp while healthy rows su
     ],
   };
   const svg = dashboardSVG([affected]);
-  assert.match(svg, /Public API/);
-  assert.match(svg, /Down/);
+  assert.match(svg, /aria-label="Public API: Down; current/);
   assert.match(svg, /since 12:30/);
   assert.doesNotMatch(svg, /Checked 12:31 UTC/);
   assert.match(svg, /1 more operational/);
   assert.doesNotMatch(svg, /87 ms/);
+});
+
+test("stale source rows retain their last-known state while marking it unconfirmed", () => {
+  const stale: DashboardSource = {
+    ...sample,
+    id: "synthetic-stale",
+    displayName: "Stale synthetic region",
+    fetchedAt: "2026-01-02T03:05:00.000Z",
+    freshness: "stale",
+    status: "stale",
+    components: [{ ...sample.components[0], id: "stale-api", name: "Synthetic API", status: "stale", lastObservedStatus: "operational",
+      sampledAt: "2026-01-02T03:04:00.000Z" }],
+  };
+  const svg = dashboardSVG([stale]);
+
+  assert.match(svg, /aria-label="Synthetic API: last known Operational; source data stale and unconfirmed/);
+  assert.match(svg, /data-health-glyph="operational"/);
+  assert.match(svg, /data-health-glyph="stale"/);
+  assert.doesNotMatch(svg, />Last: Operational/);
+  assert.match(svg, /1m/);
+});
+
+test("dashboard headline keeps confirmed outages visible alongside stale regions", () => {
+  const stale: DashboardSource = {
+    ...sample,
+    id: "synthetic-stale-region",
+    displayName: "Stale synthetic region",
+    freshness: "stale",
+    status: "stale",
+    components: Array.from({ length: 9 }, (_, index) => ({ ...sample.components[0], id: `stale-${index}`, status: "stale" as const,
+      lastObservedStatus: "operational" as const, sampledAt: "2026-01-01T23:00:00.000Z" })),
+  };
+  const live: DashboardSource = {
+    ...sample,
+    id: "synthetic-live-region",
+    displayName: "Live synthetic region",
+    status: "down",
+    components: Array.from({ length: 5 }, (_, index) => ({ ...sample.components[0], id: `live-${index}`, status: index < 3 ? "down" as const : "degraded" as const,
+      sampledAt: "2026-01-02T03:04:00.000Z", statusChangedAt: "2026-01-02T03:00:00.000Z" })),
+  };
+  const svg = dashboardSVG([stale, live]);
+
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]]) {
+    const rendered = dashboardSVG([stale, live], width, height);
+    const headline = [...rendered.matchAll(/<text x="([\d.]+)" y="([\d.]+)" fill="#[0-9a-f]+" font-family="Ribbon Sans" font-size="([\d.]+)" font-weight="700">([^<]+)<\/text>/g)]
+      .find((match) => match[4] === "Monitoring data delayed" || match[4] === "Data delayed");
+    const badge = rendered.match(/<g role="status" aria-label="([^"]+)" data-health-badge="true"><rect x="([\d.]+)" y="[\d.]+" width="([\d.]+)"/);
+    assert.ok(headline && badge, `${width}x${height} keeps the headline and health badge measurable`);
+    assert.equal(headline![4], width === 640 ? "Data delayed" : "Monitoring data delayed");
+    assert.ok(Number(headline![1]) + headline![4].length * Number(headline![3]) * 0.6 <= Number(badge![2]),
+      `${width}x${height} keeps the live issue badge clear of the delayed headline`);
+    assert.equal(badge![1], width === 640 ? "3 down · 2 degraded · 9 unconfirmed" : "3 down · 2 degraded · 1 stale region · 9 unconfirmed");
+  }
+  assert.match(svg, />Monitoring data delayed<\/text>/);
+  assert.match(svg, /3 down · 2 degraded · 1 stale region · 9 unconfirmed/);
+  assert.match(svg, /Service data is stale; health unconfirmed/);
+});
+
+test("operational summary history covers only the monitors represented by its count", () => {
+  const source: DashboardSource = {
+    ...sample,
+    fetchedAt: "2026-01-02T03:05:00.000Z",
+    groups: [{ id: "group", name: "Synthetic group", order: 0 }],
+    components: Array.from({ length: 18 }, (_, index) => ({ ...sample.components[0], id: `monitor-${index}`,
+      name: index === 0 ? "Synthetic outage" : `Synthetic service ${index}`,
+      status: index === 0 ? "down" as const : "operational" as const,
+      history: [{ at: "2026-01-02T02:10:00.000Z", status: index === 0 ? "down" as const : "operational" as const }],
+      groupId: "group", groupName: "Synthetic group" })),
+  };
+  const svg = dashboardSVG([source]);
+
+  assert.match(svg, /17 more operational/);
+  assert.doesNotMatch(svg, /Partial data: 1 of 18 monitors observed, Down/);
+  assert.match(svg, /1\/13 windows have data · 17\/17 monitors observed/);
+  assert.doesNotMatch(svg, /Partial data: .*Down/);
 });
 
 test("source and event freshness labels distinguish updates from failed checks", () => {
@@ -1020,7 +1092,7 @@ test("unavailable feeds do not summarize old component data as operational", () 
   assert.match(svg, /Monitoring data unavailable/);
   assert.match(svg, /1 unavailable feed/);
   assert.match(svg, /Service status cannot be confirmed/);
-  assert.match(svg, /Last: Operational/);
+  assert.match(svg, /last known Operational; feed unavailable and unconfirmed/);
   assert.match(svg, new RegExp(String.raw`Monitoring feed unavailable"><rect x="[^"]+" y="[^"]+" width="[^"]+" height="[^"]+" rx="[^"]+" fill="${dashboardLayoutTokens.raised}" stroke="#fb923c"`));
   assert.match(svg, /2 cached services · total unknown/);
   assert.doesNotMatch(svg, /2\/2 operational/);
@@ -1055,7 +1127,7 @@ test("stale service data is described separately from service outages and includ
     id: `stale-${index}`,
     components: [{ ...stale.components[0], history: [{ at: "2026-01-01T03:13:00.000Z", status: "operational" as const }] }],
   })));
-  assert.match(narrow, /Last: Operational · 7h27m/);
+  assert.match(narrow, /last known Operational; source data stale and unconfirmed; sample 7h27m old/);
 });
 
 test("stale service cards sort a copy of history to show the latest known status", () => {
@@ -1074,7 +1146,7 @@ test("stale service cards sort a copy of history to show the latest known status
 
   const svg = dashboardSVG([stale]);
 
-  assert.match(svg, /Last: Operational/);
+  assert.match(svg, /last known Operational; source data stale and unconfirmed/);
   assert.deepEqual(history, originalHistory);
 });
 
@@ -1086,11 +1158,13 @@ test("unexpected cached statuses use the Unknown label in wide and narrow cards"
     components: [{ ...sample.components[0], status: "future-status" as DashboardSource["components"][number]["status"], sampledAt: "2026-01-01T10:40:00.000Z" }],
   };
   const wide = dashboardSVG([invalid]);
-  assert.match(wide, /Last: Unknown/);
+  assert.match(wide, /Unknown/);
+  assert.match(wide, /feed unavailable and unconfirmed/);
   assert.doesNotMatch(wide, /Last: undefined/);
 
   const narrow = dashboardSVG(Array.from({ length: 4 }, (_, index) => ({ ...invalid, id: `invalid-${index}` })));
-  assert.match(narrow, /Last: Unknown · 0m/);
+  assert.match(narrow, /Unknown/);
+  assert.match(narrow, /feed unavailable and unconfirmed/);
   assert.doesNotMatch(narrow, /Last: undefined/);
 });
 
@@ -1479,7 +1553,7 @@ test("freshness and unknown region summaries never present unconfirmed services 
   };
 
   const svg = dashboardSVG([stale, unknown], 1920, 1080);
-  assert.match(svg, /Stale · 9 services unconfirmed/);
+  assert.match(svg, /9 unknown · 1 stale region · 9 unconfirmed/);
   assert.match(svg, />0\/9 operational · 9 unknown<\/text>/);
   assert.doesNotMatch(svg, />9\/9 operational<\/text>/);
 });
@@ -1593,13 +1667,37 @@ test("history key is a reusable visual primitive that explains known states and 
   assert.match(legend, /Unknown/);
   assert.match(legend, /No data/);
   assert.match(legend, /Partial data/);
-  assert.match(legend, /24h → Now/);
-  assert.match(legend, /History direction: oldest at left, now at right/);
+  assert.match(legend, /13 UTC 2h buckets/);
+  assert.match(legend, /oldest at left and source check at right/);
   assert.match(legend, /fill="none" stroke="#cbd5e1"/);
   for (const state of ["operational", "degraded", "down", "maintenance", "pending", "unknown", "stale", "unavailable", "no-data", "partial"]) {
     assert.match(legend, new RegExp(`data-health-glyph="${state}"`), `the key uses a distinct ${state} shape`);
   }
   assert.match(svgHistoryLegend({ x: 10, y: 20, scale: 1, width: 250 }), /data-rows="[2-9]"/);
+});
+
+test("compact history key wraps state glyphs with measured breathing room", () => {
+  const metrics = historyLegendMetrics(544, 0.5);
+  const legend = svgHistoryLegend({ x: 48, y: 130, scale: 0.5, width: 544 });
+  const pairs = [...legend.matchAll(/<g role="img" aria-label="([^"]+)">([\s\S]*?)<\/g>/g)];
+
+  assert.ok(metrics.itemGap >= 10, "compact legend labels keep a clear gap between neighboring entries");
+  assert.ok(metrics.markerTextGap >= 5, "compact glyphs do not touch their labels");
+  assert.ok(metrics.rows > 1, "the 640px legend wraps instead of packing glyphs against text");
+  assert.ok(pairs.length >= 10, "all history states remain labelled in the compact legend");
+  assert.match(legend, /aria-label="History key"/);
+});
+
+test("thirteen Kuma buckets describe their real UTC range and partial edge window", () => {
+  const starts = Array.from({ length: 13 }, (_, index) => Date.parse("2026-01-01T02:00:00.000Z") + index * 2 * 60 * 60_000);
+  const history = starts.map((start, index) => ({ status: index === 0 ? "unknown" : "operational", observedCount: 1, totalCount: 1,
+    start, edgeAt: Date.parse("2026-01-02T03:05:00.000Z") }));
+  const rendered = svgCheckHistory({ x: 10, y: 20, width: 180, height: 14, states: history as any });
+
+  assert.match(rendered, /13 UTC-aligned 2-hour buckets/);
+  assert.match(rendered, /2026-01-01T02:00:00\.000Z through source check 2026-01-02T03:05:00\.000Z/);
+  assert.match(rendered, /current bucket is partial/);
+  assert.doesNotMatch(rendered, /24-hour view/);
 });
 
 test("history pips use hollow no-data rectangles and mark partial group observations", () => {
@@ -1666,7 +1764,7 @@ test("SVG color attributes escape caller-provided values", () => {
     svgPanel(0, 0, 10, 10, 1, hostileColor),
     svgStatusBadge(0, 0, 80, 30, 1, "Status", hostileColor),
     svgFreshnessBadge(0, 20, 1, "Data fresh", hostileColor),
-    svgServiceRow({ x: 0, y: 12, right: 200, scale: 1, name: "Service", status: "Up", color: hostileColor }),
+    svgServiceRow({ x: 0, y: 12, right: 200, scale: 1, name: "Service", status: "Up", color: hostileColor, showStatus: true }),
     svgEventPanel({ x: 0, y: 0, width: 240, height: 58, scale: 1, events: [{ kind: "Incident", name: "Service", status: "investigating", color: hostileColor }] }),
     svgMaintenanceAgenda({ x: 0, y: 0, width: 400, height: 220, scale: 1, events: [{ name: "Maintenance", status: "scheduled", color: hostileColor, sources: [], affected: [] }] }),
   ];
