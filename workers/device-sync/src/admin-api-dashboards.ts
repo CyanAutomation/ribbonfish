@@ -10,7 +10,7 @@ import { readAdminJSON } from "./admin-request.ts";
 import { parseMetadata, parseMetadataArray } from "./admin-metadata.ts";
 import type { SqlRow, WorkerEnvironment } from "./worker-contracts.ts";
 
-const DASHBOARD_FIELDS = ["name", "enabled", "capture_interval_seconds", "width", "height", "sources"];
+const DASHBOARD_FIELDS = ["name", "enabled", "capture_interval_seconds", "width", "height", "sources", "layout", "comparison"];
 
 type DashboardUpdatePlan = { updates: string[]; values: unknown[] };
 
@@ -146,7 +146,8 @@ function validateApiDashboardInput(data: Record<string, any>, allowedHosts: stri
   }
   const interval = data.capture_interval_seconds ?? 300;
   if (![60, 300].includes(interval)) throw new HTTPError(400, "API dashboard interval must be 60 or 300 seconds.");
-  const config = parseConfigForRequest({ sources: data.sources, width: data.width ?? 1920, height: data.height ?? 1080 }, allowedHosts);
+  const config = parseConfigForRequest({ sources: data.sources, width: data.width ?? 1920, height: data.height ?? 1080,
+    layout: data.layout, comparison: data.comparison }, allowedHosts);
   return { name: data.name.trim(), interval, config };
 }
 
@@ -163,7 +164,7 @@ function parseConfigForRequest(input: unknown, allowedHosts: string) {
 
 export async function createApiDashboard(request: Request, env: WorkerEnvironment, actorID: string): Promise<Response> {
   const data = await readAdminJSON(request);
-  if (!hasOnlyKeys(data, ["name", "capture_interval_seconds", "width", "height", "sources"]) || !isRecord(data)) {
+  if (!hasOnlyKeys(data, ["name", "capture_interval_seconds", "width", "height", "sources", "layout", "comparison"]) || !isRecord(data)) {
     throw new HTTPError(400, "Dashboard configuration contains unsupported fields.");
   }
   const { name, interval, config } = validateApiDashboardInput(data, env.API_STATUS_ALLOWED_HOSTS ?? "");
@@ -182,7 +183,7 @@ export async function createApiDashboard(request: Request, env: WorkerEnvironmen
     ).bind(captureID, variantKey, interval, config.width, config.height, placeholderAsset.sha256, placeholderAsset.size, now, now, now, name, configJson),
     auditStatement(env, actorID, "api_dashboard.created", "capture", captureID, { capture_interval_seconds: interval, width: config.width, height: config.height, source_count: config.sources.length }),
   ]);
-  return jsonResponse({ capture_id: captureID, name, capture_interval_seconds: interval, width: config.width, height: config.height, created: true }, 201);
+  return jsonResponse({ capture_id: captureID, name, capture_interval_seconds: interval, width: config.width, height: config.height, layout: config.layout, created: true }, 201);
 }
 
 export async function updateApiDashboard(request: Request, captureID: string, env: WorkerEnvironment, actorID: string): Promise<Response> {
@@ -242,7 +243,8 @@ function intervalUpdate(data: Record<string, any>): DashboardUpdatePlan | null {
 }
 
 function configUpdate(data: Record<string, any>, existing: SqlRow, allowedHosts: string): DashboardUpdatePlan | null {
-  if (!Object.hasOwn(data, "sources") && !Object.hasOwn(data, "width") && !Object.hasOwn(data, "height")) return null;
+  const configFields = ["sources", "width", "height", "layout", "comparison"];
+  if (!configFields.some((field) => Object.hasOwn(data, field))) return null;
   let previous;
   try { previous = JSON.parse(existing.api_sources_json); }
   catch { throw new HTTPError(409, "Stored API dashboard configuration is invalid."); }
@@ -250,6 +252,8 @@ function configUpdate(data: Record<string, any>, existing: SqlRow, allowedHosts:
     sources: data.sources ?? previous.sources,
     width: data.width ?? previous.width,
     height: data.height ?? previous.height,
+    layout: Object.hasOwn(data, "layout") ? data.layout : previous.layout ?? "cards",
+    comparison: Object.hasOwn(data, "comparison") ? data.comparison : previous.comparison,
   }, allowedHosts);
   return {
     updates: ["api_sources_json = ?", "viewport_width = ?", "viewport_height = ?"],

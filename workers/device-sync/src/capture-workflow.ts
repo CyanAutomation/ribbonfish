@@ -9,7 +9,7 @@ import { CAPTURE_AUTOMATION_ACTOR, isAutomaticCaptureMode } from "./capture-skip
 import { parseApiDashboardConfig, loadDashboardSources } from "./api-dashboard/index.ts";
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
 import { isPNG, storePngAsset, MAX_ASSET_BYTES } from "./asset-store.ts";
-import type { ApiHostRequestStats, DashboardSource } from "./api-dashboard/model.ts";
+import type { ApiHostRequestStats, DashboardDisplayModel, DashboardSource } from "./api-dashboard/model.ts";
 
 type CaptureEnv = ManagementBindings;
 type DueTarget = { capture_id: string; next_due_at: number; capture_type: string };
@@ -674,13 +674,14 @@ async function processApiDashboardCapture(message: CaptureMessage, job: CaptureJ
     state.sources = result.sources;
     state.metrics = summarizeApiDashboardSources(result.sources, result.hostRequestStats);
     assertDashboardSourcesAvailable(result.sources);
-    const svg = dashboardSVG(result.sources, result.config.width, result.config.height);
+    const display: DashboardDisplayModel = { layout: result.config.layout, ...(result.config.comparison ? { comparison: result.config.comparison } : {}) };
+    const svg = dashboardSVG(result.sources, result.config.width, result.config.height, display);
     const contentHash = await sha256Text(svg);
     if (await completeUnchangedDashboard(job, env, now, state, contentHash)) {
       message.ack();
       return;
     }
-    const png = await renderApiDashboard(result.sources, result.config.width, result.config.height, state);
+    const png = await renderApiDashboard(result.sources, result.config.width, result.config.height, display, state);
     const stored = await storeApiDashboardImage(job, env, now, png);
     await persistRenderedApiDashboard(job, env, now, state, stored, contentHash);
     message.ack();
@@ -761,10 +762,10 @@ async function completeUnchangedDashboard(
   return true;
 }
 
-async function renderApiDashboard(sources: DashboardSource[], width: number, height: number, state: ApiDashboardCaptureState): Promise<Uint8Array> {
+async function renderApiDashboard(sources: DashboardSource[], width: number, height: number, display: DashboardDisplayModel, state: ApiDashboardCaptureState): Promise<Uint8Array> {
   state.renderStarted = performance.now();
   try {
-    const png = await renderDashboardPNG(sources, width, height);
+    const png = await renderDashboardPNG(sources, width, height, display);
     state.renderMs = elapsedSince(state.renderStarted);
     if (!isPNG(png) || png.byteLength > MAX_ASSET_BYTES) throw new Error("Dashboard renderer returned an invalid or oversized PNG.");
     return png;

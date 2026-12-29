@@ -160,6 +160,9 @@
                 <label>Width (pixels) <input class="field-control" name="width" type="number" value="1920" min="640" max="3840" step="1" required></label>
                 <label>Height (pixels) <input class="field-control" name="height" type="number" value="1080" min="360" max="2160" step="1" required></label>
               </fieldset>
+              <label>Display layout <select class="field-control" name="layout" data-dashboard-layout>
+                <option value="cards">Source cards</option><option value="comparison">Service comparison grid</option>
+              </select></label>
             </div>
           </fieldset>
           <div id="api-dashboard-source-list" class="field--wide source-editor-list" aria-label="Dashboard sources">
@@ -174,6 +177,11 @@
           <details id="api-dashboard-advanced-json" class="field--wide advanced-json-editor">
             <summary>Advanced source JSON</summary>
             <label class="field--wide">Sources JSON <textarea class="field-control" name="sources-json" rows="8" spellcheck="false" aria-label="Advanced source JSON"></textarea></label>
+          </details>
+          <details id="api-dashboard-comparison-json" class="field--wide advanced-json-editor">
+            <summary>Comparison service mapping (optional JSON)</summary>
+            <p class="field-hint">Define ordered service groups and map rows to exact provider component IDs. After the first refresh, IDs appear in each source’s collapsed health details. Unmapped services remain visible.</p>
+            <label class="field--wide">Comparison groups <textarea class="field-control" name="comparison-json" rows="10" spellcheck="false" aria-label="Comparison service mapping JSON"></textarea></label>
           </details>
           <div class="field--wide form-actions"><button class="button button--primary" type="submit">Create API dashboard</button></div>
           <p id="api-dashboard-feedback" class="field--wide form-feedback" hidden role="status" aria-live="polite"></p>

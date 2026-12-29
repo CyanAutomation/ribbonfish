@@ -1,8 +1,9 @@
 import { Resvg, initWasm } from "@resvg/resvg-wasm";
-import { healthLabel, overallHealth, type DashboardSource, type Health } from "./model.ts";
-import { maintenanceAgendaMetrics, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgStatusBadge, svgText, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
+import { healthLabel, overallHealth, type DashboardDisplayModel, type DashboardSource, type Health } from "./model.ts";
+import { dashboardLayoutTokens, maintenanceAgendaMetrics, svgEventPanel, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgStatusDot, svgText, type SvgDashboardEvent, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
 import { renderCard, sourceHasHistoryStrip } from "./render-card.ts";
 import { dashboardColors, healthOrder, sourceHealth } from "./render-health.ts";
+import { renderComparisonGrid } from "./render-comparison.ts";
 
 const MAX_PIXELS = 3840 * 2160;
 const MAX_PNG_BYTES = 32 * 1024 * 1024;
@@ -140,11 +141,11 @@ function buildMaintenanceEvents(sources: DashboardSource[]): SvgMaintenanceAgend
 }
 
 function buildDashboardLayout(sources: DashboardSource[], width: number, height: number): DashboardLayout {
-  const scale = Math.min(width / 1920, height / 1080);
+  const scale = Math.max(0.5, Math.min(width / 1920, height / 1080));
   const pad = 48 * scale;
   const gap = 20 * scale;
   const showHistoryLegend = sources.some(sourceHasHistoryStrip);
-  const headerHeight = (showHistoryLegend ? 198 : 166) * scale;
+  const headerHeight = Math.max((showHistoryLegend ? 226 : 200) * scale, 116);
   const minimumCardWidth = Math.max(360, 430 * scale);
   const columns = Math.min(sources.length || 1, 4, Math.max(1, Math.floor((width - 2 * pad + gap) / minimumCardWidth)));
   const rows = Math.ceil(sources.length / columns);
@@ -173,7 +174,16 @@ function buildDashboardLayout(sources: DashboardSource[], width: number, height:
     columns,
     cardWidth,
     rowHeights: Array.from({ length: rows }, () => availableCardHeight),
-    orderedSources: sources.toSorted((a, b) => healthOrder(sourceHealth(a)) - healthOrder(sourceHealth(b))),
+    orderedSources: sources.map((source, index) => ({ source, index })).toSorted((a, b) => {
+      const healthA = healthOrder(sourceHealth(a.source));
+      const healthB = healthOrder(sourceHealth(b.source));
+      const incidentA = activeIncidentRank(a.source);
+      const incidentB = activeIncidentRank(b.source);
+      return Math.min(healthA, incidentA) - Math.min(healthB, incidentB)
+        || incidentA - incidentB
+        || healthA - healthB
+        || a.index - b.index;
+    }).map(({ source }) => source),
     maintenanceEvents,
     visibleMaintenanceEvents,
     hiddenMaintenanceEvents,
@@ -201,18 +211,58 @@ function summarizeSources(sources: DashboardSource[]): DashboardCounts {
   };
 }
 
+function dashboardHeadline(overall: Health, counts: DashboardCounts, unavailable: boolean): string {
+  if (overall === "operational" && counts.totalServices) return `All systems operational · ${counts.totalServices}/${counts.totalServices}`;
+  if (unavailable) return "Monitoring data unavailable";
+  if (overall === "stale") return "Monitoring data delayed";
+  if (overall === "down") return `Service health: Down · ${counts.downServices} down`;
+  if (overall === "unknown") return counts.totalServices ? "Service health: Unknown" : "No monitored services";
+  const labels: Record<Health, string> = { operational: "Operational", degraded: "Degraded", down: "Down", maintenance: "Maintenance", pending: "Pending", unknown: "Unknown", stale: "Delayed" };
+  return `Service health: ${labels[overall]}`;
+}
+
+function dashboardSourceSummary(sourceCount: number, counts: DashboardCounts): string {
+  const sourceLabel = sourceCount === 1 ? "source" : "sources";
+  const serviceLabel = counts.totalServices === 1 ? "service" : "services";
+  const disabled = counts.disabledSources ? ` · ${counts.disabledSources} disabled ${counts.disabledSources === 1 ? "source" : "sources"}` : "";
+  return `${sourceCount} configured ${sourceLabel} · ${counts.totalServices} monitored ${serviceLabel}${disabled}`;
+}
+
+function dashboardSummaryDetails(sources: DashboardSource[], incidentCount: number, maintenanceCount: number): string {
+  const lastSuccessful = lastSuccessfulUpdate(sources);
+  return [lastSuccessful ? `Last successful update ${formatSummaryClock(lastSuccessful)}` : undefined,
+    incidentCount ? `${incidentCount} active ${incidentCount === 1 ? "incident" : "incidents"}` : undefined,
+    maintenanceCount ? `${maintenanceCount} scheduled ${maintenanceCount === 1 ? "maintenance event" : "maintenance events"}` : undefined].filter(Boolean).join(" · ");
+}
+
 function renderDashboardSummary(sources: DashboardSource[], width: number, scale: number, pad: number, overall: Health, maintenanceCount: number): string {
   const counts = summarizeSources(sources);
-  const { activeSources, totalServices, disabledSources } = counts;
-  let svg = `<text x="${pad}" y="${60 * scale}" fill="#ffffff" font-family="Ribbon Sans" font-size="${42 * scale}" font-weight="700">Operations status</text>`;
-  const summary = `${sources.length} configured ${sources.length === 1 ? "source" : "sources"} · ${totalServices} monitored ${totalServices === 1 ? "service" : "services"}${disabledSources ? ` · ${disabledSources} disabled ${disabledSources === 1 ? "source" : "sources"}` : ""}`;
-  svg += `<text x="${pad}" y="${94 * scale}" fill="#c0cede" font-family="Ribbon Sans" font-size="${19 * scale}">${svgText(summary)}</text>`;
+  const { activeSources } = counts;
+  const incidentCount = activeSources.reduce((sum, source) => sum + activeIncidents(source).length, 0);
+  const headline = dashboardHeadline(overall, counts, activeSources.some((source) => source.freshness === "unavailable"));
+  const titleSize = Math.max(26, 44 * scale);
+  let svg = `<text x="${pad}" y="${31 * scale}" fill="#c0cede" font-family="Ribbon Sans" font-size="${Math.max(13, 16 * scale)}" font-weight="700">OPERATIONS STATUS</text>`;
+  svg += svgStatusDot(pad + 8 * scale, 65 * scale, 8 * scale, dashboardColors[overall]);
+  svg += `<text x="${pad + 28 * scale}" y="${80 * scale}" fill="${dashboardColors[overall]}" font-family="Ribbon Sans" font-size="${titleSize}" font-weight="700">${svgText(headline)}</text>`;
+  svg += `<text x="${pad}" y="${112 * scale}" fill="#d2dae1" font-family="Ribbon Sans" font-size="${Math.max(16, 19 * scale)}">${svgText(dashboardSourceSummary(sources.length, counts))}</text>`;
+  const details = dashboardSummaryDetails(sources, incidentCount, maintenanceCount);
+  if (details) svg += `<text x="${pad}" y="${145 * scale}" fill="#b9c4cd" font-family="Ribbon Sans" font-size="${Math.max(14, 16 * scale)}">${svgText(details)}</text>`;
   svg += renderHealthOverview(activeSources, counts, width, scale, pad, maintenanceCount);
-  const monitoringUnavailable = sources.some((source) => !source.disabled && source.freshness === "unavailable");
-  const badgeLabel = monitoringUnavailable ? "Monitoring data unavailable" : overall === "stale" ? "Monitoring data delayed"
-    : overall === "operational" && totalServices ? `${totalServices}/${totalServices} Operational` : healthLabel[overall];
-  svg += svgStatusBadge(width - pad - 390 * scale, 24 * scale, 390 * scale, 62 * scale, scale, badgeLabel, dashboardColors[overall]);
   return svg;
+}
+
+function formatSummaryClock(value: string): string {
+  return `${new Date(value).toISOString().slice(11, 16)} UTC`;
+}
+
+function lastSuccessfulUpdate(sources: DashboardSource[]): string | undefined {
+  const candidates = sources.filter((source) => !source.disabled).flatMap((source) => [
+    source.freshness === "fresh" ? source.fetchedAt : undefined,
+    source.cache?.summary?.contentFetchedAt,
+    source.cache?.statusPage?.contentFetchedAt,
+    source.cache?.heartbeat?.contentFetchedAt,
+  ]).filter((value): value is string => typeof value === "string" && Number.isFinite(Date.parse(value)));
+  return candidates.toSorted((a, b) => Date.parse(b) - Date.parse(a))[0];
 }
 
 function renderHealthOverview(activeSources: DashboardSource[], counts: DashboardCounts, width: number, scale: number, pad: number, maintenanceCount: number): string {
@@ -230,7 +280,40 @@ function renderHealthOverview(activeSources: DashboardSource[], counts: Dashboar
   if (counts.unavailableSources) overview.push({ label: `${counts.unavailableSources} ${counts.unavailableSources === 1 ? "unavailable feed" : "unavailable feeds"}`, count: 1, color: dashboardColors.stale, showCount: false });
   const staleFeeds = counts.staleSources - counts.unavailableSources;
   if (staleFeeds) overview.push({ label: `${staleFeeds} ${staleFeeds === 1 ? "stale feed" : "stale feeds"}`, count: 1, color: dashboardColors.stale, showCount: false });
-  return overview.length ? svgHealthOverview(pad, 132 * scale, width - 2 * pad, scale, overview) : "";
+  return overview.length ? svgHealthOverview(pad, 180 * scale, width - 2 * pad, scale, overview) : "";
+}
+
+function activeIncidentRank(source: DashboardSource): number {
+  const active = activeIncidents(source);
+  if (!active.length) return Number.MAX_SAFE_INTEGER;
+  const rank: Record<string, number> = { critical: 0, major: 1, minor: 2, none: 3 };
+  return Math.min(...active.map((incident) => rank[incident.impact.toLowerCase()] ?? 3));
+}
+
+function activeIncidents(source: DashboardSource): DashboardSource["incidents"] {
+  if (source.disabled || source.freshness !== "fresh") return [];
+  return source.incidents.filter((incident) => !/resolved|closed|complete|cancel/i.test(incident.status));
+}
+
+function dashboardIncidentEvents(sources: DashboardSource[]): SvgDashboardEvent[] {
+  const rank: Record<string, number> = { critical: 0, major: 1, minor: 2, none: 3 };
+  const events = sources.flatMap((source, sourceIndex) => activeIncidents(source).map((incident, incidentIndex) => ({
+    kind: "Incident" as const,
+    name: `${source.displayName}: ${incident.name}`,
+    status: incident.status,
+    impact: incident.impact,
+    color: incident.impact.toLowerCase() === "critical" || incident.impact.toLowerCase() === "major" ? dashboardColors.down : dashboardColors.degraded,
+    updatedAt: incident.updatedAt,
+    order: sourceIndex * 1000 + incidentIndex,
+  })));
+  return events.toSorted((a, b) => (rank[a.impact?.toLowerCase() ?? "none"] ?? 3) - (rank[b.impact?.toLowerCase() ?? "none"] ?? 3)
+    || a.order - b.order || a.name.localeCompare(b.name));
+}
+
+function renderIncidentPanel(events: SvgDashboardEvent[], x: number, y: number, width: number, scale: number): string {
+  const visible = events.slice(0, 2);
+  if (!visible.length) return "";
+  return svgEventPanel({ x, y, width, height: (20 + visible.length * 54) * scale, scale, events: visible, hiddenCount: events.length - visible.length });
 }
 
 function renderDashboardCards(layout: DashboardLayout): string {
@@ -264,23 +347,34 @@ function renderMaintenanceAgenda(layout: DashboardLayout): string {
   });
 }
 
-export function dashboardSVG(sources: DashboardSource[], width = 1920, height = 1080): string {
+export function dashboardSVG(sources: DashboardSource[], width = 1920, height = 1080, display: DashboardDisplayModel = { layout: "cards" }): string {
   validateDashboard(sources, width, height);
   const layout = buildDashboardLayout(sources, width, height);
   const overall = overallHealth(sources);
-  let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="#0b1422"/>`;
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="${dashboardLayoutTokens.canvas}"/>`;
   svg += renderDashboardSummary(sources, width, layout.scale, layout.pad, overall, layout.maintenanceEvents.length);
   if (layout.showHistoryLegend) {
     svg += svgHistoryLegend({ x: layout.pad, y: layout.headerHeight - 12 * layout.scale, scale: layout.scale, width: width - 2 * layout.pad });
   }
   if (!sources.length) svg += `<text x="${layout.pad}" y="${layout.headerHeight + 45 * layout.scale}" fill="#c0cede" font-family="Ribbon Sans" font-size="${20 * layout.scale}">No status sources are configured.</text>`;
   svg += renderMaintenanceAgenda(layout);
-  svg += renderDashboardCards(layout);
+  const incidentEvents = dashboardIncidentEvents(sources);
+  const incidentPanelHeight = incidentEvents.length ? (20 + Math.min(2, incidentEvents.length) * 54) * layout.scale : 0;
+  const comparisonTop = layout.cardTop + incidentPanelHeight + (incidentPanelHeight ? layout.gap : 0);
+  const comparison = display.layout === "comparison" && display.comparison
+    ? renderComparisonGrid({ sources, comparison: display.comparison, x: layout.pad, y: comparisonTop,
+      width: width - 2 * layout.pad, height: (layout.agendaHeight ? layout.agendaTop - layout.gap : height - layout.pad) - comparisonTop, scale: layout.scale })
+    : undefined;
+  if (comparison) {
+    svg += renderIncidentPanel(incidentEvents, layout.pad, layout.cardTop, width - 2 * layout.pad, layout.scale);
+    svg += comparison;
+  }
+  else svg += renderDashboardCards(layout);
   return svg + "</svg>";
 }
 
-export async function renderDashboardPNG(sources: DashboardSource[], width = 1920, height = 1080): Promise<Uint8Array> {
-  const svg = dashboardSVG(sources, width, height);
+export async function renderDashboardPNG(sources: DashboardSource[], width = 1920, height = 1080, display: DashboardDisplayModel = { layout: "cards" }): Promise<Uint8Array> {
+  const svg = dashboardSVG(sources, width, height, display);
   const isNode = typeof navigator !== "undefined" && /Node\.js/i.test(navigator.userAgent);
   let font: Uint8Array;
   if (isNode) {

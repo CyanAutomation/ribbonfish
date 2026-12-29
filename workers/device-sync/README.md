@@ -324,8 +324,8 @@ digest with 200.
 | `POST /admin/api/enrollment-requests/{request_id}/reject` | Reject the exact pending request; body `{}` |
 | `POST /admin/api/enrollment-codes` | Create a legacy one-time code with `{"expires_in_minutes":30}`; returned once |
 | `GET /admin/api/api-dashboards` | List at most 100 API-rendered dashboards and bounded recent metrics |
-| `POST /admin/api/api-dashboards` | Create an API-rendered dashboard from a name, source configuration, viewport, and optional 60/300-second interval |
-| `PATCH /admin/api/api-dashboards/{dashboard_id}` | Update dashboard name, enabled state, interval, viewport, or sources |
+| `POST /admin/api/api-dashboards` | Create an API-rendered dashboard from a name, source configuration, viewport, optional layout/comparison mapping, and 60/300-second interval |
+| `PATCH /admin/api/api-dashboards/{dashboard_id}` | Update dashboard name, enabled state, interval, viewport, sources, layout, or comparison mapping |
 | `POST /admin/api/capture-sites` | Register or restore a URL/viewport target; a new target starts at 24 hours pending schedule review |
 | `GET /admin/api/captures/{capture_id}/duration-samples` | Bounded per-attempt Browser Run duration samples and source-separated summary; read-only |
 | `POST /admin/api/captures/{capture_id}/quality-review` | Upsert a retained screenshot quality label, optionally with a reason for `incomplete` |

@@ -263,7 +263,8 @@ function testEnvironment({ enabled = true, accessRequired = false, allowedEmails
         reads.push(key);
         const bytes = objects.get(key);
         if (!bytes) return null;
-        return { size: bytes.byteLength, httpEtag: `"${key}"`, body: new Response(bytes).body };
+        return { size: bytes.byteLength, httpEtag: `"${key}"`, body: new Response(bytes).body,
+          async arrayBuffer() { return new Uint8Array(bytes).buffer; } };
       },
       async head(key) {
         metadataReads.push(key);
@@ -287,6 +288,63 @@ function request(path, { method = "GET", body, headers = {} } = {}) {
     body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
   });
 }
+
+test("API dashboard create accepts a validated comparison layout through the existing admin route", async () => {
+  const env = testEnvironment();
+  env.objects.set("admin/capture-pending.png", new Uint8Array(await readFile(new URL("../public/admin/capture-pending.png", import.meta.url))));
+  const response = await handleAdminRequest(request("/admin/api/api-dashboards", {
+    method: "POST",
+    body: {
+      name: "Synthetic regional status",
+      width: 1920,
+      height: 1080,
+      layout: "comparison",
+      sources: [
+        { id: "west", provider: "atlassian-statuspage", display_name: "West", enabled: true, hostname: "west.example.org" },
+        { id: "north", provider: "uptime-kuma", display_name: "North", enabled: true, hostname: "north.example.org", slug: "public" },
+      ],
+      comparison: { groups: [{ id: "platform", name: "Platform", rows: [
+        { id: "api", label: "API", component_ids: { west: "component-api-west", north: "component-api-north" } },
+      ] }] },
+    },
+  }), env);
+
+  assert.equal(response.status, 201, await response.clone().text());
+  assert.equal((await response.json()).layout, "comparison");
+  assert.equal(env.DB.auditEvents.at(-1)?.event_type, "api_dashboard.created");
+});
+
+test("API dashboard patch adds comparison mapping to legacy stored configuration", async () => {
+  const env = testEnvironment();
+  env.DB.captureTarget = {
+    capture_id: captureID,
+    capture_type: "api-dashboard",
+    api_sources_json: JSON.stringify({ sources: [
+      { id: "west", provider: "atlassian-statuspage", display_name: "West", enabled: true, hostname: "west.example.org" },
+      { id: "north", provider: "uptime-kuma", display_name: "North", enabled: true, hostname: "north.example.org", slug: "public" },
+    ], width: 1920, height: 1080 }),
+    viewport_width: 1920,
+    viewport_height: 1080,
+  };
+  let capturedConfig: unknown;
+  let audited = false;
+  env.DB.batch = async (statements) => {
+    capturedConfig = statements.find((statement) => statement.sql.startsWith("UPDATE capture_targets SET api_sources_json = ?"))?.values[0];
+    audited = statements.some((statement) => statement.sql.startsWith("INSERT INTO audit_events"));
+    return statements.map(() => ({ meta: { changes: 1 } }));
+  };
+  const response = await handleAdminRequest(request(`/admin/api/api-dashboards/${captureID}`, {
+    method: "PATCH",
+    body: { layout: "comparison", comparison: { groups: [{ id: "platform", name: "Platform", rows: [
+      { id: "api", label: "API", component_ids: { west: "west-api", north: "north-api" } },
+    ] }] } },
+  }), env);
+
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal(JSON.parse(capturedConfig as string).layout, "comparison");
+  assert.deepEqual(JSON.parse(capturedConfig as string).comparison.groups[0].rows[0].component_ids, { west: "west-api", north: "north-api" });
+  assert.equal(audited, true);
+});
 
 test("management routes fail closed when the environment flag is disabled", async () => {
   const env = testEnvironment({ enabled: false });

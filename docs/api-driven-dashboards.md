@@ -70,6 +70,65 @@ and added to any playlist using the existing playlist editor. Playlist
 assignment starts normal scheduled captures on the management Worker’s one
 minute Cron.
 
+### Display layouts
+
+API dashboards default to **Source cards**, preserving the existing layout for
+stored dashboards and unrelated source sets. Choose **Service comparison grid**
+when two or more sources describe explicitly matched services across regions or
+providers. The grid uses configured group and row order, then configured source
+order for columns. It never matches by display name. Each row maps an explicit
+provider component ID to each source ID; omitting a source mapping displays
+`Not mapped`, and a mapped ID absent from a successful response displays
+`Missing service`. A non-fresh source displays `Unconfirmed` or `Feed
+unavailable` for every mapped cell, so cached health is not shown as current.
+Provider services that are not mapped appear in a source-specific `Other
+services` group. Provider groups are retained where available; extra service
+rows are ordered by name and then provider ID. The full source cards render
+when a comparison cannot fit the viewport or has fewer than two
+active sources, keeping heterogeneous sets readable. At the minimum 640 by 360
+viewport, a dense grid falls back to cards to preserve the minimum cell height.
+The admin source-health section exposes provider component IDs in a collapsed
+list for mapping edits.
+
+Comparison layout is configured through the existing authenticated
+`POST /admin/api/api-dashboards` and `PATCH /admin/api/api-dashboards/{dashboard_id}`
+routes. No new authorization boundary or database migration is required. An
+example create request is:
+
+```json
+{
+  "name": "Synthetic operations status",
+  "capture_interval_seconds": 300,
+  "width": 1920,
+  "height": 1080,
+  "layout": "comparison",
+  "sources": [
+    { "id": "west", "provider": "atlassian-statuspage", "display_name": "West", "enabled": true, "hostname": "west.example.org" },
+    { "id": "north", "provider": "uptime-kuma", "display_name": "North", "enabled": true, "hostname": "north.example.org", "slug": "public" }
+  ],
+  "comparison": {
+    "groups": [{
+      "id": "customer-facing",
+      "name": "Customer-facing services",
+      "rows": [{
+        "id": "search",
+        "label": "Search",
+        "component_ids": { "west": "cmp_a17", "north": "42" }
+      }]
+    }]
+  }
+}
+```
+
+Component IDs are exact provider IDs from the source data, not service names.
+Use a unique row for each service identity; two identically named but distinct
+components remain distinct unless an administrator deliberately maps both to
+one row. IDs, labels, groups and mapping references are validated by the Worker
+on create and update. The admin editor exposes the same JSON configuration and
+saves it through the same PATCH route. To return to cards, PATCH
+`{"layout":"cards","comparison":null}`. Existing stored configurations
+without a `layout` field are interpreted as cards, so no migration is needed.
+
 ## Providers and status rules
 
 Uptime Kuma reads the public status page configuration and heartbeat JSON. It
@@ -150,6 +209,15 @@ above the existing 32 MiB asset limit, more than 30 sources, or more than 2,000
 components. Long names are shortened to fit each service row. Output has no
 cosmetic current-time stamp, so an unchanged status image is byte stable.
 
+The header uses a large operational summary, e.g. `All systems operational ·
+12/12`, and promotes the most recent successful source update. Cards use matte
+neutral surfaces and stronger text contrast for large displays. Stale and
+unavailable inputs have explicit text labels and never contribute to a healthy
+headline. Active incidents and maintenance get prominent event treatment, with
+severity ordering before normal source order. The headline keeps every source
+count available, while cards and the grid preserve individual-service
+visibility and source freshness.
+
 Source cards share the available vertical space and center an incomplete final
 row. The header separates confirmed service health from monitoring freshness:
 unconfirmed readings are counted as stale data, stale feeds and unavailable
@@ -191,26 +259,38 @@ reserves space while maintenance is present, so source cards reclaim the full
 height when there is none. Event clocks remain in UTC. Major incidents use a
 stronger severity color, while event labels preserve meaning without color.
 
-`npm test` runs a `wrangler dev --local` integration test against Wrangler’s
-Cloudflare Workers runtime. It initializes the bundled Wasm module and font,
-renders thirteen synthetic 1920 by 1080 scenarios, validates their PNG headers, and
-writes them to [`examples/api-dashboard/visual-samples/`](../examples/api-dashboard/visual-samples/).
-The realistic seven-source image is also written to
-[`examples/api-dashboard/status-dashboard.png`](../examples/api-dashboard/status-dashboard.png).
-Scenarios cover operational, degraded, down, incident, maintenance, partial and
-total source failure, a large monitor group, long names, two-source office
-displays with and without maintenance, and the seven-source layout. They contain generic synthetic data, not
-captured customer data. The
-test also covers deterministic PNG bytes in Node; the Workers runtime test is
-the compatibility proof. PNGs are checked at native resolution and the main
-sample is inspected at reduced display size as well.
+`npm run render:api-dashboard-samples` writes 26 deterministic synthetic PNGs
+to [`examples/api-dashboard/visual-samples/`](../examples/api-dashboard/visual-samples/)
+and updates [`examples/api-dashboard/status-dashboard.png`](../examples/api-dashboard/status-dashboard.png).
+They cover operational, degraded, down, incident, maintenance, stale, failed,
+missing and unmapped services, long labels, provider-order changes, and both
+layout types. Comparison fixtures include 1920 by 1080, 1280 by 720, 1600 by
+1200, 640 by 480, 640 by 360, and 3840 by 2160. All example service names and
+hostnames are synthetic.
+
+`npm test` also runs a `wrangler dev --local` integration test against
+Wrangler’s Cloudflare Workers runtime. It initializes the bundled Wasm module
+and font, rasterizes both existing card states and the comparison layout at the
+six supported viewport examples above, and validates PNG format and dimensions.
+This verifies the real Worker renderer rather than a mocked SVG component. The
+Node tests also check deterministic output and SVG escaping. Synthetic visual
+evidence includes the baseline office cards in
+[`office-statuspage-before.png`](../examples/api-dashboard/visual-samples/office-statuspage-before.png),
+the 1080p comparison in
+[`comparison-healthy-1920x1080.png`](../examples/api-dashboard/visual-samples/comparison-healthy-1920x1080.png),
+and the 720p incident and maintenance state in
+[`comparison-incidents-1280x720.png`](../examples/api-dashboard/visual-samples/comparison-incidents-1280x720.png).
+Physical monitor scaling, glare, and viewing-distance checks still need to be
+completed on the intended office display; Cloud preview images do not validate
+those conditions.
 
 Before these changes, the local baseline for one fixture was about 246 ms for
 Node rendering and 1.8 seconds for Wrangler Worker startup plus rendering. These
 are local wall-clock timings and include Wasm initialization; they are not
-Cloudflare CPU time or production resource measurements. The new runtime test
-renders eleven samples in one Worker process to verify compatibility across the
-scenarios. It does not claim a production CPU or peak-memory improvement.
+Cloudflare CPU time or production resource measurements. The runtime test
+renders eight Worker responses in one process to verify compatibility across
+the card and comparison scenarios. It does not claim a production CPU or
+peak-memory improvement.
 No production deployment was performed.
 
 ## Scheduling, traffic, and Browser Run cost

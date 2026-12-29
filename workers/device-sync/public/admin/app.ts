@@ -1214,10 +1214,13 @@ apiDashboardCreateForm.addEventListener("submit", async (event) => {
   const finishBusy = beginButtonBusy(submit, "Creating dashboard…", feedback);
   try {
     if (!apiDashboardCreateEditor.validate()) throw new Error("Fix the highlighted source fields before creating the dashboard.");
+    const comparisonJSON = requiredFormControl<HTMLTextAreaElement>(form, "comparison-json").value.trim();
     const config = parseApiDashboardConfig({
       sources: apiDashboardCreateEditor.getSources(),
       width: Number(requiredFormControl<HTMLInputElement>(form, "width").value),
       height: Number(requiredFormControl<HTMLInputElement>(form, "height").value),
+      layout: requiredFormControl<HTMLSelectElement>(form, "layout").value,
+      ...(comparisonJSON ? { comparison: JSON.parse(comparisonJSON) as unknown } : {}),
     });
     await api("/admin/api/api-dashboards", {
       method: "POST", headers: { "Content-Type": "application/json" },

@@ -50,6 +50,25 @@ async function stopWorker(child: ChildProcess) {
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
+async function renderWorkerPNG(input: {
+  child: ChildProcess;
+  payload: unknown;
+  workerURL: () => string | undefined;
+  logs: () => string;
+  width: number;
+  height: number;
+  label: string;
+}): Promise<Buffer> {
+  const response = await postWhenReady(input.child, input.payload, input.workerURL, input.logs);
+  if (response.status !== 200) throw new Error(`Unexpected ${input.label} render response ${response.status}: ${await response.text()}\n${input.logs()}`);
+  assert.equal(response.headers.get("Content-Type"), "image/png");
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(bytes.toString("hex", 0, 8), "89504e470d0a1a0a", `${input.label} response is a PNG image`);
+  assert.equal(bytes.readUInt32BE(16), input.width);
+  assert.equal(bytes.readUInt32BE(20), input.height);
+  return bytes;
+}
+
 test("Worker raster output is valid and changes when service health changes", { timeout: 30_000 }, async (t) => {
   const userConfig = await mkdtemp(join(tmpdir(), "ribbonfish-wrangler-config-"));
   const child = spawn(process.execPath, [wrangler, "dev", "--config", "wrangler.api-render-test.toml", "--local", "--ip", "127.0.0.1", "--port", "0"], {
@@ -79,16 +98,33 @@ test("Worker raster output is valid and changes when service health changes", { 
   }
 
   const outputs: Buffer[] = [];
-  for (const scenario of [realistic, operational]) {
-    const response = await postWhenReady(child, scenario, workerURL, () => logs);
-    if (response.status !== 200) throw new Error(`Unexpected render response ${response.status}: ${await response.text()}\n${logs}`);
-    assert.equal(response.headers.get("Content-Type"), "image/png");
-    const bytes = Buffer.from(await response.arrayBuffer());
-    assert.equal(bytes.toString("hex", 0, 8), "89504e470d0a1a0a", "response is a PNG image");
-    assert.equal(bytes.readUInt32BE(16), scenario.width);
-    assert.equal(bytes.readUInt32BE(20), scenario.height);
-    outputs.push(bytes);
-  }
+  for (const scenario of [realistic, operational]) outputs.push(await renderWorkerPNG({
+    child, payload: scenario, workerURL, logs: () => logs,
+    width: scenario.width, height: scenario.height, label: "dashboard",
+  }));
 
   assert.notDeepEqual(outputs[0], outputs[1], "the Worker image reflects service health instead of returning a fixed or blank image");
+
+  const comparisonSources = operational.sources.slice(0, 2).map((source, index) => ({
+    ...source,
+    id: index === 0 ? "west" : "north",
+    displayName: index === 0 ? "West region" : "North region",
+    components: source.components.filter((component) => !component.isGroup).slice(0, 3),
+  }));
+  const comparison = {
+    groups: [{ id: "office-services", name: "Office services", rows: [
+      { id: "api", label: "Public API", component_ids: { west: comparisonSources[0].components[0].id, north: comparisonSources[1].components[0].id } },
+      { id: "search", label: "Search", component_ids: { west: comparisonSources[0].components[1].id, north: comparisonSources[1].components[1].id } },
+      { id: "notifications", label: "Notifications", component_ids: { west: comparisonSources[0].components[2].id, north: comparisonSources[1].components[2].id } },
+    ] }],
+  };
+  const comparisonOutputs: Buffer[] = [];
+  for (const [width, height] of [[1920, 1080], [1280, 720], [1600, 1200], [640, 480], [640, 360], [3840, 2160]]) {
+    comparisonOutputs.push(await renderWorkerPNG({
+      child, payload: { sources: comparisonSources, width, height, display: { layout: "comparison", comparison } },
+      workerURL, logs: () => logs, width, height, label: "comparison",
+    }));
+  }
+  assert.notDeepEqual(comparisonOutputs[0], outputs[1], "comparison layout is rasterized in the Worker renderer");
+  assert.notDeepEqual(comparisonOutputs[1], outputs[1], "comparison layout stays visible at 1280×720");
 });
