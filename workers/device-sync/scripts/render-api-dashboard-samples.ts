@@ -121,6 +121,23 @@ function comparisonScenarios(office: VisualDashboard): VisualScenario[] {
   return scenarios;
 }
 
+function providerLayoutScenarios(): VisualScenario[] {
+  const office = officeCards({ width: 1920, height: 1080, display: { layout: "cards" }, sources: [] });
+  const scenarios: VisualScenario[] = [];
+  for (const [width, height] of [[1920, 1080], [1280, 720]]) {
+    for (const source of office.sources) {
+      const provider = source.provider === "atlassian-statuspage" ? "statuspage" : "uptime-kuma";
+      scenarios.push({ name: `office-${provider}-cards-${width}x${height}`, value: {
+        width, height, display: { layout: "cards" }, sources: [structuredClone(source)],
+      } });
+    }
+    scenarios.push({ name: `office-statuspage-kuma-comparison-${width}x${height}`, value: comparisonDashboard({
+      ...office, width, height,
+    }) });
+  }
+  return scenarios;
+}
+
 function cardScenarios(healthy: VisualDashboard, base: VisualDashboard): VisualScenario[] {
   const clone = () => structuredClone(healthy);
   const scenarios: VisualScenario[] = [{ name: "all-services-operational", value: clone() }];
@@ -187,6 +204,7 @@ function visualScenarios(input: { width: number; height: number; sources: any[] 
     { name: "office-statuspage-display", value: officeWithMaintenance },
     { name: "office-statuspage-no-maintenance", value: officeWithoutMaintenance },
     ...comparisonScenarios(comparison),
+    ...providerLayoutScenarios(),
   ];
 }
 

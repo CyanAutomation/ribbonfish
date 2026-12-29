@@ -145,7 +145,8 @@ export function renderComparisonGrid(input: {
       result += `<text x="${x + padX}" y="${rowTop + rowHeight * 0.68}" fill="${foreground}" font-size="${cellSize}">${svgText(truncateAtWidth(row.label, labelWidth - padX * 2, cellSize))}</text>`;
       sources.forEach((source, sourceIndex) => {
         const columnX = x + labelWidth + sourceIndex * sourceWidth;
-        const state = cellState(source, row.component_ids[source.id]);
+        const componentID = Object.hasOwn(row.component_ids, source.id) ? row.component_ids[source.id] : undefined;
+        const state = cellState(source, componentID);
         const iconX = columnX + padX + 5 * scale;
         const iconY = rowTop + rowHeight * 0.5;
         const circleSize = Math.max(4, 5 * scale);

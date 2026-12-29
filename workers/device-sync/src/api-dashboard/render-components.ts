@@ -1,11 +1,11 @@
 /** Small, shared SVG components used by the captured API status dashboard. */
 export const dashboardLayoutTokens = {
-  canvas: "#10161b",
-  panel: "#17212a",
-  raised: "#202a33",
-  rowAlternate: "#1a242d",
-  group: "#222d36",
-  border: "#62717c",
+  canvas: "#0b1422",
+  panel: "#142238",
+  raised: "#202d40",
+  rowAlternate: "#1a2d48",
+  group: "#172a45",
+  border: "#627d9e",
   text: "#f4f7fa",
   muted: "#b8c3cc",
   subtle: "#95a1aa",
@@ -68,7 +68,12 @@ export function svgPanel(x: number, y: number, width: number, height: number, sc
 }
 
 export function svgStatusBadge(x: number, y: number, width: number, height: number, scale: number, label: string, color: string): string {
-  return `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="${dashboardLayoutTokens.panel}" stroke="${svgText(color)}" stroke-width="${2 * scale}"/>${svgStatusDot(x + 34 * scale, y + height / 2, 9 * scale, color)}<text x="${x + 56 * scale}" y="${height / 2 + y + 7 * scale}" fill="${svgText(color)}" font-family="Ribbon Sans" font-size="${20 * scale}" font-weight="700">${svgText(label)}</text>`;
+  const fontSize = Math.max(12, 20 * scale);
+  const textX = x + 56 * scale;
+  const maxCharacters = Math.max(6, Math.floor((width - 72 * scale) / (fontSize * 0.58)));
+  const shownLabel = truncateText(label, maxCharacters);
+  const baseline = y + height / 2 + fontSize * 0.35;
+  return `<g role="status" aria-label="${svgText(label)}" data-health-badge="true"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="${dashboardLayoutTokens.panel}" stroke="${svgText(color)}" stroke-width="${2 * scale}"/>${svgStatusDot(x + 34 * scale, y + height / 2, 9 * scale, color)}<text x="${textX}" y="${baseline}" fill="${svgText(color)}" font-family="Ribbon Sans" font-size="${fontSize}" font-weight="700">${svgText(shownLabel)}</text></g>`;
 }
 
 /** Compact, reusable feed-health label kept visually distinct from service status. */

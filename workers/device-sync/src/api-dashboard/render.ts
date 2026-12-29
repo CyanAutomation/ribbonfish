@@ -1,6 +1,6 @@
 import { Resvg, initWasm } from "@resvg/resvg-wasm";
 import { healthLabel, overallHealth, type DashboardDisplayModel, type DashboardSource, type Health } from "./model.ts";
-import { dashboardLayoutTokens, maintenanceAgendaMetrics, svgEventPanel, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgStatusDot, svgText, type SvgDashboardEvent, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
+import { dashboardLayoutTokens, maintenanceAgendaMetrics, svgEventPanel, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgStatusBadge, svgStatusDot, svgText, type SvgDashboardEvent, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
 import { renderCard, sourceHasHistoryStrip } from "./render-card.ts";
 import { dashboardColors, healthOrder, sourceHealth } from "./render-health.ts";
 import { renderComparisonGrid } from "./render-comparison.ts";
@@ -212,13 +212,29 @@ function summarizeSources(sources: DashboardSource[]): DashboardCounts {
 }
 
 function dashboardHeadline(overall: Health, counts: DashboardCounts, unavailable: boolean): string {
-  if (overall === "operational" && counts.totalServices) return `All systems operational · ${counts.totalServices}/${counts.totalServices}`;
+  if (overall === "operational" && counts.totalServices) return "All systems operational";
   if (unavailable) return "Monitoring data unavailable";
   if (overall === "stale") return "Monitoring data delayed";
   if (overall === "down") return `Service health: Down · ${counts.downServices} down`;
   if (overall === "unknown") return counts.totalServices ? "Service health: Unknown" : "No monitored services";
   const labels: Record<Health, string> = { operational: "Operational", degraded: "Degraded", down: "Down", maintenance: "Maintenance", pending: "Pending", unknown: "Unknown", stale: "Delayed" };
   return `Service health: ${labels[overall]}`;
+}
+
+function dashboardHealthBadge(overall: Health, counts: DashboardCounts): { label: string; color: string } {
+  const operationalServices = countServices(counts.activeSources, "operational");
+  const tally = `${operationalServices}/${counts.totalServices}`;
+  const candidates = [
+    { active: counts.unavailableSources > 0, value: { label: counts.totalServices ? `Feed unavailable · ${tally} confirmed` : "Feed unavailable · 0 confirmed", color: dashboardColors.stale } },
+    { active: counts.staleSources > 0 || counts.staleServices > 0, value: { label: `Stale · ${tally} confirmed`, color: dashboardColors.stale } },
+    { active: counts.disabledSources > 0, value: { label: `Disabled · ${tally} confirmed`, color: dashboardColors.unknown } },
+    { active: !counts.totalServices || overall === "unknown", value: { label: `Unknown · ${tally} confirmed`, color: dashboardColors.unknown } },
+    { active: overall === "operational" && operationalServices === counts.totalServices, value: { label: `${counts.totalServices}/${counts.totalServices} Operational`, color: dashboardColors.operational } },
+  ];
+  const selected = candidates.find((candidate) => candidate.active);
+  if (selected) return selected.value;
+  const labels: Record<Health, string> = { operational: "Operational", degraded: "Degraded", down: "Down", maintenance: "Maintenance", pending: "Pending", unknown: "Unknown", stale: "Stale" };
+  return { label: `${labels[overall]} · ${tally} operational`, color: dashboardColors[overall] };
 }
 
 function dashboardSourceSummary(sourceCount: number, counts: DashboardCounts): string {
@@ -240,8 +256,11 @@ function renderDashboardSummary(sources: DashboardSource[], width: number, scale
   const { activeSources } = counts;
   const incidentCount = activeSources.reduce((sum, source) => sum + activeIncidents(source).length, 0);
   const headline = dashboardHeadline(overall, counts, activeSources.some((source) => source.freshness === "unavailable"));
-  const titleSize = Math.max(26, 44 * scale);
+  const titleSize = Math.max(22, 44 * scale);
+  const badge = dashboardHealthBadge(overall, counts);
+  const badgeWidth = Math.min(420 * scale, width - 2 * pad);
   let svg = `<text x="${pad}" y="${31 * scale}" fill="#c0cede" font-family="Ribbon Sans" font-size="${Math.max(13, 16 * scale)}" font-weight="700">OPERATIONS STATUS</text>`;
+  svg += svgStatusBadge(width - pad - badgeWidth, 8 * scale, badgeWidth, 60 * scale, scale, badge.label, badge.color);
   svg += svgStatusDot(pad + 8 * scale, 65 * scale, 8 * scale, dashboardColors[overall]);
   svg += `<text x="${pad + 28 * scale}" y="${80 * scale}" fill="${dashboardColors[overall]}" font-family="Ribbon Sans" font-size="${titleSize}" font-weight="700">${svgText(headline)}</text>`;
   svg += `<text x="${pad}" y="${112 * scale}" fill="#d2dae1" font-family="Ribbon Sans" font-size="${Math.max(16, 19 * scale)}">${svgText(dashboardSourceSummary(sources.length, counts))}</text>`;

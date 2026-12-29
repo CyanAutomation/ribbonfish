@@ -123,9 +123,11 @@ example create request is:
 Component IDs are exact provider IDs from the source data, not service names.
 Use a unique row for each service identity; two identically named but distinct
 components remain distinct unless an administrator deliberately maps both to
-one row. IDs, labels, groups and mapping references are validated by the Worker
-on create and update. The admin editor exposes the same JSON configuration and
-saves it through the same PATCH route. To return to cards, PATCH
+one row. Every row must explicitly map at least one source, while mappings may
+be partial; omitted source cells are shown as **Not mapped**. IDs, labels,
+groups and mapping references are validated by the Worker on create and update.
+The admin editor exposes the same JSON configuration and saves it through the
+same PATCH route. To return to cards, PATCH
 `{"layout":"cards","comparison":null}`. Existing stored configurations
 without a `layout` field are interpreted as cards, so no migration is needed.
 
@@ -259,7 +261,7 @@ reserves space while maintenance is present, so source cards reclaim the full
 height when there is none. Event clocks remain in UTC. Major incidents use a
 stronger severity color, while event labels preserve meaning without color.
 
-`npm run render:api-dashboard-samples` writes 26 deterministic synthetic PNGs
+`npm run render:api-dashboard-samples` writes 32 deterministic synthetic PNGs
 to [`examples/api-dashboard/visual-samples/`](../examples/api-dashboard/visual-samples/)
 and updates [`examples/api-dashboard/status-dashboard.png`](../examples/api-dashboard/status-dashboard.png).
 They cover operational, degraded, down, incident, maintenance, stale, failed,
@@ -274,11 +276,19 @@ and font, rasterizes both existing card states and the comparison layout at the
 six supported viewport examples above, and validates PNG format and dimensions.
 This verifies the real Worker renderer rather than a mocked SVG component. The
 Node tests also check deterministic output and SVG escaping. Synthetic visual
-evidence includes the baseline office cards in
+evidence includes a 72-service large monitor group with the overall badge in
+[`large-monitor-group.png`](../examples/api-dashboard/visual-samples/large-monitor-group.png),
+the earlier blue office baseline in
 [`office-statuspage-before.png`](../examples/api-dashboard/visual-samples/office-statuspage-before.png),
-the 1080p comparison in
-[`comparison-healthy-1920x1080.png`](../examples/api-dashboard/visual-samples/comparison-healthy-1920x1080.png),
-and the 720p incident and maintenance state in
+and the restored blue card and comparison renders below.
+
+| Synthetic layout | 1920 × 1080 | 1280 × 720 |
+| --- | --- | --- |
+| Statuspage cards | [`office-statuspage-cards-1920x1080.png`](../examples/api-dashboard/visual-samples/office-statuspage-cards-1920x1080.png) | [`office-statuspage-cards-1280x720.png`](../examples/api-dashboard/visual-samples/office-statuspage-cards-1280x720.png) |
+| Uptime Kuma cards | [`office-uptime-kuma-cards-1920x1080.png`](../examples/api-dashboard/visual-samples/office-uptime-kuma-cards-1920x1080.png) | [`office-uptime-kuma-cards-1280x720.png`](../examples/api-dashboard/visual-samples/office-uptime-kuma-cards-1280x720.png) |
+| Statuspage + Uptime Kuma comparison | [`office-statuspage-kuma-comparison-1920x1080.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-1920x1080.png) | [`office-statuspage-kuma-comparison-1280x720.png`](../examples/api-dashboard/visual-samples/office-statuspage-kuma-comparison-1280x720.png) |
+
+The comparison regression set also includes
 [`comparison-incidents-1280x720.png`](../examples/api-dashboard/visual-samples/comparison-incidents-1280x720.png).
 Physical monitor scaling, glare, and viewing-distance checks still need to be
 completed on the intended office display; Cloud preview images do not validate

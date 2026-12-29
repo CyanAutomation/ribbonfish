@@ -1363,6 +1363,7 @@ components:
         label: { type: string, minLength: 1, maxLength: 100 }
         component_ids:
           type: object
+          minProperties: 1
           description: Exact provider component IDs keyed by configured source ID; omitted mappings are displayed as Not mapped.
           additionalProperties: { type: string, minLength: 1, maxLength: 128 }
     ApiDashboardCreated:

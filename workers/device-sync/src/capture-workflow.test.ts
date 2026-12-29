@@ -954,6 +954,29 @@ function generatedDashboardScenarioData(scenario, now, base) {
   const statuspage = structuredClone(base.statuspage);
   const kumaConfig = structuredClone(base.kumaConfig);
   const kumaHeartbeat = structuredClone(base.kumaHeartbeat);
+  if (scenario.endsWith("-72")) {
+    const degraded = scenario === "mixed-degraded-72";
+    const stale = scenario === "stale-72";
+    const groupID = "synthetic-platform";
+    statuspage.status = { indicator: degraded ? "minor" : "none", description: degraded ? "Minor service degradation" : "All systems operational" };
+    statuspage.components = [
+      { id: groupID, name: "Synthetic platform", status: "operational", group: true },
+      ...Array.from({ length: 36 }, (_, index) => ({
+        id: `component-${index + 1}`, name: `Synthetic service ${index + 1}`,
+        status: degraded && index === 0 ? "partial_outage" : "operational", group_id: groupID,
+      })),
+    ];
+    statuspage.incidents = [];
+    statuspage.scheduled_maintenances = [];
+    const monitorIDs = Array.from({ length: 36 }, (_, index) => 101 + index);
+    kumaConfig.publicGroupList = [{ id: 10, name: "Synthetic platform", weight: 1,
+      monitorList: monitorIDs.map((id, index) => ({ id, name: `Synthetic service ${index + 37}` })) }];
+    kumaConfig.incidents = [];
+    kumaConfig.maintenanceList = [];
+    const beatAt = new Date(now - (stale ? 20 * 60_000 : 30_000)).toISOString();
+    kumaHeartbeat.heartbeatList = Object.fromEntries(monitorIDs.map((id) => [String(id), [{ status: 1, time: beatAt, ping: 42 }]]));
+    return { statuspage, kumaConfig, kumaHeartbeat };
+  }
   if (scenario === "healthy") {
     statuspage.components.forEach((component) => { component.status = "operational"; });
     statuspage.incidents = [];
@@ -980,8 +1003,11 @@ function generatedDashboardScenarioData(scenario, now, base) {
 function generatedDashboardFetcher(scenario, values) {
   return async (input) => {
     const url = new URL(String(input));
-    if (scenario === "stale-failed" && url.hostname === "status.example.org") {
+    if (["stale-failed", "all-unavailable-72"].includes(scenario) && url.hostname === "status.example.org") {
       return new Response("Synthetic status feed unavailable", { status: 503 });
+    }
+    if (scenario === "all-unavailable-72" && url.hostname === "monitor.example.org") {
+      return new Response("Synthetic monitoring feed unavailable", { status: 503 });
     }
     const value = url.hostname === "status.example.org" ? values.statuspage
       : url.pathname.includes("/heartbeat/") ? values.kumaHeartbeat : values.kumaConfig;
@@ -989,8 +1015,22 @@ function generatedDashboardFetcher(scenario, values) {
   };
 }
 
+function assertGeneratedSummaryBadge(scenario, svg) {
+  const expectedBadges = {
+    "healthy-72": { label: "72/72 Operational" },
+    "mixed-degraded-72": { label: "Degraded · 71/72 operational" },
+    "stale-72": { label: "Stale · 36/72 confirmed" },
+    "all-unavailable-72": { label: "Feed unavailable · 0 confirmed", forbiddenLabel: "72/72 Operational" },
+  };
+  const expected = expectedBadges[scenario];
+  if (!expected) return;
+  assert.ok(svg.includes(`aria-label="${expected.label}" data-health-badge="true"`), `${scenario} queue state receives its summary badge`);
+  assert.ok(!expected.forbiddenLabel || !svg.includes(`aria-label="${expected.forbiddenLabel}"`), `${scenario} never labels unavailable data operational`);
+}
+
 function assertGeneratedDashboardScenario(scenario, layout, sources, svg) {
-  if (layout === "comparison") assert.match(svg, /data-layout="comparison"/);
+  assertGeneratedSummaryBadge(scenario, svg);
+  if (layout === "comparison" && !scenario.endsWith("-72")) assert.match(svg, /data-layout="comparison"/);
   if (scenario === "incident-maintenance") {
     assert.match(svg, /Elevated error rate/);
     assert.match(svg, /Degraded/);
@@ -1003,6 +1043,9 @@ function assertGeneratedDashboardScenario(scenario, layout, sources, svg) {
     assert.ok(sources.some((source) => source.freshness === "stale"));
     assert.ok(sources.some((source) => source.freshness === "unavailable"));
     assert.match(svg, /Unconfirmed|Feed unavailable/);
+  }
+  if (scenario === "all-unavailable-72") {
+    assert.ok(sources.every((source) => source.freshness === "unavailable"));
   }
   if (layout === "comparison" && scenario === "missing-order") {
     assert.match(svg, /Missing service/);
@@ -1026,6 +1069,15 @@ async function captureGeneratedDashboardScenario(input) {
   const sources = JSON.parse(stored.api_status_json);
   const display = layout === "comparison" ? { layout: "comparison", comparison: input.comparison } : { layout: "cards" };
   const svg = dashboardSVG(sources, width, height, display);
+  if (scenario === "all-unavailable-72") {
+    const unavailable = sqlite.prepare("SELECT status, error FROM capture_jobs WHERE job_id = ?").get(job.job_id);
+    assert.equal(unavailable.status, "queued", `${scenario} ${layout} stages the existing retry for unavailable sources`);
+    assert.match(unavailable.error, /All dashboard sources are unavailable/);
+    assert.equal(stored.current_sha256, null, `${scenario} ${layout} does not publish a fabricated health image`);
+    assert.ok(sources.every((source) => source.freshness === "unavailable"));
+    assertGeneratedDashboardScenario(scenario, layout, sources, svg);
+    return;
+  }
   const expectedPNG = await renderDashboardPNG(sources, width, height, display);
   const actualPNG = objects.get(`assets/${stored.current_sha256}`);
   assert.ok(actualPNG, `${scenario} ${layout} ${width}x${height} stores its generated PNG`);
@@ -1059,9 +1111,12 @@ test("generated API dashboards capture both providers in their configured layout
       { id: "unknown", label: "Unknown service", component_ids: { west: "component-3", north: "102" } },
       { id: "missing", label: "Missing service", component_ids: { west: "missing-west", north: "missing-north" } },
     ] }] };
-    for (const scenario of ["healthy", "incident-maintenance", "stale-failed", "missing-order"]) {
+    for (const scenario of ["healthy", "incident-maintenance", "stale-failed", "missing-order", "healthy-72", "mixed-degraded-72", "stale-72", "all-unavailable-72"]) {
+      const scenarioComparison = scenario.endsWith("-72") ? { groups: [{ id: "service-fleet", name: "Synthetic service fleet", rows: Array.from({ length: 36 }, (_, index) => ({
+        id: `service-${index + 1}`, label: `Synthetic service ${index + 1}`, component_ids: { west: `component-${index + 1}`, north: String(101 + index) },
+      })) }] } : comparison;
       for (const layout of ["cards", "comparison"]) for (const [width, height] of [[1920, 1080], [1280, 720]]) {
-        await captureGeneratedDashboardScenario({ sqlite, env, objects, sourceConfig, comparison, base, scenario, layout, width, height });
+        await captureGeneratedDashboardScenario({ sqlite, env, objects, sourceConfig, comparison: scenarioComparison, base, scenario, layout, width, height });
       }
     }
     assert.equal(browserCalls, 0, "generated API dashboards never invoke Browser Run");

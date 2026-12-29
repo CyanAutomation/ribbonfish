@@ -68,6 +68,7 @@ function parseComponentMapping(sourceID: string, value: unknown, rowID: string, 
 function parseComponentMappings(value: unknown, rowID: string, state: ComparisonParseState): Record<string, string> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Comparison row ${rowID} component_ids must map source IDs to component IDs.`);
   const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) throw new Error(`Comparison row ${rowID} component_ids must include at least one source mapping.`);
   return Object.fromEntries(entries.map(([sourceID, componentID]) => [sourceID, parseComponentMapping(sourceID, componentID, rowID, state)]));
 }
 

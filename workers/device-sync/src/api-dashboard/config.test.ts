@@ -21,7 +21,7 @@ test("comparison layout validates and keeps explicit source-to-component identit
       name: "Core services",
       rows: [
         { id: "api", label: "Public API", component_ids: { west: "status-api-7", north: "42" } },
-        { id: "search", label: "Search", component_ids: { west: "status-search", north: "18" } },
+        { id: "search", label: "Search", component_ids: { west: "status-search" } },
       ],
     }],
   };
@@ -30,7 +30,12 @@ test("comparison layout validates and keeps explicit source-to-component identit
   assert.deepEqual(config.comparison, comparison);
 });
 
-test("comparison mappings reject unknown source IDs and duplicate component identity", () => {
+test("comparison mappings reject empty or unknown mappings and duplicate component identity", () => {
+  assert.throws(() => parseApiDashboardConfig({ sources, layout: "comparison", comparison: {
+    groups: [{ id: "core", name: "Core", rows: [
+      { id: "one", label: "One", component_ids: {} },
+    ] }],
+  } }), /at least one source mapping/i);
   const comparison = {
     groups: [{ id: "core", name: "Core", rows: [
       { id: "one", label: "One", component_ids: { west: "same", rogue: "other" } },
