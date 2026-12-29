@@ -658,13 +658,13 @@ function renderCaptureNodeManagement() {
     nodes: captureNodeManagementState.nodes,
     pendingEnrollments: captureNodeManagementState.pendingEnrollments,
     confirmRevoke: async (nodeID) => showConfirmDialog({
-      title: "Revoke capture node?",
+      title: "Revoke Archerfish agent?",
       description: `Revoke ${nodeID}? It will lose the ability to claim or publish captures. Its active lease will be fenced.`,
-      confirmLabel: "Revoke node",
+      confirmLabel: "Revoke agent",
       destructive: true,
     }),
     onChanged: () => { void refreshData(); },
-    onError: (error) => showMessage(error instanceof Error ? error.message : "Capture node action failed.", true, "sites"),
+    onError: (error) => showMessage(error instanceof Error ? error.message : "Archerfish agent action failed.", true, "sites"),
   }));
 }
 

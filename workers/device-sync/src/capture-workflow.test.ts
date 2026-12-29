@@ -2821,7 +2821,7 @@ test("capture site names can be updated, cleared, and appear in the overview", a
   } finally { sqlite.close(); }
 });
 
-test("selected capture nodes receive durable fenced work and publish through the shared asset path", async () => {
+test("multiple approved Archerfish agents coexist but only the explicitly assigned agent can claim and publish", async () => {
   const sqlite = await freshDatabase();
   try {
     let browserCalls = 0;
@@ -2833,6 +2833,12 @@ test("selected capture nodes receive durable fenced work and publish through the
       "INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at, approved_by, last_heartbeat_at, available) " +
       "VALUES (?, ?, ?, 'approved', '1.2.3', ?, ?, 'operator@example.test', ?, 1)",
     ).run(nodeID, "test-public-key", "test-fingerprint", Date.now(), Date.now(), Date.now());
+    const otherNodeID = "capture-node-other-approved";
+    sqlite.prepare(
+      "INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at, approved_by, last_heartbeat_at, available) " +
+      "VALUES (?, ?, ?, 'approved', '1.2.3', ?, ?, 'operator@example.test', ?, 1)",
+    ).run(otherNodeID, "other-public-key", "other-fingerprint", Date.now(), Date.now(), Date.now());
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_nodes WHERE status = 'approved'").get().count, 2);
     const created = await createCapturePlaylist(env, "https://example.com/local-status");
     const captureID = created.body.captures[0].capture_id;
     const jobID = messages.shift().job_id;
@@ -2853,6 +2859,11 @@ test("selected capture nodes receive durable fenced work and publish through the
     const slot = { ...sqlite.prepare("SELECT owner_type, owner_id, generation FROM capture_execution_slot WHERE singleton = 1").get() };
     assert.deepEqual(slot, { owner_type: "capture_node", owner_id: jobID, generation: job.execution_generation });
     assert.equal(sqlite.prepare("SELECT status FROM capture_node_job_leases WHERE job_id = ?").get(jobID).status, "leased");
+
+    assert.equal(await store.claimNextJob(otherNodeID, Date.now()), null, "a different approved agent cannot claim the explicitly assigned job");
+    const foreignDigest = createHash("sha256").update(screenshot).digest("hex");
+    assert.equal(await store.complete(jobID, otherNodeID, job.execution_generation, screenshot, foreignDigest, 1234, Date.now()), "stale",
+      "a different approved agent cannot publish the assigned agent's result");
 
     const assignment = await store.claimNextJob(nodeID, Date.now());
     assert.equal(assignment?.job_id, jobID);

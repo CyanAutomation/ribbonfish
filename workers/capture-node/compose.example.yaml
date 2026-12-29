@@ -1,9 +1,9 @@
 services:
-  capture-egress:
+  archerfish-egress:
     build:
       context: ../..
       dockerfile: workers/capture-node/Dockerfile
-    image: ribbonfish-capture-node:local
+    image: cyanautomation/archerfish:local
     command: ["src/egress-proxy-main.ts"]
     environment:
       CAPTURE_EGRESS_PORT: "3128"
@@ -19,11 +19,11 @@ services:
     expose: ["3128"]
     networks: [capture_internal, capture_outbound]
 
-  capture-node:
+  archerfish-agent:
     build:
       context: ../..
       dockerfile: workers/capture-node/Dockerfile
-    image: ribbonfish-capture-node:local
+    image: cyanautomation/archerfish:local
     environment:
       CAPTURE_NODE_ENABLED: ${CAPTURE_NODE_ENABLED:-false}
       CAPTURE_NODE_ID: ${CAPTURE_NODE_ID:?set an approved node id}
@@ -31,7 +31,7 @@ services:
       CAPTURE_NODE_VERSION: ${CAPTURE_NODE_VERSION:-0.1.0}
       CAPTURE_NODE_ALLOWED_HOSTS: ${CAPTURE_NODE_ALLOWED_HOSTS:?set exact controller and page hosts}
       CAPTURE_NODE_PRIVATE_KEY_FILE: /run/secrets/capture-node-ed25519
-      CAPTURE_NODE_EGRESS_PROXY: http://capture-egress:3128
+      CAPTURE_NODE_EGRESS_PROXY: http://archerfish-egress:3128
       CAPTURE_NODE_POLL_INTERVAL_MS: ${CAPTURE_NODE_POLL_INTERVAL_MS:-15000}
     user: "1000:1000"
     init: true
@@ -49,7 +49,7 @@ services:
         uid: "1000"
         gid: "1000"
         mode: 0400
-    depends_on: [capture-egress]
+    depends_on: [archerfish-egress]
     networks: [capture_internal]
 
 networks:

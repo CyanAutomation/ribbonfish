@@ -1,5 +1,5 @@
 {
-  "name": "@ribbonfish/capture-node",
+  "name": "@cyanautomation/archerfish",
   "private": true,
   "type": "module",
   "engines": { "node": "26.x" },

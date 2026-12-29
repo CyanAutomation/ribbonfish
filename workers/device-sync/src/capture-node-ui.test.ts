@@ -49,6 +49,8 @@ test("provider selector calls the documented management API when an approved nod
   assert.ok(control);
   const select = control.querySelector("select");
   assert.ok(select);
+  assert.equal(select.getAttribute("aria-label"), "Screenshot provider");
+  assert.match(select.querySelector("option[value='capture_node:node-office']")?.textContent ?? "", /Archerfish agent/);
   select.value = "capture_node:node-office";
   select.dispatchEvent(new document.defaultView!.Event("change"));
   await new Promise((resolve) => setImmediate(resolve));
@@ -58,8 +60,9 @@ test("provider selector calls the documented management API when an approved nod
 test("management panel has explicit empty state and uses approve, disable, enable, and revoke routes", async () => {
   const { document } = new JSDOM("<!doctype html><body></body>").window;
   const empty = createCaptureNodeManagementPanel({ ownerDocument: document, enabled: true, nodes: [], pendingEnrollments: [] });
-  assert.match(empty.textContent ?? "", /No pending capture-node enrollments/);
-  assert.match(empty.textContent ?? "", /No capture nodes enrolled yet/);
+  assert.match(empty.textContent ?? "", /No pending Archerfish agent enrollments/);
+  assert.match(empty.textContent ?? "", /No Archerfish agents enrolled yet/);
+  assert.equal(empty.getAttribute("aria-label"), "Archerfish agent management");
 
   const calls: string[] = [];
   const panel = createCaptureNodeManagementPanel({
@@ -72,7 +75,7 @@ test("management panel has explicit empty state and uses approve, disable, enabl
   });
   assert.match(panel.textContent ?? "", /succeeded/);
   const buttons = [...panel.querySelectorAll("button")];
-  for (const label of ["Approve", "Disable node", "Enable node", "Revoke node"]) {
+  for (const label of ["Approve", "Disable agent", "Enable agent", "Revoke agent"]) {
     const actions = buttons.filter((item) => item.textContent === label);
     assert.ok(actions.length > 0, `${label} control exists`);
     for (const action of actions) action.click();

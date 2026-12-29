@@ -19,7 +19,7 @@ export function createCaptureProviderControl(options: CaptureProviderControlOpti
   const ownerDocument = options.ownerDocument ?? document;
   const update = options.update ?? api;
   const root = node("div", undefined, "capture-provider-control", ownerDocument);
-  const label = node("label", "Capture provider", undefined, ownerDocument);
+  const label = node("label", "Screenshot provider", undefined, ownerDocument);
   const sortedNodes = [...options.nodes].sort((left, right) => left.node_id.localeCompare(right.node_id));
   const select = createProviderSelect(options, sortedNodes, ownerDocument);
   label.append(select);
@@ -32,12 +32,12 @@ export function createCaptureProviderControl(options: CaptureProviderControlOpti
 
 function createProviderSelect(options: CaptureProviderControlOptions, nodes: readonly CaptureNodeManagementSummary[], ownerDocument: Document) {
   const select = node("select", undefined, "form-control", ownerDocument);
-  select.setAttribute("aria-label", "Capture provider");
+  select.setAttribute("aria-label", "Screenshot provider");
   const cloudflareOption = node("option", "Cloudflare Browser Run", undefined, ownerDocument) as HTMLOptionElement;
   cloudflareOption.value = "cloudflare";
   select.append(cloudflareOption);
   for (const captureNode of nodes) {
-    const option = node("option", `${captureNode.node_id} · ${nodeAvailability(captureNode)}`, undefined, ownerDocument) as HTMLOptionElement;
+    const option = node("option", `Archerfish agent ${captureNode.node_id} · ${nodeAvailability(captureNode)}`, undefined, ownerDocument) as HTMLOptionElement;
     option.value = `capture_node:${captureNode.node_id}`;
     option.disabled = captureNode.status !== "approved" || !captureNode.available;
     select.append(option);
@@ -51,12 +51,12 @@ function createProviderHealth(options: CaptureProviderControlOptions, nodes: rea
   health.setAttribute("role", "status");
   const selectedNode = nodes.find((captureNode) => captureNode.node_id === options.nodeID);
   if (options.provider === "capture_node" && selectedNode && !isHealthyNode(selectedNode)) {
-    health.textContent = `Assigned node ${selectedNode.node_id} is ${nodeAvailability(selectedNode)}. The last good screenshot stays on screen; there is no automatic Cloudflare fallback.`;
+    health.textContent = `Assigned Archerfish agent ${selectedNode.node_id} is ${nodeAvailability(selectedNode)}. The last good screenshot stays on screen; there is no automatic Cloudflare fallback.`;
     health.classList.add("capture-provider-control__warning");
   } else if (options.provider === "capture_node" && selectedNode) {
-    health.textContent = `${selectedNode.node_id} is available. Last capture: ${selectedNode.last_capture_outcome ?? "not yet captured"}.`;
+    health.textContent = `Archerfish agent ${selectedNode.node_id} is available. Last capture: ${selectedNode.last_capture_outcome ?? "not yet captured"}.`;
   } else if (!nodes.some(isHealthyNode)) {
-    health.textContent = "No approved capture node is available. Cloudflare Browser Run remains selected.";
+    health.textContent = "No approved Archerfish agent is available. Cloudflare Browser Run remains selected.";
   } else {
     health.textContent = "Cloudflare Browser Run is the current provider.";
   }
@@ -80,7 +80,7 @@ async function saveProviderSelection(
   const selection = providerSelectionFromValue(select.value);
   if (!isAvailableProviderSelection(selection, options.nodes)) {
     select.value = providerControlValue(options.provider, options.nodeID);
-    health.textContent = "Choose an approved, available capture node.";
+    health.textContent = "Choose an approved, available Archerfish agent.";
     return;
   }
   select.disabled = true;
@@ -114,7 +114,7 @@ function isAvailableProviderSelection(selection: CaptureProviderSelection, nodes
 function providerSavedMessage(selection: CaptureProviderSelection): string {
   return selection.provider === "cloudflare"
     ? "Cloudflare Browser Run selected."
-    : `${selection.node_id} selected. This site will use the approved capture node.`;
+    : `Archerfish agent ${selection.node_id} selected for this site.`;
 }
 
 interface CaptureNodeManagementPanelOptions {
@@ -133,10 +133,10 @@ export function createCaptureNodeManagementPanel(options: CaptureNodeManagementP
   const request = options.request ?? api;
   const panel = node("section", undefined, "capture-node-management", ownerDocument);
   panel.hidden = !options.enabled;
-  panel.setAttribute("aria-label", "Capture node management");
+  panel.setAttribute("aria-label", "Archerfish agent management");
   if (!options.enabled) return panel;
 
-  panel.append(node("h2", "Capture nodes", undefined, ownerDocument));
+  panel.append(node("h2", "Archerfish agents", undefined, ownerDocument));
   panel.append(createPendingEnrollmentSection(options, ownerDocument, request));
   panel.append(createRegisteredNodeSection(options, ownerDocument, request));
   return panel;
@@ -147,7 +147,7 @@ function createPendingEnrollmentSection(options: CaptureNodeManagementPanelOptio
   const section = node("section", undefined, "capture-node-management__pending", ownerDocument);
   section.append(node("h3", "Pending enrollments", undefined, ownerDocument));
   if (!options.pendingEnrollments.length) {
-    section.append(node("p", "No pending capture-node enrollments.", "muted", ownerDocument));
+    section.append(node("p", "No pending Archerfish agent enrollments.", "muted", ownerDocument));
     return section;
   }
   const list = node("ul", undefined, "capture-node-management__list", ownerDocument);
@@ -182,9 +182,9 @@ async function decideEnrollment(enrollment: PendingCaptureNodeEnrollment, decisi
 function createRegisteredNodeSection(options: CaptureNodeManagementPanelOptions, ownerDocument: Document,
   request: NonNullable<CaptureNodeManagementPanelOptions["request"]>) {
   const section = node("section", undefined, "capture-node-management__registered", ownerDocument);
-  section.append(node("h3", "Registered nodes", undefined, ownerDocument));
+  section.append(node("h3", "Registered Archerfish agents", undefined, ownerDocument));
   if (!options.nodes.length) {
-    section.append(node("p", "No capture nodes enrolled yet. Approve a signed node enrollment to make a node available for browser screenshots.",
+    section.append(node("p", "No Archerfish agents enrolled yet. Approve a signed agent enrollment to make an agent available for browser screenshots.",
       "muted", ownerDocument));
     return section;
   }
@@ -210,9 +210,9 @@ function createRegisteredNodeRecord(captureNode: CaptureNodeManagementSummary, o
 function appendNodeActions(item: HTMLElement, captureNode: CaptureNodeManagementSummary, options: CaptureNodeManagementPanelOptions,
   ownerDocument: Document, request: NonNullable<CaptureNodeManagementPanelOptions["request"]>) {
   const action = captureNode.status === "paused" ? "resume" : "pause";
-  const actionButton = button(action === "resume" ? "Enable node" : "Disable node", "secondary", ownerDocument);
+  const actionButton = button(action === "resume" ? "Enable agent" : "Disable agent", "secondary", ownerDocument);
   actionButton.addEventListener("click", () => { void runNodeAction(captureNode.node_id, action, options, request); });
-  const revokeButton = button("Revoke node", "danger", ownerDocument);
+  const revokeButton = button("Revoke agent", "danger", ownerDocument);
   revokeButton.addEventListener("click", () => { void runNodeAction(captureNode.node_id, "revoke", options, request); });
   item.append(actionButton, revokeButton);
 }
