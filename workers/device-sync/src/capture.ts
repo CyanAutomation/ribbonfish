@@ -1,7 +1,11 @@
-import { MAX_ASSET_BYTES, isPNG, storePngAsset } from "./asset-store.ts";
+import { isPNG, storePngAsset } from "./asset-store.ts";
 import { ASSET_WRITE_LEASE_MS } from "./asset-registry.ts";
 import { isSupportedCaptureInterval } from "./intervals.ts";
-import { readBoundedStream } from "./read-bounded-stream.ts";
+import { CloudflareBrowserRunCaptureProvider } from "./cloudflare-browser-run-provider.ts";
+import { CaptureProviderError, type BrowserUsageHeaderStatus, type CaptureProvider } from "./capture-provider.ts";
+
+export type { BrowserUsageHeaderStatus } from "./capture-provider.ts";
+export { parseBrowserUsageHeader } from "./cloudflare-browser-run-provider.ts";
 
 const MAX_CAPTURE_TIMEOUT_MS = 45_000;
 const MAX_CAPTURE_PIXELS = 3840 * 2160;
@@ -18,8 +22,6 @@ interface CaptureErrorOptions {
   browserStarted?: boolean;
   cause?: unknown;
 }
-
-export type BrowserUsageHeaderStatus = "present" | "missing" | "invalid" | "unavailable";
 
 export interface CaptureTarget {
   url: string;
@@ -70,12 +72,27 @@ export function normalizeCaptureURL(value: unknown) {
 export function validateCaptureTargetURL(value: unknown, allowedHosts: unknown) {
   const normalized = normalizeCaptureURL(value);
   const hostname = new URL(normalized).hostname.toLowerCase();
-  const allowlist = new Set(String(allowedHosts ?? "")
-    .split(",").map((host) => host.trim().toLowerCase()).filter(Boolean));
+  const allowlist = new Set(captureAllowedHosts(allowedHosts));
   if (allowlist.size > 0 && !allowlist.has(hostname)) {
     throw new Error("The webpage host is not on the configured capture allowlist.");
   }
   return normalized;
+}
+
+function captureAllowedHosts(value: unknown) {
+  return String(value ?? "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
+}
+
+function isValidCaptureViewport(width: number, height: number) {
+  return [
+    Number.isSafeInteger(width),
+    Number.isSafeInteger(height),
+    width >= 320,
+    width <= 3840,
+    height >= 240,
+    height <= 2160,
+    width * height <= MAX_CAPTURE_PIXELS,
+  ].every(Boolean);
 }
 
 export function validateCaptureSettings(value: { capture_interval_seconds?: unknown; viewport?: { width?: unknown; height?: unknown } | null; wait_for_selector?: unknown } | null | undefined) {
@@ -108,100 +125,94 @@ export function normalizeCaptureSelector(value: unknown) {
   return selector;
 }
 
-export async function captureScreenshot(target: CaptureTarget, env: Pick<ManagementBindings, "CAPTURE_ALLOWED_HOSTS" | "BROWSER" | "ASSETS" | "DB">) {
+export async function captureScreenshot(
+  target: CaptureTarget,
+  env: Pick<ManagementBindings, "CAPTURE_ALLOWED_HOSTS" | "BROWSER" | "ASSETS" | "DB">,
+  provider?: CaptureProvider,
+) {
+  const spec = captureRenderSpec(target, env, provider);
+  const selectedProvider = provider ?? new CloudflareBrowserRunCaptureProvider(env.BROWSER);
+  const rendered = await renderWithProvider(selectedProvider, spec);
+  const completedRequest = completedCaptureRequest(rendered);
+  validateProviderRender(rendered, completedRequest);
+  const capturedAt = Date.now();
+  const asset = await publishCapturePNG(rendered.png, env, completedRequest);
+  return { sha256: asset.sha256, size: asset.size, captured_at: capturedAt, ...completedRequest };
+}
+
+function captureRenderSpec(
+  target: CaptureTarget,
+  env: Pick<ManagementBindings, "CAPTURE_ALLOWED_HOSTS" | "BROWSER">,
+  provider: CaptureProvider | undefined,
+) {
   const url = validateCaptureTargetURL(target.url, env.CAPTURE_ALLOWED_HOSTS);
   const width = target.viewport_width;
   const height = target.viewport_height;
-  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
-      width < 320 || width > 3840 || height < 240 || height > 2160 || width * height > MAX_CAPTURE_PIXELS) {
+  if (!isValidCaptureViewport(width, height)) {
     throw new CaptureError("Stored capture viewport is invalid.");
   }
-  if (!env.BROWSER || typeof env.BROWSER.quickAction !== "function") {
+  if (!provider && typeof env.BROWSER?.quickAction !== "function") {
     throw new CaptureError("Browser Run binding is unavailable.", { retryable: true });
   }
   const waitForSelector = normalizeCaptureSelector(target.wait_for_selector);
+  return {
+    url,
+    allowed_hosts: captureAllowedHosts(env.CAPTURE_ALLOWED_HOSTS),
+    viewport: { width, height },
+    wait_for_selector: waitForSelector,
+    timeout_ms: MAX_CAPTURE_TIMEOUT_MS,
+  } as const;
+}
 
-  let response;
-  const browserRunStartedAt = performance.now();
+async function renderWithProvider(provider: CaptureProvider, spec: ReturnType<typeof captureRenderSpec>) {
   try {
-    response = await env.BROWSER.quickAction("screenshot", {
-      url,
-      viewport: { width, height },
-      screenshotOptions: { type: "png", fullPage: false },
-      gotoOptions: { waitUntil: "domcontentloaded", timeout: MAX_CAPTURE_TIMEOUT_MS },
-      ...(waitForSelector ? { waitForSelector: { selector: waitForSelector } } : {}),
-    });
+    return await provider.render(spec);
   } catch (error) {
-    throw new CaptureError("Browser Run screenshot request failed.", {
-      retryable: true,
-      browserStarted: true,
-      browserRunElapsedMs: elapsedSince(browserRunStartedAt),
+    if (!(error instanceof CaptureProviderError)) throw error;
+    throw new CaptureError(error.message, {
+      retryable: error.retryable,
+      status: error.status,
+      browserMs: error.usage?.milliseconds ?? 0,
+      browserMsHeaderStatus: error.usage?.header_status ?? "unavailable",
+      browserStarted: error.started,
+      browserRunElapsedMs: error.usage?.provider === "cloudflare-browser-run" ? error.elapsed_ms : 0,
       cause: error,
     });
   }
+}
 
-  let browserUsage: { milliseconds: number; status: BrowserUsageHeaderStatus } = { milliseconds: 0, status: "unavailable" };
-  try {
-    if (response?.headers && typeof response.headers.get === "function") {
-      browserUsage = parseBrowserUsageHeader(response.headers.get("X-Browser-Ms-Used"));
-    }
-  } catch {}
-  const completedRequest = {
-    browserMs: browserUsage.milliseconds,
-    browserMsHeaderStatus: browserUsage.status,
+function completedCaptureRequest(rendered: Awaited<ReturnType<CaptureProvider["render"]>>) {
+  return {
+    browserMs: rendered.usage?.milliseconds ?? 0,
+    browserMsHeaderStatus: rendered.usage?.header_status ?? "unavailable",
     browserStarted: true,
-    browserRunElapsedMs: elapsedSince(browserRunStartedAt),
+    browserRunElapsedMs: rendered.usage?.provider === "cloudflare-browser-run" ? rendered.elapsed_ms : 0,
   };
-  if (!response || typeof response.ok !== "boolean" || typeof response.headers?.get !== "function") {
-    throw new CaptureError("Browser Run returned an invalid response.", completedRequest);
-  }
-  if (!response.ok) {
-    throw new CaptureError(`Browser Run screenshot request returned ${response.status}.`, {
-      retryable: response.status === 429 || response.status >= 500,
-      status: response.status,
-      ...completedRequest,
-    });
-  }
-  if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "image/png") {
-    throw new CaptureError("Browser Run did not return a PNG screenshot.", completedRequest);
-  }
+}
 
-  const bytes = await readBoundedBody(response, MAX_ASSET_BYTES, completedRequest);
-  if (!isPNG(bytes)) throw new CaptureError("Browser Run returned an invalid PNG screenshot.", completedRequest);
-  const capturedAt = Date.now();
+function validateProviderRender(
+  rendered: Awaited<ReturnType<CaptureProvider["render"]>>,
+  completedRequest: CaptureErrorOptions,
+) {
+  if (!isPNG(rendered.png)) throw new CaptureError("Capture provider returned an invalid PNG screenshot.", completedRequest);
+  const pngView = new DataView(rendered.png.buffer, rendered.png.byteOffset, rendered.png.byteLength);
+  if (rendered.width !== pngView.getUint32(16) || rendered.height !== pngView.getUint32(20)) {
+    throw new CaptureError("Capture provider returned inconsistent PNG dimensions.", completedRequest);
+  }
+  if (!Number.isSafeInteger(rendered.elapsed_ms) || rendered.elapsed_ms < 0) {
+    throw new CaptureError("Capture provider returned invalid timing evidence.", completedRequest);
+  }
+}
+
+async function publishCapturePNG(png: Uint8Array, env: Pick<ManagementBindings, "ASSETS" | "DB">, completedRequest: CaptureErrorOptions) {
   try {
-    const asset = await storePngAsset(bytes, env.ASSETS, {
+    return await storePngAsset(png, env.ASSETS, {
       db: env.DB,
       stagingMs: ASSET_WRITE_LEASE_MS,
     });
-    return { sha256: asset.sha256, size: asset.size, captured_at: capturedAt, ...completedRequest };
   } catch (error) {
     throw new CaptureError("Screenshot could not be stored as an asset.", {
       retryable: true, ...completedRequest, cause: error,
     });
   }
-}
-
-function elapsedSince(startedAt: number) {
-  return Math.max(0, Math.round(performance.now() - startedAt));
-}
-
-export function parseBrowserUsageHeader(value: string | null) {
-  if (value === null) return { milliseconds: 0, status: "missing" as const };
-  if (!/^\d+$/.test(value)) return { milliseconds: 0, status: "invalid" as const };
-  const milliseconds = Number(value);
-  return Number.isSafeInteger(milliseconds)
-    ? { milliseconds, status: "present" as const }
-    : { milliseconds: 0, status: "invalid" as const };
-}
-
-async function readBoundedBody(response: Response, maxBytes: number, captureInfo: CaptureErrorOptions) {
-  const length = Number(response.headers.get("Content-Length"));
-  if (Number.isFinite(length) && length > maxBytes) {
-    await response.body?.cancel();
-    throw new CaptureError("Screenshot exceeds the configured image size limit.", captureInfo);
-  }
-  if (!response.body) throw new CaptureError("Browser Run returned an empty screenshot.", captureInfo);
-  return readBoundedStream(response.body, maxBytes, () =>
-    new CaptureError("Screenshot exceeds the configured image size limit.", captureInfo));
 }
