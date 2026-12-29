@@ -101,6 +101,60 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/IntervalCatalog' }
+  /admin/api/capture-admission:
+    get:
+      tags: [Management]
+      operationId: getCaptureAdmissionState
+      summary: Read the durable capture admission hold
+      description: Reads the D1-backed maintenance hold. A paused hold blocks new manual, scheduled, and playlist-triggered capture jobs while previously accepted jobs continue to drain. Missing, invalid, and unreadable control state fail closed with distinct safe error codes.
+      responses:
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: Admission control is missing, invalid, or unreadable; new capture requests are blocked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureAdmissionError' }
+        '200':
+          description: Current durable admission state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureAdmissionState' }
+    patch:
+      tags: [Management]
+      operationId: updateCaptureAdmissionState
+      summary: Pause or resume new capture admission
+      description: Requires the same Cloudflare Access identity and email allowlist as other management operations. State changes are durable and audited; repeating the current state is idempotent and creates no audit event. The response state is selected in the same D1 batch as the change. If the batch result is indeterminate, GET the state before considering a retry.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [paused]
+              properties:
+                paused: { type: boolean }
+      responses:
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/AccessRequired' }
+        '403': { $ref: '#/components/responses/AdminNotAllowed' }
+        '405': { $ref: '#/components/responses/MethodNotAllowed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503':
+          description: Admission control is missing, invalid, unreadable, or the D1 batch outcome cannot be confirmed; new capture requests are blocked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureAdmissionError' }
+        '200':
+          description: Current state after the operation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureAdmissionUpdate' }
   /admin/api/capture-decisions:
     get:
       tags: [Management]
@@ -423,7 +477,12 @@ paths:
               schema: { $ref: '#/components/schemas/CaptureSite' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '503': { $ref: '#/components/responses/Unavailable' }
+        '503':
+          description: Capture admission is paused, or durable admission control is unavailable; no new job was accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CaptureAdmissionError' }
+              example: { error: capture_admission_paused, message: capture admission is paused for maintenance }
   /admin/api/captures/{capture_id}/duration-samples:
     parameters:
       - $ref: '#/components/parameters/CaptureID'
@@ -1200,6 +1259,30 @@ components:
         other_account_usage_included: { type: boolean }
         daily_usage: { type: object, additionalProperties: true }
         forecast: { type: object, additionalProperties: true }
+    CaptureAdmissionState:
+      type: object
+      additionalProperties: false
+      required: [paused, changed_at, changed_by]
+      properties:
+        paused: { type: boolean }
+        changed_at: { type: integer, minimum: 0, description: Unix milliseconds; zero for the default migration state. }
+        changed_by: { type: string }
+    CaptureAdmissionError:
+      type: object
+      additionalProperties: false
+      required: [error, message]
+      properties:
+        error: { type: string, enum: [capture_admission_paused, capture_admission_read_failed, capture_admission_control_missing, capture_admission_control_invalid, capture_admission_update_indeterminate] }
+        message: { type: string }
+    CaptureAdmissionUpdate:
+      type: object
+      additionalProperties: false
+      required: [paused, changed_at, changed_by, changed]
+      properties:
+        paused: { type: boolean }
+        changed_at: { type: integer, minimum: 0, description: Unix milliseconds; zero for the default migration state. }
+        changed_by: { type: string }
+        changed: { type: boolean, description: True only when this request changed the durable state and wrote its audit event. }
     IntervalCatalog:
       type: object
       required: [capture, rotation]
