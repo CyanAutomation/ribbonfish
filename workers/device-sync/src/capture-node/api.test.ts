@@ -18,6 +18,7 @@ function keys() {
 function makeJob(): AssignedCaptureJob {
   return {
     protocol_version: "v1", job_id: "job-test-1", capture_id: "capture-test-1", generation: 3, lease_until: NOW + 30_000,
+    provider_scope: "capture-node/capture-test-1/v1",
     render: { url: "https://status.example.test/", allowed_hosts: ["status.example.test"], viewport: { width: 320, height: 240 },
       wait_for_selector: null, timeout_ms: 5000 },
   };
@@ -29,6 +30,7 @@ class MemoryApiStore implements CaptureNodeApiStore {
   job = makeJob();
   completed = false;
   completionCount = 0;
+  completionElapsedMs = 0;
   heartbeatCount = 0;
   enrollment: Record<string, unknown> | null = null;
 
@@ -51,11 +53,12 @@ class MemoryApiStore implements CaptureNodeApiStore {
   async readOwnedJob(jobID: string, nodeID: string, generation: number) {
     return jobID === this.job.job_id && nodeID === NODE_ID && generation === this.job.generation && !this.completed ? this.job : null;
   }
-  async complete(jobID: string, nodeID: string, generation: number) {
+  async complete(jobID: string, nodeID: string, generation: number, _bytes: Uint8Array, _digest: string, elapsedMs: number) {
     if (this.completed) return "stale" as const;
     if (jobID !== this.job.job_id || nodeID !== NODE_ID || generation !== this.job.generation) return "not_owned" as const;
     this.completed = true;
     this.completionCount += 1;
+    this.completionElapsedMs = elapsedMs;
     return "published" as const;
   }
   async fail(jobID: string, nodeID: string, request: { generation: number }) {
@@ -129,17 +132,18 @@ test("complete validates signature, generation, digest, dimensions, and replay b
   const store = new MemoryApiStore(identity.publicKey);
   const api = createCaptureNodeApi({ enabled: true, store, now: () => NOW });
   const wrongSize = makeWrongDimensionPng();
-  const wrong = await api(signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/3`, wrongSize, identity.privateKey,
+  const wrong = await api(signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/3/1200`, wrongSize, identity.privateKey,
     "r4v1m2z9N8l3q7c5B6a0Pw", { "Content-Type": "image/png" }));
   assert.equal(wrong?.status, 400);
 
   const png = makePng();
   const headers = { "Content-Type": "image/png" };
-  const request = () => signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/3`, png, identity.privateKey,
+  const request = () => signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/3/1200`, png, identity.privateKey,
     "9eUqTfb4aH8Rz0VnW6B3GA", headers);
   const response = await api(request());
   assert.equal(response?.status, 200);
   assert.equal(store.completionCount, 1);
+  assert.equal(store.completionElapsedMs, 1200);
   assert.equal((await api(request()))?.status, 401);
   assert.equal(store.completionCount, 1);
 });
@@ -149,11 +153,11 @@ test("oversized bodies and cross-generation completions are rejected before publ
   const store = new MemoryApiStore(identity.publicKey);
   const api = createCaptureNodeApi({ enabled: true, store, now: () => NOW });
   const png = makePng();
-  const oversized = signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/3`, png, identity.privateKey,
+  const oversized = signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/3/1200`, png, identity.privateKey,
     "Y6tV4bW9cQ3aN8mP2rS1dA", { "Content-Type": "image/png", "Content-Length": String(32 * 1024 * 1024 + 1) });
   assert.equal((await api(oversized))?.status, 413);
 
-  const stale = await api(signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/2`, png, identity.privateKey,
+  const stale = await api(signedRequest(`/v1/capture-nodes/jobs/${store.job.job_id}/complete/2/1200`, png, identity.privateKey,
     "G7a1V4c9mP2rS8dN6bQ3xA", { "Content-Type": "image/png" }));
   assert.equal(stale?.status, 409);
   assert.equal(store.completionCount, 0);

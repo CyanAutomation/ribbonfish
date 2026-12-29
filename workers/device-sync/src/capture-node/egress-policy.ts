@@ -76,6 +76,7 @@ export function isPublicCaptureAddress(address: string): boolean {
   if (words.slice(0, 5).every((word) => word === 0) && words[5] === 0xffff) return false;
   const first = words[0];
   if (first < 0x2000 || first >= 0x4000) return false; // Only global unicast 2000::/3.
+  if (first === 0x2002 || first === 0x3fff && words[1] <= 0x0fff) return false;
   if (words[0] === 0x2001 && (words[1] <= 0x03ff || words[1] === 0x0db8)) return false;
   return true;
 }

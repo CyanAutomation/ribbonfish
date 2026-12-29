@@ -98,6 +98,7 @@ interface CaptureNodeManagementPanelOptions {
   request?: (path: string, options: RequestInit) => Promise<unknown>;
   confirmRevoke?: (nodeID: string) => Promise<boolean>;
   onChanged?: () => void;
+  onError?: (error: unknown) => void;
 }
 
 export function createCaptureNodeManagementPanel(options: CaptureNodeManagementPanelOptions): HTMLElement {
@@ -120,10 +121,12 @@ export function createCaptureNodeManagementPanel(options: CaptureNodeManagementP
       item.append(node("strong", enrollment.node_id, undefined, ownerDocument));
       item.append(node("span", ` Fingerprint ${enrollment.fingerprint} · version ${enrollment.software_version}`, "muted", ownerDocument));
       const decide = async (decision: "approve" | "reject") => {
-        await request(`/admin/api/capture-nodes/enrollment-requests/${encodeURIComponent(enrollment.request_id)}/${decision}`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-        });
-        options.onChanged?.();
+        try {
+          await request(`/admin/api/capture-nodes/enrollment-requests/${encodeURIComponent(enrollment.request_id)}/${decision}`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+          });
+          options.onChanged?.();
+        } catch (error) { options.onError?.(error); }
       };
       const approve = button("Approve", "primary", ownerDocument);
       approve.addEventListener("click", () => { void decide("approve"); });
@@ -160,11 +163,13 @@ export function createCaptureNodeManagementPanel(options: CaptureNodeManagementP
         item.append(actionButton, revokeButton);
       }
       async function runNodeAction(action: "pause" | "resume" | "revoke") {
-        if (action === "revoke" && options.confirmRevoke && !await options.confirmRevoke(captureNode.node_id)) return;
-        await request(`/admin/api/capture-nodes/${encodeURIComponent(captureNode.node_id)}/${action}`, {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-        });
-        options.onChanged?.();
+        try {
+          if (action === "revoke" && options.confirmRevoke && !await options.confirmRevoke(captureNode.node_id)) return;
+          await request(`/admin/api/capture-nodes/${encodeURIComponent(captureNode.node_id)}/${action}`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+          });
+          options.onChanged?.();
+        } catch (error) { options.onError?.(error); }
       }
       list.append(item);
     }

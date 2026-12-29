@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { withoutCaptureNodeExecutionTriggers } from "./migration-fixtures.ts";
 
 test("API dashboard migration preserves references and enables 1- and 5-minute schedules", async () => {
-  const latest = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
+  const latest = withoutCaptureNodeExecutionTriggers(await readFile(new URL("../schema.sql", import.meta.url), "utf8"));
   const metricColumns = [
     "api_total_ms INTEGER NOT NULL DEFAULT 0 CHECK (api_total_ms >= 0),",
     "api_request_count INTEGER NOT NULL DEFAULT 0 CHECK (api_request_count >= 0),",

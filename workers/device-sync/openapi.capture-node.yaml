@@ -101,10 +101,11 @@ paths:
         '401': { $ref: '#/components/responses/NodeAuthenticationFailed' }
         '403': { $ref: '#/components/responses/NodeUnavailable' }
         '404': { $ref: '#/components/responses/FeatureDisabled' }
-  /v1/capture-nodes/jobs/{job_id}/complete/{generation}:
+  /v1/capture-nodes/jobs/{job_id}/complete/{generation}/{elapsed_ms}:
     parameters:
       - $ref: '#/components/parameters/JobID'
       - $ref: '#/components/parameters/Generation'
+      - $ref: '#/components/parameters/ElapsedMilliseconds'
       - $ref: '#/components/parameters/NodeID'
       - $ref: '#/components/parameters/Timestamp'
       - $ref: '#/components/parameters/Nonce'
@@ -114,7 +115,7 @@ paths:
       operationId: completeCaptureNodeJob
       summary: Submit bounded PNG bytes for an owned assignment
       description: |
-        The signature covers raw PNG bytes. The Worker checks the body digest,
+        The signature covers raw PNG bytes and the exact path, including bounded provider elapsed time. The Worker checks the body digest,
         PNG signature, exact requested dimensions, node identity, job ownership,
         generation, lease expiry, and revocation before calling the common
         publication boundary. Duplicate, late, and cross-node completions return
@@ -311,6 +312,7 @@ components:
     JobID: { name: job_id, in: path, required: true, schema: { type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' } }
     Generation: { name: generation, in: path, required: true, schema: { type: integer, minimum: 1 } }
     RequestID: { name: request_id, in: path, required: true, schema: { type: string, pattern: '^[a-f0-9]{64}$' } }
+    ElapsedMilliseconds: { name: elapsed_ms, in: path, required: true, schema: { type: integer, minimum: 0, maximum: 120000 } }
     NodePathID: { name: node_id, in: path, required: true, schema: { $ref: '#/components/schemas/NodeID' } }
     CaptureID: { name: capture_id, in: path, required: true, schema: { $ref: '#/components/schemas/NodeID' } }
   schemas:
@@ -362,13 +364,14 @@ components:
     AssignedJob:
       type: object
       additionalProperties: false
-      required: [protocol_version, job_id, capture_id, generation, lease_until, render]
+      required: [protocol_version, job_id, capture_id, generation, lease_until, provider_scope, render]
       properties:
         protocol_version: { const: v1 }
         job_id: { type: string, maxLength: 128 }
         capture_id: { $ref: '#/components/schemas/NodeID' }
         generation: { type: integer, minimum: 1 }
         lease_until: { type: integer }
+        provider_scope: { type: string, minLength: 1, maxLength: 128 }
         render: { $ref: '#/components/schemas/RenderSpec' }
     RenderSpec:
       type: object

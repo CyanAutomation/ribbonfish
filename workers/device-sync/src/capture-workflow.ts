@@ -1,7 +1,8 @@
-import { captureScreenshot, validateCaptureTargetURL, type BrowserUsageHeaderStatus, type CaptureTarget } from "./capture.ts";
+import { captureScreenshot, createCaptureRenderSpec, publishCaptureRenderResult, validateCaptureTargetURL, type BrowserUsageHeaderStatus, type CaptureTarget } from "./capture.ts";
 import { cloudflareBrowserRunAccounting } from "./cloudflare-browser-run-accounting.ts";
 import type { CaptureProviderAccounting } from "./capture-accounting.ts";
 import type { CaptureProvider } from "./capture-provider.ts";
+import type { CaptureRenderResult } from "./capture-provider.ts";
 import { ASSET_RECONCILIATION_PAGE_SIZE, deleteUnreferencedAssets } from "./asset-maintenance.ts";
 import { ASSET_WRITE_LEASE_MS, markAssetLiveStatement } from "./asset-registry.ts";
 import { DEFAULT_CAPTURE_INTERVAL_SECONDS } from "./intervals.ts";
@@ -23,13 +24,13 @@ type DueTarget = { capture_id: string; next_due_at: number; capture_type: string
 const CAPTURE_ADMISSION_OPEN_SQL =
   "AND EXISTS (SELECT 1 FROM capture_admission_control c WHERE c.singleton = 1 AND typeof(c.paused) = 'integer' AND c.paused = 0 " +
   "AND typeof(c.changed_at) = 'integer' AND c.changed_at >= 0 AND typeof(c.changed_by) = 'text' AND length(c.changed_by) BETWEEN 1 AND 254)";
-type CaptureJob = CaptureTarget & { job_id: string; capture_id: string; status: string; attempts: number; retry_cycle_attempts: number; recovery_attempts: number; retry_after_at: number | null; lease_until: number | null; scheduled_due_at: number | null; enabled: number; capture_interval_seconds: number; current_sha256: string | null; current_size: number | null; validator_etag: string | null; validator_last_modified: string | null; capture_type: string; api_sources_json: string | null; api_status_json: string | null; api_content_hash: string | null };
+type CaptureJob = CaptureTarget & { job_id: string; capture_id: string; status: string; attempts: number; retry_cycle_attempts: number; recovery_attempts: number; retry_after_at: number | null; lease_until: number | null; execution_generation: number; scheduled_due_at: number | null; enabled: number; capture_interval_seconds: number; current_sha256: string | null; current_size: number | null; validator_etag: string | null; validator_last_modified: string | null; capture_type: string; capture_provider: "cloudflare" | "capture_node"; capture_node_id: string | null; capture_provider_scope: string; api_sources_json: string | null; api_status_json: string | null; api_content_hash: string | null };
 type RecoveryJob = Pick<CaptureJob, "job_id" | "capture_id" | "status" | "recovery_attempts" | "retry_after_at" | "lease_until" | "scheduled_due_at" | "enabled" | "capture_interval_seconds">;
 type ValidatorTarget = Pick<CaptureJob, "url" | "current_sha256" | "current_size" | "validator_etag" | "validator_last_modified">;
 type ValidatorResult = { unchanged: boolean; outcome: string; etag: string | null; lastModified: string | null };
 type JobDecision = Pick<CaptureJob, "capture_id" | "scheduled_due_at">;
 type CaptureMessage = Message<{ job_id?: unknown }>;
-type CaptureFailureDetails = { message?: string; browserMs: number; browserMsHeaderStatus: BrowserUsageHeaderStatus; browserRunElapsedMs: number; browserStarted: boolean; retryable: boolean };
+type CaptureFailureDetails = { message?: string; browserMs: number; browserMsHeaderStatus: BrowserUsageHeaderStatus; browserRunElapsedMs: number; browserStarted: boolean; retryable: boolean; stale: boolean };
 type ApiDashboardOutcome = "complete" | "partial" | "all_failed" | null;
 type ApiDashboardMetrics = {
   requestCount: number;
@@ -537,25 +538,20 @@ async function processCaptureMessage(message: CaptureMessage, env: CaptureEnv, n
     await processApiDashboardCapture(message, job, env, now);
     return;
   }
+  if (job.capture_provider === "capture_node") {
+    message.ack();
+    return;
+  }
   await processBrowserCaptureMessage(message, job, env, now, dependencies.provider, dependencies.accounting);
 }
 
 async function claimCaptureJob(message: CaptureMessage, env: CaptureEnv, now: number, jobID: string): Promise<CaptureJob | null> {
-  const job = await env.DB.prepare(
-    "SELECT j.job_id, j.capture_id, j.status, j.attempts, j.retry_cycle_attempts, j.recovery_attempts, j.retry_after_at, j.lease_until, j.scheduled_due_at, " +
-    "t.url, t.capture_interval_seconds, t.viewport_width, t.viewport_height, t.wait_for_selector, t.enabled, " +
-    "t.current_sha256, t.current_size, t.validator_etag, t.validator_last_modified, t.capture_type, t.api_sources_json, t.api_status_json, t.api_content_hash " +
-    "FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id WHERE j.job_id = ?",
-  ).bind(jobID).first<CaptureJob>();
-  if (!job || ["succeeded", "failed", "deferred"].includes(job.status)) {
+  const job = await readCaptureJob(env, jobID);
+  if (!job) {
     message.ack();
     return null;
   }
-  if (job.status === "queued" && job.retry_after_at !== null && job.retry_after_at > now) {
-    message.ack();
-    return null;
-  }
-  if (job.status === "running" && job.lease_until !== null && job.lease_until > now) {
+  if (shouldAcknowledgeExistingCaptureJob(job, now)) {
     message.ack();
     return null;
   }
@@ -564,17 +560,47 @@ async function claimCaptureJob(message: CaptureMessage, env: CaptureEnv, now: nu
     message.ack();
     return null;
   }
+  return claimQueuedCaptureJob(message, env, now, job, jobID);
+}
 
-  const claimed = await env.DB.prepare(
+async function readCaptureJob(env: CaptureEnv, jobID: string): Promise<CaptureJob | null> {
+  return await env.DB.prepare(
+    "SELECT j.job_id, j.capture_id, j.status, j.attempts, j.retry_cycle_attempts, j.recovery_attempts, j.retry_after_at, j.lease_until, " +
+    "j.execution_generation, j.scheduled_due_at, " +
+    "t.url, t.capture_interval_seconds, t.viewport_width, t.viewport_height, t.wait_for_selector, t.enabled, " +
+    "t.current_sha256, t.current_size, t.validator_etag, t.validator_last_modified, t.capture_type, t.capture_provider, " +
+    "t.capture_node_id, t.capture_provider_scope, t.api_sources_json, t.api_status_json, t.api_content_hash " +
+    "FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id WHERE j.job_id = ?",
+  ).bind(jobID).first<CaptureJob>();
+}
+
+function shouldAcknowledgeExistingCaptureJob(job: CaptureJob, now: number): boolean {
+  if (["succeeded", "failed", "deferred"].includes(job.status)) return true;
+  if (job.status === "queued" && job.retry_after_at !== null && job.retry_after_at > now) return true;
+  return job.status === "running" && job.lease_until !== null && job.lease_until > now;
+}
+
+async function claimQueuedCaptureJob(message: CaptureMessage, env: CaptureEnv, now: number, job: CaptureJob,
+  jobID: string): Promise<CaptureJob | null> {
+  const updateResult = await env.DB.prepare(
     "UPDATE capture_jobs SET status = 'running', attempts = attempts + 1, retry_cycle_attempts = retry_cycle_attempts + 1, " +
     "retry_after_at = NULL, queue_dispatch_after_at = NULL, queue_dispatch_lease_until = NULL, started_at = ?, lease_until = ?, error = NULL " +
-    "WHERE job_id = ? AND (status = 'queued' OR (status = 'running' AND lease_until <= ?))",
-  ).bind(now, now + RUNNING_LEASE_MS, jobID, now).run();
-  if (claimed.meta?.changes !== 1) {
+    "WHERE job_id = ? AND (status = 'queued' OR (status = 'running' AND lease_until <= ?)) " +
+    "AND EXISTS (SELECT 1 FROM capture_execution_slot s WHERE s.singleton = 1 AND (s.owner_id IS NULL OR s.lease_until <= ?)) " +
+    "AND EXISTS (SELECT 1 FROM capture_targets t WHERE t.capture_id = capture_jobs.capture_id AND " +
+    "(t.capture_provider = 'cloudflare' OR (? = 1 AND t.capture_provider = 'capture_node' AND EXISTS (" +
+    "SELECT 1 FROM capture_nodes n WHERE n.node_id = t.capture_node_id AND n.status = 'approved' AND n.available = 1 " +
+    "AND n.last_heartbeat_at >= ? AND json_array_length(n.capabilities_json) = 2 " +
+    "AND EXISTS (SELECT 1 FROM json_each(n.capabilities_json) WHERE value = 'capture_claim') " +
+    "AND EXISTS (SELECT 1 FROM json_each(n.capabilities_json) WHERE value = 'capture_publish')))))",
+  ).bind(now, now + RUNNING_LEASE_MS, jobID, now, now, env.CAPTURE_NODE_ENABLED === "true" ? 1 : 0, now - 120_000).run();
+  if (updateResult.meta?.changes !== 1) {
     message.ack();
     return null;
   }
-  return job;
+  const claimedJob = await env.DB.prepare("SELECT execution_generation FROM capture_jobs WHERE job_id = ? AND status = 'running'")
+    .bind(jobID).first<{ execution_generation: number }>();
+  return claimedJob ? { ...job, execution_generation: claimedJob.execution_generation } : null;
 }
 
 async function processBrowserCaptureMessage(
@@ -618,7 +644,7 @@ async function runBrowserCaptureAttempt(
   const captureStartedAt = performance.now();
   let result;
   try {
-    result = await captureScreenshot(job, env, provider);
+    result = await captureScreenshot(job, env, provider, () => captureExecutionLeaseIsCurrent(env, job, now));
   } catch (caught) {
     const error = captureFailureDetails(caught);
     const usage = await accounting.accountAttempt(env, {
@@ -644,12 +670,27 @@ async function runBrowserCaptureAttempt(
         readinessSelector: job.wait_for_selector || null,
       });
     }
+    if (error.stale) {
+      message.ack();
+      return;
+    }
     await handleCaptureFailure(env, message, job, error, now);
     return;
   }
 
   await recordBrowserCaptureSuccess(env, job, now, attempt, result, validator, accounting, captureStartedAt);
   message.ack();
+}
+
+async function captureExecutionLeaseIsCurrent(env: CaptureEnv, job: CaptureJob, now: number): Promise<boolean> {
+  const current = await env.DB.prepare(
+    "SELECT 1 AS active FROM capture_jobs j JOIN capture_execution_slot s ON s.singleton = 1 " +
+    "JOIN capture_targets t ON t.capture_id = j.capture_id WHERE j.job_id = ? AND j.status = 'running' " +
+    "AND j.execution_generation = ? AND j.lease_until > ? AND s.owner_type = 'cloudflare' AND s.owner_id = j.job_id " +
+    "AND s.generation = j.execution_generation AND s.lease_until > ? AND t.capture_provider = 'cloudflare' " +
+    "AND t.capture_provider_scope = ?",
+  ).bind(job.job_id, job.execution_generation, now, now, job.capture_provider_scope).first();
+  return Boolean(current);
 }
 
 async function recordBrowserCaptureSuccess(
@@ -672,37 +713,128 @@ async function recordBrowserCaptureSuccess(
   const validatorHeadersUsable = !["disabled", "unavailable"].includes(validator.outcome);
   const validatorEtag = validatorHeadersUsable ? validator.etag : job.validator_etag;
   const validatorLastModified = validatorHeadersUsable ? validator.lastModified : job.validator_last_modified;
-  await env.DB.batch([
-    markAssetLiveStatement(env.DB, result.sha256, result.size, capturedAt),
+  const completed = await env.DB.batch([
     env.DB.prepare(
-      "INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).bind(job.capture_id, job.job_id, result.sha256, result.size, capturedAt, usage.browserMs, usage.browserMsSource),
-    captureDurationSampleStatement(env.DB, {
-      jobID: job.job_id,
-      captureID: job.capture_id,
-      attempt,
-      sampledAt: capturedAt,
-      browserMs: usage.browserMs,
-      browserMsSource: usage.browserMsSource,
-      browserMsHeaderStatus: usage.browserMsHeaderStatus,
-      reserveMs: usage.reserveMs,
-      browserRunElapsedMs: usage.browserRunElapsedMs,
-      captureElapsedMs: elapsedSince(captureStartedAt),
-      outcome: "succeeded",
-      readinessMode: job.wait_for_selector ? "selector" : "domcontentloaded",
-      readinessSelector: job.wait_for_selector || null,
-    }),
+      "UPDATE capture_jobs SET status = 'succeeded', finished_at = ?, lease_until = NULL, error = NULL " +
+      "WHERE job_id = ? AND status = 'running' AND execution_generation = ? AND lease_until > ? " +
+      "AND EXISTS (SELECT 1 FROM capture_execution_slot s WHERE s.singleton = 1 AND s.owner_type = 'cloudflare' " +
+      "AND s.owner_id = capture_jobs.job_id AND s.generation = capture_jobs.execution_generation AND s.lease_until > ?) " +
+      "AND EXISTS (SELECT 1 FROM capture_targets t WHERE t.capture_id = capture_jobs.capture_id " +
+      "AND t.capture_provider = 'cloudflare' AND t.capture_provider_scope = ?)",
+    ).bind(capturedAt, job.job_id, job.execution_generation, capturedAt, capturedAt, job.capture_provider_scope),
+    markCaptureAssetLiveStatement(env.DB, result.sha256, result.size, capturedAt, job.job_id, job.execution_generation),
+    env.DB.prepare(
+      "INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source, " +
+      "capture_provider, capture_node_id, capture_provider_scope, provider_elapsed_ms, provider_elapsed_source) " +
+      "SELECT ?, ?, ?, ?, ?, ?, ?, 'cloudflare', NULL, ?, 0, 'unknown' " +
+      "WHERE EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)",
+    ).bind(job.capture_id, job.job_id, result.sha256, result.size, capturedAt, usage.browserMs, usage.browserMsSource,
+      job.capture_provider_scope, job.job_id, job.execution_generation),
     env.DB.prepare(
       "UPDATE capture_targets SET current_sha256 = ?, current_size = ?, last_attempt_at = ?, last_success_at = ?, " +
-      "last_error = NULL, failure_count = 0, next_due_at = ?, validator_etag = ?, validator_last_modified = ? WHERE capture_id = ?",
+      "last_error = NULL, failure_count = 0, next_due_at = ?, validator_etag = ?, validator_last_modified = ? " +
+      "WHERE capture_id = ? AND EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)",
     ).bind(result.sha256, result.size, now, capturedAt, capturedAt + job.capture_interval_seconds * 1000,
-      validatorEtag, validatorLastModified, job.capture_id),
-    env.DB.prepare(
-      "UPDATE capture_jobs SET status = 'succeeded', finished_at = ?, lease_until = NULL, error = NULL WHERE job_id = ?",
-    ).bind(capturedAt, job.job_id),
-    decisionObservationStatement(env.DB, job, result.sha256 === job.current_sha256 ? "unchanged" : "changed", now),
+      validatorEtag, validatorLastModified, job.capture_id, job.job_id, job.execution_generation),
   ]);
+  if (completed[0]?.meta?.changes !== 1) return;
+  await recordCaptureDurationSample(env, {
+    jobID: job.job_id,
+    captureID: job.capture_id,
+    attempt,
+    sampledAt: capturedAt,
+    browserMs: usage.browserMs,
+    browserMsSource: usage.browserMsSource,
+    browserMsHeaderStatus: usage.browserMsHeaderStatus,
+    reserveMs: usage.reserveMs,
+    browserRunElapsedMs: usage.browserRunElapsedMs,
+    captureElapsedMs: elapsedSince(captureStartedAt),
+    outcome: "succeeded",
+    readinessMode: job.wait_for_selector ? "selector" : "domcontentloaded",
+    readinessSelector: job.wait_for_selector || null,
+  });
+  await env.DB.prepare(
+    "UPDATE capture_decisions SET observed_at = ?, observed_result = ?, observed_delay_ms = MAX(0, ? - due_at) " +
+    "WHERE capture_id = ? AND observed_result IS NULL AND (due_at = ? OR (execution_status = 'applied' AND action_next_due_at = ?))",
+  ).bind(now, result.sha256 === job.current_sha256 ? "unchanged" : "changed", now, job.capture_id,
+    job.scheduled_due_at, job.scheduled_due_at).run();
   await pruneCaptureHistory(env, job.capture_id, capturedAt);
+}
+
+export async function completeCaptureNodeScreenshot(
+  env: Pick<CaptureEnv, "DB" | "ASSETS" | "ASSET_RECONCILIATION_INTERVAL_SECONDS">,
+  input: { jobID: string; nodeID: string; generation: number; rendered: CaptureRenderResult; now?: number },
+): Promise<boolean> {
+  const now = input.now ?? Date.now();
+  const target = await env.DB.prepare(
+    "SELECT j.job_id, j.capture_id, j.execution_generation, j.lease_until, j.scheduled_due_at, " +
+    "t.capture_interval_seconds, t.current_sha256, t.capture_provider_scope, t.viewport_width, t.viewport_height " +
+    "FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id " +
+    "JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
+    "JOIN capture_nodes n ON n.node_id = l.node_id " +
+    "JOIN capture_execution_slot s ON s.singleton = 1 " +
+    "WHERE j.job_id = ? AND j.status = 'running' AND j.execution_generation = ? AND j.lease_until > ? " +
+    "AND t.capture_provider = 'capture_node' AND t.capture_node_id = ? " +
+    "AND l.node_id = ? AND l.generation = ? AND l.status = 'leased' AND l.lease_until > ? " +
+    "AND n.status = 'approved' AND s.owner_type = 'capture_node' AND s.owner_id = j.job_id " +
+    "AND s.generation = j.execution_generation AND s.lease_until > ?",
+  ).bind(input.jobID, input.generation, now, input.nodeID, input.nodeID, input.generation, now, now).first<{
+    job_id: string; capture_id: string; execution_generation: number; lease_until: number; scheduled_due_at: number | null;
+    capture_interval_seconds: number; current_sha256: string | null; capture_provider_scope: string;
+    viewport_width: number; viewport_height: number;
+  }>();
+  if (!target) return false;
+  if (target.viewport_width !== input.rendered.width || target.viewport_height !== input.rendered.height) return false;
+
+  const published = await publishCaptureRenderResult(input.rendered, env);
+  const capturedAt = Math.max(now, published.captured_at);
+  const completed = await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE capture_jobs SET status = 'succeeded', finished_at = ?, lease_until = NULL, error = NULL " +
+      "WHERE job_id = ? AND status = 'running' AND execution_generation = ? AND lease_until > ? " +
+      "AND EXISTS (SELECT 1 FROM capture_node_job_leases l JOIN capture_nodes n ON n.node_id = l.node_id " +
+      "JOIN capture_execution_slot s ON s.singleton = 1 JOIN capture_targets t ON t.capture_id = capture_jobs.capture_id " +
+      "WHERE l.job_id = capture_jobs.job_id AND l.node_id = ? AND l.generation = capture_jobs.execution_generation " +
+      "AND l.status = 'leased' AND l.lease_until > ? AND n.status = 'approved' " +
+      "AND s.owner_type = 'capture_node' AND s.owner_id = capture_jobs.job_id AND s.generation = capture_jobs.execution_generation " +
+      "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id " +
+      "AND t.capture_provider_scope = ?)",
+    ).bind(capturedAt, input.jobID, input.generation, capturedAt, input.nodeID, capturedAt, capturedAt, target.capture_provider_scope),
+    markCaptureAssetLiveStatement(env.DB, published.sha256, published.size, capturedAt, input.jobID, input.generation),
+    env.DB.prepare(
+      "INSERT INTO capture_history (capture_id, job_id, sha256, size, captured_at, browser_ms, browser_ms_source, " +
+      "capture_provider, capture_node_id, capture_provider_scope, provider_elapsed_ms, provider_elapsed_source) " +
+      "SELECT ?, ?, ?, ?, ?, 0, 'unknown', 'capture_node', ?, ?, ?, 'capture_node' " +
+      "WHERE EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)",
+    ).bind(target.capture_id, input.jobID, published.sha256, published.size, capturedAt, input.nodeID,
+      target.capture_provider_scope, input.rendered.elapsed_ms, input.jobID, input.generation),
+    env.DB.prepare(
+      "UPDATE capture_targets SET current_sha256 = ?, current_size = ?, last_attempt_at = ?, last_success_at = ?, " +
+      "last_error = NULL, failure_count = 0, next_due_at = ?, validator_etag = NULL, validator_last_modified = NULL " +
+      "WHERE capture_id = ? AND capture_provider = 'capture_node' AND capture_node_id = ? " +
+      "AND EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)",
+    ).bind(published.sha256, published.size, now, capturedAt,
+      capturedAt + target.capture_interval_seconds * 1000, target.capture_id, input.nodeID, input.jobID, input.generation),
+  ]);
+  if (completed[0]?.meta?.changes !== 1) return false;
+  await env.DB.prepare(
+    "UPDATE capture_decisions SET observed_at = ?, observed_result = ?, observed_delay_ms = MAX(0, ? - due_at) " +
+    "WHERE capture_id = ? AND observed_result IS NULL AND (due_at = ? OR (execution_status = 'applied' AND action_next_due_at = ?))",
+  ).bind(capturedAt, published.sha256 === target.current_sha256 ? "unchanged" : "changed", capturedAt,
+    target.capture_id, target.scheduled_due_at, target.scheduled_due_at).run();
+  await pruneCaptureHistory(env, target.capture_id, capturedAt);
+  return true;
+}
+
+function markCaptureAssetLiveStatement(db: D1Database, sha256: string, size: number, now: number, jobID: string, generation: number) {
+  const guard = "EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'succeeded' AND execution_generation = ?)";
+  return db.prepare(
+    `INSERT INTO managed_assets (sha256, size, state, expires_at, updated_at)
+     SELECT ?, ?, 'live', NULL, ? WHERE ${guard}
+     ON CONFLICT(sha256) DO UPDATE SET size = excluded.size, state = 'live', expires_at = NULL,
+       write_lease_until = NULL, updated_at = excluded.updated_at
+     WHERE managed_assets.state != 'deleting' AND ${guard}`,
+  ).bind(sha256, size, now, jobID, generation, jobID, generation);
 }
 
 async function processApiDashboardCapture(message: CaptureMessage, job: CaptureJob, env: CaptureEnv, now: number) {
@@ -990,34 +1122,40 @@ async function handleCaptureFailure(env: CaptureEnv, message: CaptureMessage, jo
     await env.DB.batch([
       env.DB.prepare(
         "UPDATE capture_jobs SET status = 'queued', lease_until = NULL, retry_after_at = ?, queue_dispatch_attempts = 0, " +
-        "queue_dispatch_after_at = NULL, queue_dispatch_lease_until = NULL, error = ? WHERE job_id = ? AND status = 'running'",
-      ).bind(retryAfterAt, errorMessage, job.job_id),
-      env.DB.prepare("UPDATE capture_targets SET last_attempt_at = ?, last_error = ? WHERE capture_id = ?")
-        .bind(now, errorMessage, job.capture_id),
+        "queue_dispatch_after_at = NULL, queue_dispatch_lease_until = NULL, error = ? " +
+        "WHERE job_id = ? AND status = 'running' AND execution_generation = ?",
+      ).bind(retryAfterAt, errorMessage, job.job_id, job.execution_generation),
+      env.DB.prepare("UPDATE capture_targets SET last_attempt_at = ?, last_error = ? WHERE capture_id = ? " +
+        "AND EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = 'queued' AND execution_generation = ?)")
+        .bind(now, errorMessage, job.capture_id, job.job_id, job.execution_generation),
     ]);
     message.ack();
     return;
   }
-  await markJobFinished(env, job.job_id, job.capture_id, "failed", errorMessage, now, job.capture_interval_seconds, job.scheduled_due_at);
+  await markJobFinished(env, job.job_id, job.capture_id, "failed", errorMessage, now, job.capture_interval_seconds,
+    job.scheduled_due_at, job.execution_generation);
   message.ack();
 }
 
 async function markJobFinished(env: CaptureEnv, jobID: string, captureID: string, status: string, error: string, now: number,
-  intervalSeconds = DEFAULT_CAPTURE_INTERVAL_SECONDS, scheduledDueAt: number | null = null) {
+  intervalSeconds = DEFAULT_CAPTURE_INTERVAL_SECONDS, scheduledDueAt: number | null = null, executionGeneration?: number) {
   await env.DB.batch([
     env.DB.prepare(
       "UPDATE capture_jobs SET status = ?, finished_at = ?, lease_until = NULL, queue_dispatch_after_at = NULL, " +
-      "queue_dispatch_lease_until = NULL, error = ? WHERE job_id = ?",
-    ).bind(status, now, error, jobID),
+      "queue_dispatch_lease_until = NULL, error = ? WHERE job_id = ? AND (? IS NULL OR execution_generation = ?)",
+    ).bind(status, now, error, jobID, executionGeneration ?? null, executionGeneration ?? null),
     env.DB.prepare(
-      "UPDATE capture_targets SET last_attempt_at = ?, last_error = ?, failure_count = failure_count + 1, next_due_at = ? WHERE capture_id = ?",
-    ).bind(now, error, now + intervalSeconds * 1000, captureID),
+      "UPDATE capture_targets SET last_attempt_at = ?, last_error = ?, failure_count = failure_count + 1, next_due_at = ? " +
+      "WHERE capture_id = ? AND EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = ? " +
+      "AND (? IS NULL OR execution_generation = ?))",
+    ).bind(now, error, now + intervalSeconds * 1000, captureID, jobID, status,
+      executionGeneration ?? null, executionGeneration ?? null),
     ...(status === "failed" ? [decisionObservationStatement(env.DB,
       { capture_id: captureID, scheduled_due_at: scheduledDueAt }, "failed", now)] : []),
   ]);
 }
 
-async function pruneCaptureHistory(env: CaptureEnv, captureID: string, now: number) {
+async function pruneCaptureHistory(env: Pick<CaptureEnv, "DB" | "ASSETS" | "ASSET_RECONCILIATION_INTERVAL_SECONDS">, captureID: string, now: number) {
   const cutoff = now - CAPTURE_RETENTION_MS;
   const history = await env.DB.prepare(
     "SELECT job_id, sha256, captured_at FROM capture_history WHERE capture_id = ? ORDER BY captured_at DESC, job_id DESC",
@@ -1066,7 +1204,7 @@ function captureFailureDetails(error: unknown): CaptureFailureDetails {
     browserMsHeaderStatus: details.browserMsHeaderStatus === "present" || details.browserMsHeaderStatus === "missing" ||
       details.browserMsHeaderStatus === "invalid" ? details.browserMsHeaderStatus : "unavailable",
     browserRunElapsedMs: typeof details.browserRunElapsedMs === "number" ? details.browserRunElapsedMs : 0,
-    browserStarted: details.browserStarted === true, retryable: details.retryable === true };
+    browserStarted: details.browserStarted === true, retryable: details.retryable === true, stale: details.stale === true };
 }
 
 type CaptureDurationSample = {

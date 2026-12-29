@@ -12,6 +12,8 @@ import { enroll, requestDeviceEnrollment } from "./enrollment.ts";
 import { isString } from "./validation.ts";
 import { assessUpcomingCaptures } from "./capture-intelligence.ts";
 import { handleAdminRequest } from "./admin.ts";
+import { createCaptureNodeApi } from "./capture-node/api.ts";
+import { D1CaptureNodeStore } from "./capture-node/store.ts";
 import { CAPTURE_DEAD_LETTER_QUEUE_NAME, cleanupExpiredCaptures, dispatchCaptureOutbox, dispatchDueCaptures,
   handleCaptureDeadLetterQueue, handleCaptureQueue, recoverStaleCaptureJobs } from "./capture-workflow.ts";
 import { reconcileAssets } from "./asset-maintenance.ts";
@@ -110,6 +112,10 @@ export async function fetchHandler(request: Request, env: WorkerEnvironment, ctx
 async function dispatchFetchRoute(request: Request, env: WorkerEnvironment, ctx?: WorkerExecutionContext): Promise<Response> {
   const pathname = new URL(request.url).pathname;
   if (pathname === "/admin" || pathname.startsWith("/admin/")) return handleAdminRequest(request, env, ctx);
+  if (pathname.startsWith("/v1/capture-nodes/")) {
+    const api = createCaptureNodeApi({ enabled: env.CAPTURE_NODE_ENABLED === "true", store: new D1CaptureNodeStore(env) });
+    return await api(request) ?? new Response("not found", { status: 404, headers: privateHeaders() });
+  }
   const route = matchFetchRoute(pathname);
   if (!route) return new Response("not found", { status: 404, headers: privateHeaders() });
   if (request.method !== route.method) return methodNotAllowed(route.method);

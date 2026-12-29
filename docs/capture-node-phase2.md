@@ -1,147 +1,35 @@
-# Capture node Phase 2 design
+# Capture node Phase 2
 
-This is a default-off, additive implementation slice for a separately packaged
-Ribbonfish capture node. It does not change the existing Cloudflare Browser Run
-default, existing device identity, Queue consumer, R2 publisher, or display
-binary. The Worker API and UI control modules are not mounted into the live
-Worker entrypoints while Phase 1 is extracting the common provider and PNG
-publication boundaries.
+Phase 2 adds an opt-in self-hosted provider for browser screenshot sites. Cloudflare Browser Run remains the default. The feature is disabled unless `CAPTURE_NODE_ENABLED=true`, and a local assignment also requires an exact public HTTPS host allowlist and an explicit operator choice of an approved, healthy node. API dashboards never expose the provider selector.
 
-## Trust and roles
+## Provider and durable work
 
-Capture nodes use a separate `capture_nodes` registry and Ed25519 public key.
-The private key remains on that node in a read-only mounted file. Enrollment is
-a signed request that stays pending until an administrator approves the exact
-public key through the existing Access-protected management identity. Pause
-stops assignment. Revoke is terminal and rejects future signed requests. A
-resumed node remains unavailable until its next signed heartbeat.
+The shared provider contract is `CaptureRenderSpec` and `CaptureRenderResult` in `workers/device-sync/src/capture-provider.ts`. A render spec contains `url`, `allowed_hosts`, `viewport`, `wait_for_selector`, and `timeout_ms`; a result contains PNG bytes, dimensions, `elapsed_ms`, and optional provider-specific `usage`. The node assignment envelope adds protocol version, job and capture IDs, a durable fencing generation, lease expiry, and provider scope. The local `elapsed_ms` is recorded with source `capture_node`; it never enters Cloudflare `browser_ms`, account budget, or Browser Run forecast calculations.
 
-The fixed capture-node capabilities are `capture_claim` and `capture_publish`.
-Display devices cannot claim or publish captures. Capture nodes cannot manage
-playlists, administer devices, or use `/admin/api`. The v1 signature has its own
-domain string and binds HTTP method, path, node ID, 13-digit timestamp, one-time
-nonce, and SHA-256 of the exact body bytes. The Worker claims the nonce
-atomically after signature validation. Clock skew is five minutes; nonce rows
-expire after ten minutes. Responses use private no-store headers and contain no
-raw failure details.
+Both providers use the same workflow-level D1 claim and `capture_execution_slot`. The slot has one owner across cloud and local work; each claim changes its generation. The native Queue consumer stays in place. For a local job, D1 records the node lease and execution generation before the Queue message is ACKed. The node then polls only for its own durable work. Completion checks node status, provider and target identity, generation, and both lease expiries before staging a validated PNG through the common publisher. Final job, history, asset registry, and current screenshot updates are fenced together. Stale, cross-node, duplicate, revoked, paused, expired, or reassigned completions cannot replace the current screenshot. Offline work preserves the last good image; there is no automatic Cloudflare fallback.
 
-## API and assignment
+## Identity and API
 
-The versioned external contract is
-[`openapi.capture-node.yaml`](../workers/device-sync/openapi.capture-node.yaml).
-Nodes submit enrollment, heartbeat, poll for one job, and post a bounded failure
-or PNG completion. No generic URL or shell endpoint exists. The job response
-contains only Worker-validated site configuration: HTTPS URL, exact hostname
-allowlist, viewport, optional readiness selector, and a bounded timeout. The
-failure body is an enum; logs omit URLs, cookies, query strings, screenshots,
-and raw browser messages.
+The versioned API is documented in [`openapi.capture-node.yaml`](../workers/device-sync/openapi.capture-node.yaml). A separate capture-node registry and Ed25519 role carry only `capture_claim` and `capture_publish`. The signed v1 request binds method, exact path, node ID, timestamp, single-use nonce, and exact body digest. Enrollment waits for the existing Access-protected administrator to approve the public key. Pause, resume, and revoke are also Access-protected; resume requires a fresh heartbeat, while revoke is terminal. Display-device identities cannot use capture routes, and capture-node identities cannot use administrator or playlist routes. The protocol has no generic URL, shell, Queue, D1, or R2 operation.
 
-Assignment must be persisted before a claim response is returned. Each node has
-one in-flight job. `capture_execution_slot` is the durable global fence shared
-by Cloudflare and node attempts; every owner change increments its generation.
-Completion checks node identity, approval, job owner, generation, and lease
-expiry. Late and duplicate results cannot publish. Retry times are bounded. The
-new schema includes the storage model, and the pure lease module exercises the
-fencing rules. The existing Queue consumer does not yet acquire this slot; that
-call-site change is deliberately waiting for Phase 1's merged provider
-interface.
-
-The intended provider-facing boundary is:
-
-```ts
-type CaptureNodeRenderSpec = {
-  url: string;
-  allowed_hosts: string[];
-  viewport: { width: number; height: number };
-  wait_for_selector: string | null;
-  timeout_ms: number;
-};
-
-type CaptureNodeOutput = {
-  png: Uint8Array;
-  width: number;
-  height: number;
-  generation: number;
-};
-```
-
-The local node returns raw PNG bytes to the Worker. The Worker rechecks the PNG
-signature, digest, dimensions, assignment, and fencing generation, then sends
-the bytes through Phase 1's common validation and publication boundary. The
-node never writes to R2. Provider identity and approved node ID must enter the
-render variant and history/metrics scope so a provider switch cannot reuse
-validators or mix local elapsed time with Browser Run usage. Local timings must
-not be counted against the Cloudflare daily budget or JEV Browser Run forecasts.
+The existing admin overview reports whether the feature flag is active. The Site section then loads the documented management endpoints, shows pending and registered nodes, exposes health and last outcome, and offers approval, pause/resume, revoke, and a per-site provider dropdown. Provider changes clear browser validators so conditional-fetch state does not cross provider scopes. Enrollment private keys are generated and held by node operators; this change creates no credentials.
 
 ## Egress and runtime
 
-The node package is under `workers/capture-node`; the lightweight display agent
-is unchanged. Its container has no host port, host network, Docker socket,
-Cloudflare credential, Queue binding, D1 binding, or R2 credential. It polls the
-Worker using outbound HTTPS through a separate CONNECT proxy. The node container
-is attached only to an internal Docker network. The proxy container accepts
-internal CONNECT requests only on port 443 and checks an exact configured host
-allowlist. It resolves each host, fails closed if any answer is private,
-loopback, link-local, reserved, or metadata space, and dials a validated numeric
-IP to prevent DNS rebinding. Chromium requests are also checked per navigation,
-redirect, and subresource. Browser contexts are new for each job; service workers
-are blocked and downloads are disabled.
+The node is separately packaged under `workers/capture-node`; the lightweight display binary/container does not gain Chromium or permissions. It polls over outbound HTTPS through the restricted CONNECT proxy. There is no incoming browser port, host network, Docker socket, Cloudflare credential, or D1, Queue, or R2 binding. The node is nonroot with a read-only root filesystem, dropped capabilities, no-new-privileges, and fixed CPU, memory, PID, and one-job bounds. Chromium runs with its sandbox; startup fails if the host cannot support it. Each job receives a fresh browser context with service workers and downloads disabled.
 
-The image pins Node `26.15.1` on Debian Bookworm and Playwright `1.66.0` in the
-lockfile. The official Node image publishes that exact tag for `linux/amd64` and
-`linux/arm64/v8` ([Node image tags](https://hub.docker.com/_/node/tags?name=26.15.1-bookworm-slim)).
-Playwright installs the matching Chromium build at image build time.
-The Chromium launch does not pass `--no-sandbox`; the process runs as UID 1000
-with a read-only root filesystem, dropped capabilities, `no-new-privileges`,
-bounded CPU/memory/PIDs, and a separate egress proxy. The host must support the
-Chromium user-namespace sandbox under its seccomp policy; launch failure is a
-capture failure. Do not add `SYS_ADMIN` or disable the browser sandbox to make
-it start.
+Worker validation rejects non-HTTPS targets and requires each page, redirect, and subresource hostname to match the exact allowlist. The proxy independently enforces the host list, resolves all addresses, rejects loopback, private, link-local, reserved, and metadata ranges, and dials the validated IP to prevent DNS rebinding. This supports public pages only. Private LAN pages, authenticated pages, and credential forwarding are outside this phase.
 
-Playwright documents Linux x64 and arm64 support and requires its package and
-browser versions to match. Its official Docker image documentation recommends
-non-root execution and a seccomp profile for untrusted pages, so this design
-builds a custom Node image and uses the browser sandbox instead of adopting that
-test-focused image. See [Playwright Docker guidance](https://playwright.dev/docs/docker)
-and [supported browsers](https://playwright.dev/docs/browsers). The hosted CI
-plan is an amd64/arm64 Buildx build without push; only CI can qualify image
-buildability here. Mac mini, Agentlab, LAN, physical ARM hosts, and local Docker
-are not available in this workspace. Native physical qualification stays in a
-later phase.
+The container uses Node `26.15.1-bookworm-slim`, Playwright `1.66.0`, and the matching Chromium install from the locked package. The Dockerfile copies only the shared capture protocol/runtime modules needed by the node package. The sample Compose file has no published port and bounds node and proxy resources. The added hosted CI workflow builds both `linux/amd64` and `linux/arm64` without pushing an image. This workspace has no Docker host or physical ARM host, so that hosted build and physical qualification remain external evidence; no real node has been enrolled here.
 
 ## Migration and rollout
 
-Migration `0030_capture_nodes.sql` creates the separate enrollment, role,
-nonce, lease, and shared-slot tables; adds target provider and node assignment
-columns; defaults every existing target to Cloudflare; and rejects node
-assignment for API dashboards or unapproved nodes. Capture history stores the
-provider and node identity, with local elapsed time in its own bounded field;
-the existing `browser_ms` measurement remains the Cloudflare Browser Run
-accounting input. It adds no Queue or Durable Object. The matching `schema.sql`
-supports fresh local D1 initialization.
+Migration `0030_capture_nodes.sql` is additive. Existing target and history rows default to `cloudflare` and `cloudflare-browser-run/v1`; target constraints prevent a capture node provider scope from crossing node identity. `capture_execution_slot` starts free, and provider selection defaults unchanged. Local provider timings stay in separate provider columns and Cloudflare history guards reject local measurements. No Queue or Durable Object is added. `schema.sql` mirrors the migration for fresh local databases.
 
-Migration-first rollout is: review and run local migration tests; apply the
-additive migration before code that reads it; deploy Worker/API and assets with
-`CAPTURE_NODE_ENABLED=false`; enroll and approve a node through Access; verify
-heartbeat/version/health; then explicitly select the node for one browser
-screenshot site. An offline or revoked assignment keeps the last good image and
-reports unavailable; there is no automatic Cloudflare fallback and no hidden
-Browser Run spend. API dashboards never receive a provider selector.
+Review and run the local migration tests before rollout. For production, take a D1 backup and verify restore access before applying migration 0030; deploy the code and assets with `CAPTURE_NODE_ENABLED=false`; verify existing Cloudflare captures; then set the feature flag only after a node has been enrolled, approved, and heartbeating. Configure exact public host allowlists on both Worker and node proxy. Select a node explicitly for one screenshot site, verify its health and outcome, then expand operator choices deliberately. Never use this change to apply a migration or enable the feature automatically.
 
-Rollback sets the feature flag false and explicitly assigns affected browser
-sites back to Cloudflare through the Access-protected management API. Keep the
-additive tables and columns during rollback; do not run a destructive down
-migration. The migration has not been applied to any remote database in this
-work.
+To roll back, first set `CAPTURE_NODE_ENABLED=false` to stop new local claims. Reassign any local sites to Cloudflare through the Access-protected management API after checking the existing Cloudflare setup and budget. Existing local leases are fenced by disable/pause/revoke and recovery; the last good screenshot remains published. Leave additive columns and tables in place. Restore the D1 backup only if the migration itself must be reversed; do not run an ad hoc destructive down migration. No remote migration, credential creation, deployment, or live provider call was performed for this PR.
 
-## Integration still waiting on Phase 1
+## Validation boundary
 
-The API handlers, management API, migration, protocol modules, and UI controls
-are additive files. They are not yet wired into `index.ts`, `admin.ts`, the
-existing site renderer, the shared capture scheduler, or the common PNG
-publisher. Those are the exact integration points that need Phase 1's final
-provider request/result names. Phase 2 should rebase on merged Phase 1, then wire
-the global slot into both the native Queue and local assignment paths, use the
-common publisher for atomic D1/history/current-asset updates, and mount the
-provider selector only when the feature flag is enabled. Until then this is a
-focused disabled component slice, not a deployable end-to-end provider.
+Unit and local D1 tests cover roles, signatures, replay, registration, provider routing, shared-slot assignment, lease generations, completion fencing, PNG validation, and migration defaults. Worker and admin tests use synthetic fixtures and mocks; public-site network and physical Chromium behavior are not represented by those tests. Hosted multi-architecture image build and later Agentlab/macOS/physical-ARM qualification are separate checks.

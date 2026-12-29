@@ -44,8 +44,8 @@ async function main() {
       }
       await client.heartbeat(false, job.job_id);
       try {
-        const png = await renderAssignedCapture(job, config.allowedHosts, config.egressProxyURL.toString());
-        await client.complete(job, png);
+        const rendered = await renderAssignedCapture(job, config.allowedHosts, config.egressProxyURL.toString());
+        await client.complete(job, rendered);
         failures = 0;
       } catch (error) {
         const failureCode = error instanceof CaptureNodeRenderError ? error.code : "internal_error";

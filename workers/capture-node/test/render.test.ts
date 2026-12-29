@@ -7,6 +7,7 @@ import type { AssignedCaptureJob } from "../../device-sync/src/capture-node/prot
 function job(): AssignedCaptureJob {
   return {
     protocol_version: "v1", job_id: "job-1", capture_id: "capture-1", generation: 7, lease_until: Date.now() + 30_000,
+    provider_scope: "capture-node/node-test/v1",
     render: { url: "https://status.example.test/", allowed_hosts: ["status.example.test"],
       viewport: { width: 320, height: 240 }, wait_for_selector: "main", timeout_ms: 5000 },
   };
@@ -54,7 +55,10 @@ test("render uses a fresh sandboxed browser context, enforces per-request hosts,
     observed.launchOptions = options as unknown as Record<string, unknown>;
     return fakeBrowser;
   });
-  assert.deepEqual(output, png());
+  assert.deepEqual(output.png, png());
+  assert.equal(output.width, 320);
+  assert.equal(output.height, 240);
+  assert.ok(output.elapsed_ms >= 0);
   assert.deepEqual(observed.launchOptions?.proxy, { server: "http://capture-egress:3128" });
   assert.equal((observed.launchOptions?.args as string[]).includes("--no-sandbox"), false);
   assert.equal(continued, 1);
@@ -68,8 +72,8 @@ test("render uses a fresh sandboxed browser context, enforces per-request hosts,
 });
 
 test("render rejects invalid assignments before browser launch and wrong-sized PNG after capture", async () => {
-  const invalid = job();
-  invalid.render.url = "http://status.example.test/";
+  const source = job();
+  const invalid = { ...source, render: { ...source.render, url: "http://status.example.test/" } };
   let launched = false;
   await assert.rejects(renderAssignedCapture(invalid, ["status.example.test"], "http://capture-egress:3128", async () => {
     launched = true;

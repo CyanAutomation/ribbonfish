@@ -14,6 +14,7 @@ import {
 import worker, { fetchHandler, queueHandler, scheduledHandler } from "./index.ts";
 import { handleAdminRequest } from "./admin.ts";
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
+import { D1CaptureNodeStore } from "./capture-node/store.ts";
 
 const placeholder = new Uint8Array(await readFile(new URL("../public/admin/capture-pending.png", import.meta.url)));
 const screenshot = new Uint8Array(await readFile(new URL("../../../agent/defaults/assets/service-health.png", import.meta.url)));
@@ -77,6 +78,7 @@ function environment(sqlite, { quickAction } = {}) {
       ADMIN_ACCESS_REQUIRED: "false",
       DAILY_BROWSER_BUDGET_MS: "600000",
       CAPTURE_MIN_REQUEST_GAP_MS: "0",
+      ASSET_RECONCILIATION_INTERVAL_SECONDS: "900",
       CAPTURE_ALLOWED_HOSTS: "example.com",
       CAPTURE_QUEUE: { async send(body) { messages.push(body); } },
       BROWSER: { async quickAction(...args) {
@@ -130,6 +132,30 @@ async function freshDatabase() {
   sqlite.exec(await readFile(new URL("../migrations/0009_capture_skip_approvals.sql", import.meta.url), "utf8"));
   sqlite.exec(await readFile(new URL("../migrations/0021_playlist_readiness_assessments.sql", import.meta.url), "utf8"));
   return sqlite;
+}
+
+async function prepareCaptureNodeAssignment(sqlite) {
+  const { env, messages, objects } = environment(sqlite, {
+    async quickAction() { throw new Error("local capture must not use Browser Run"); },
+  });
+  env.CAPTURE_NODE_ENABLED = "true";
+  env.CAPTURE_ALLOWED_HOSTS = "example.com";
+  const nodeID = "capture-node-fence";
+  const now = Date.now();
+  sqlite.prepare(
+    "INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at, approved_by, last_heartbeat_at, available) " +
+    "VALUES (?, ?, ?, 'approved', '1.2.3', ?, ?, 'operator@example.test', ?, 1)",
+  ).run(nodeID, "test-public-key", "test-fingerprint", now, now, now);
+  const created = await createCapturePlaylist(env, "https://example.com/local-fence");
+  const captureID = created.body.captures[0].capture_id;
+  const jobID = messages.shift().job_id;
+  sqlite.prepare("UPDATE capture_targets SET viewport_width = 800, viewport_height = 450 WHERE capture_id = ?").run(captureID);
+  const store = new D1CaptureNodeStore(env);
+  assert.equal(await store.setCaptureProvider(captureID, { provider: "capture_node", node_id: nodeID }, "operator@example.test", now), "updated");
+  await handleCaptureQueue({ messages: [{ body: { job_id: jobID }, ack() {} }] }, env, now);
+  const assignment = await store.claimNextJob(nodeID, Date.now());
+  assert.ok(assignment);
+  return { env, store, nodeID, captureID, jobID, assignment, objects };
 }
 
 test("a confirmed screenshot skip is bound to one due time and consumed once", async () => {
@@ -2792,5 +2818,92 @@ test("capture site names can be updated, cleared, and appear in the overview", a
     assert.equal((await update(12)).status, 400);
     assert.equal((await update("")).status, 200);
     assert.equal(sqlite.prepare("SELECT name FROM capture_targets WHERE capture_id = ?").get(site.body.capture_id).name, null);
+  } finally { sqlite.close(); }
+});
+
+test("selected capture nodes receive durable fenced work and publish through the shared asset path", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    let browserCalls = 0;
+    const { env, messages, objects } = environment(sqlite, { async quickAction() { browserCalls++; throw new Error("local capture must not use Browser Run"); } });
+    env.CAPTURE_NODE_ENABLED = "true";
+    env.CAPTURE_ALLOWED_HOSTS = "example.com";
+    const nodeID = "capture-node-test";
+    sqlite.prepare(
+      "INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version, created_at, approved_at, approved_by, last_heartbeat_at, available) " +
+      "VALUES (?, ?, ?, 'approved', '1.2.3', ?, ?, 'operator@example.test', ?, 1)",
+    ).run(nodeID, "test-public-key", "test-fingerprint", Date.now(), Date.now(), Date.now());
+    const created = await createCapturePlaylist(env, "https://example.com/local-status");
+    const captureID = created.body.captures[0].capture_id;
+    const jobID = messages.shift().job_id;
+    sqlite.prepare("UPDATE capture_targets SET viewport_width = 800, viewport_height = 450 WHERE capture_id = ?").run(captureID);
+    const store = new D1CaptureNodeStore(env);
+    assert.equal(await store.setCaptureProvider(captureID, { provider: "capture_node", node_id: nodeID }, "operator@example.test", Date.now()), "updated");
+    assert.equal(sqlite.prepare("SELECT capture_provider_scope FROM capture_targets WHERE capture_id = ?").get(captureID).capture_provider_scope,
+      `capture-node/${nodeID}/v1`);
+
+    let acknowledgements = 0;
+    await handleCaptureQueue({ messages: [{ body: { job_id: jobID }, ack() { acknowledgements++; } }] }, env, Date.now());
+
+    const job = sqlite.prepare("SELECT status, execution_generation FROM capture_jobs WHERE job_id = ?").get(jobID);
+    assert.equal(job.status, "running");
+    assert.ok(job.execution_generation > 0);
+    assert.equal(acknowledgements, 1, "Queue is ACKed only after D1 records its node lease");
+    assert.equal(browserCalls, 0);
+    const slot = { ...sqlite.prepare("SELECT owner_type, owner_id, generation FROM capture_execution_slot WHERE singleton = 1").get() };
+    assert.deepEqual(slot, { owner_type: "capture_node", owner_id: jobID, generation: job.execution_generation });
+    assert.equal(sqlite.prepare("SELECT status FROM capture_node_job_leases WHERE job_id = ?").get(jobID).status, "leased");
+
+    const assignment = await store.claimNextJob(nodeID, Date.now());
+    assert.equal(assignment?.job_id, jobID);
+    assert.equal(assignment?.render.url, "https://example.com/local-status");
+    const png = screenshot;
+    const digest = createHash("sha256").update(png).digest("hex");
+    const published = await store.complete(jobID, nodeID, assignment!.generation, png, digest, 1234, Date.now());
+    assert.equal(published, "published");
+
+    const history = { ...sqlite.prepare("SELECT capture_provider, capture_node_id, provider_elapsed_ms, provider_elapsed_source, browser_ms FROM capture_history WHERE job_id = ?")
+      .get(jobID) };
+    assert.deepEqual(history, {
+      capture_provider: "capture_node", capture_node_id: nodeID, provider_elapsed_ms: 1234,
+      provider_elapsed_source: "capture_node", browser_ms: 0,
+    });
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID).status, "succeeded");
+    assert.equal(sqlite.prepare("SELECT owner_id FROM capture_execution_slot WHERE singleton = 1").get().owner_id, null);
+    assert.ok(objects.has(`assets/${digest}`));
+    assert.equal(browserCalls, 0);
+  } finally { sqlite.close(); }
+});
+
+test("pausing or revoking a node expires its durable lease and fences a late PNG result", async () => {
+  for (const action of ["pause", "revoke"] as const) {
+    const sqlite = await freshDatabase();
+    try {
+      const { store, nodeID, jobID, assignment, objects } = await prepareCaptureNodeAssignment(sqlite);
+      assert.equal(await store.updateNodeStatus(nodeID, action, "operator@example.test", Date.now()), "updated");
+      assert.equal(sqlite.prepare("SELECT status FROM capture_node_job_leases WHERE job_id = ?").get(jobID).status, "expired");
+      assert.equal(sqlite.prepare("SELECT owner_id FROM capture_execution_slot WHERE singleton = 1").get().owner_id, null);
+      assert.equal(sqlite.prepare("SELECT lease_until FROM capture_jobs WHERE job_id = ?").get(jobID).lease_until, 0);
+      const digest = createHash("sha256").update(screenshot).digest("hex");
+      assert.equal(await store.complete(jobID, nodeID, assignment!.generation, screenshot, digest, 1234, Date.now()), "stale");
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history WHERE job_id = ?").get(jobID).count, 0);
+      assert.equal(objects.has(`assets/${digest}`), false);
+    } finally { sqlite.close(); }
+  }
+});
+
+test("expired node and global leases reject a late PNG without replacing the last good asset", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { store, nodeID, jobID, assignment, objects } = await prepareCaptureNodeAssignment(sqlite);
+    const past = Date.now() - 1;
+    sqlite.prepare("UPDATE capture_jobs SET lease_until = ? WHERE job_id = ?").run(past, jobID);
+    sqlite.prepare("UPDATE capture_node_job_leases SET lease_until = ? WHERE job_id = ?").run(past, jobID);
+    sqlite.prepare("UPDATE capture_execution_slot SET lease_until = ? WHERE owner_id = ?").run(past, jobID);
+    const digest = createHash("sha256").update(screenshot).digest("hex");
+    assert.equal(await store.complete(jobID, nodeID, assignment!.generation, screenshot, digest, 1234, Date.now()), "stale");
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID).status, "running");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history WHERE job_id = ?").get(jobID).count, 0);
+    assert.equal(objects.has(`assets/${digest}`), false);
   } finally { sqlite.close(); }
 });

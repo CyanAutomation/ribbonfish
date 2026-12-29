@@ -6,6 +6,8 @@ import { formatTimestamp } from "./admin-formatters.ts";
 import { renderCaptureWorkbenchA2ui, parseCaptureWorkbenchAction, type CaptureWorkbenchDecision, type CaptureWorkbenchSite } from "./capture-workbench-a2ui.ts";
 import { confirmBeforeAction } from "./ui-confirmation.ts";
 import { createScreenshotQualityReview } from "./ui-components.ts";
+import { createCaptureProviderControl } from "./capture-node-controls.ts";
+import type { CaptureNodeManagementSummary } from "../../src/capture-node/management-api.ts";
 import {
   compactIdentifier,
   formatCaptureInterval,
@@ -20,6 +22,8 @@ type CaptureTargetRendererOptions = {
   filterCaptureTargets: () => void;
   showMessage: (message: string, isError?: boolean, section?: string) => void;
   showConfirmDialog: (options: any) => Promise<boolean>;
+  getCaptureNodeState?: () => { enabled: boolean; nodes: readonly CaptureNodeManagementSummary[] };
+  onCaptureProviderSaved?: () => void;
 };
 
 type SiteView = "cards" | "list";
@@ -396,6 +400,16 @@ function createSiteTable(targets: any[], decisions: Map<string, any>, options: C
 function createSiteActions(target: any, decision: any, options: CaptureTargetRendererOptions, openEditor: (target: any, decision: any, runAssessment?: boolean) => void) {
   const siteName = captureTargetName(target);
   const actions = node("div", undefined, "table-actions capture-site-actions");
+  const providerState = options.getCaptureNodeState?.() ?? { enabled: false, nodes: [] };
+  const providerControl = createCaptureProviderControl({
+    captureID: target.capture_id,
+    captureType: target.capture_type === "api-dashboard" ? "api-dashboard" : "browser-screenshot",
+    enabled: providerState.enabled,
+    provider: target.capture_provider === "capture_node" ? "capture_node" : "cloudflare",
+    nodeID: target.capture_node_id ?? null,
+    nodes: providerState.nodes,
+    onSaved: options.onCaptureProviderSaved,
+  });
   const capture = button("Take screenshot now", "primary");
   capture.dataset.captureAction = "run";
   capture.addEventListener("click", async () => {
@@ -434,6 +448,7 @@ function createSiteActions(target: any, decision: any, options: CaptureTargetRen
   menu.append(remove);
   overflow.append(menu);
   actions.append(capture, edit, overflow);
+  if (providerControl) actions.append(providerControl);
   return actions;
 }
 

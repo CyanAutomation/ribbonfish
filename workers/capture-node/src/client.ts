@@ -7,6 +7,7 @@ import {
   type CaptureNodeFailureCode,
   type CaptureNodeHeartbeatResponse,
 } from "../../device-sync/src/capture-node/protocol.ts";
+import type { CaptureRenderResult } from "../../device-sync/src/capture-provider.ts";
 
 export class CaptureNodeRemoteError extends Error {
   readonly status: number;
@@ -18,15 +19,25 @@ export class CaptureNodeRemoteError extends Error {
 
 export class CaptureNodeClient {
   private readonly agent: HttpsProxyAgent<string>;
+  private readonly apiBaseURL: URL;
+  private readonly nodeID: string;
+  private readonly privateKey: KeyObject;
+  private readonly publicKey: string;
+  private readonly softwareVersion: string;
 
   constructor(
-    private readonly apiBaseURL: URL,
+    apiBaseURL: URL,
     proxyURL: URL,
-    private readonly nodeID: string,
-    private readonly privateKey: KeyObject,
-    private readonly publicKey: string,
-    private readonly softwareVersion: string,
+    nodeID: string,
+    privateKey: KeyObject,
+    publicKey: string,
+    softwareVersion: string,
   ) {
+    this.apiBaseURL = apiBaseURL;
+    this.nodeID = nodeID;
+    this.privateKey = privateKey;
+    this.publicKey = publicKey;
+    this.softwareVersion = softwareVersion;
     this.agent = new HttpsProxyAgent(proxyURL);
   }
 
@@ -54,8 +65,8 @@ export class CaptureNodeClient {
     return result.job as AssignedCaptureJob | null;
   }
 
-  async complete(job: AssignedCaptureJob, png: Uint8Array): Promise<void> {
-    const result = await this.send(`/v1/capture-nodes/jobs/${encodeURIComponent(job.job_id)}/complete/${job.generation}`, png,
+  async complete(job: AssignedCaptureJob, rendered: CaptureRenderResult): Promise<void> {
+    const result = await this.send(`/v1/capture-nodes/jobs/${encodeURIComponent(job.job_id)}/complete/${job.generation}/${rendered.elapsed_ms}`, rendered.png,
       "image/png");
     if (result.status !== 200) throw new CaptureNodeRemoteError(result.status);
   }

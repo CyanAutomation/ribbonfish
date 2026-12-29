@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { withoutCaptureNodeExecutionTriggers } from "./migration-fixtures.ts";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const wrangler = createRequire(import.meta.url).resolve("wrangler");
@@ -64,7 +65,7 @@ test("interval defaults migration executes on an isolated local D1 database", as
 test("capture interval migration preserves D1 relationships and accepts the new values", async (t) => {
   const persistTo = await mkdtemp(join(tmpdir(), "ribbonfish-local-d1-"));
   t.after(() => rm(persistTo, { recursive: true, force: true }));
-  const schema = await readFile(join(packageRoot, "schema.sql"), "utf8");
+  const schema = withoutCaptureNodeExecutionTriggers(await readFile(join(packageRoot, "schema.sql"), "utf8"));
   const previousSchema = schema.replace(
     "CHECK (capture_interval_seconds IN (60, 300, 900, 1800, 3600, 10800, 21600, 43200, 86400))",
     "CHECK (capture_interval_seconds IN (900, 1800, 3600, 21600, 86400))",

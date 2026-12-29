@@ -15,7 +15,8 @@ test("capture navigation allows only HTTPS on an exact allowlisted hostname", ()
 
 test("egress address policy blocks local, private, link-local, metadata, and reserved IPs", () => {
   for (const address of ["0.0.0.0", "10.0.0.2", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1",
-    "192.168.1.1", "224.0.0.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1"]) {
+    "192.0.0.8", "192.168.1.1", "224.0.0.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1",
+    "2001:db8::1", "2002:c000:0208::1", "3fff:0000::1"]) {
     assert.equal(isPublicCaptureAddress(address), false, `${address} must be blocked`);
   }
   assert.equal(isPublicCaptureAddress("1.1.1.1"), true);

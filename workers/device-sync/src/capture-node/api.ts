@@ -11,6 +11,7 @@ import {
   type CaptureNodeHeartbeatRequest,
 } from "./protocol.ts";
 import { validateCapturePng } from "./png-validation.ts";
+import { readBoundedRequestBody } from "./http-body.ts";
 
 const ENROLLMENT_TTL_MS = 24 * 60 * 60 * 1000;
 const FAILURE_CODES = new Set([
@@ -25,7 +26,7 @@ export interface CaptureNodeApiStore extends CaptureNodeNonceStore {
   heartbeat(nodeID: string, request: CaptureNodeHeartbeatRequest, now: number): Promise<boolean>;
   claimNextJob(nodeID: string, now: number): Promise<AssignedCaptureJob | null>;
   readOwnedJob(jobID: string, nodeID: string, generation: number): Promise<AssignedCaptureJob | null>;
-  complete(jobID: string, nodeID: string, generation: number, bytes: Uint8Array, digest: string, now: number): Promise<"published" | "stale" | "not_owned" | "node_unavailable">;
+  complete(jobID: string, nodeID: string, generation: number, bytes: Uint8Array, digest: string, elapsedMs: number, now: number): Promise<"published" | "stale" | "not_owned" | "node_unavailable">;
   fail(jobID: string, nodeID: string, request: CaptureNodeFailureRequest, now: number): Promise<"recorded" | "stale" | "not_owned" | "node_unavailable">;
 }
 
@@ -37,127 +38,139 @@ export interface CaptureNodeApiOptions {
 
 export function createCaptureNodeApi(options: CaptureNodeApiOptions): (request: Request) => Promise<Response | null> {
   const now = options.now ?? Date.now;
-  return async (request) => {
-    const url = new URL(request.url);
-    if (!url.pathname.startsWith("/v1/capture-nodes/")) return null;
-    if (!options.enabled) return json({ error: "not found" }, 404);
-    if (url.search) return json({ error: "query parameters are not supported" }, 400);
+  return (request) => dispatchCaptureNodeRequest(request, options, now);
+}
 
-    if (url.pathname === "/v1/capture-nodes/enrollment-requests") {
-      if (request.method !== "POST") return methodNotAllowed("POST");
-      if (!isJson(request)) return json({ error: "application/json is required" }, 415);
-      const read = await readBoundedBody(request, CAPTURE_NODE_MAX_JSON_BYTES);
-      if (!read.ok) return json({ error: read.reason }, read.status);
-      const body = parseJSON(read.bytes);
-      if (!isEnrollmentRequest(body)) return json({ error: "invalid enrollment request" }, 400);
-      const headers = signedHeaders(request);
-      if (!headers || headers.nodeID !== body.node_id) return json({ error: "enrollment proof failed" }, 401);
-      const proof = await verifyCaptureNodeRequestProof({
-        method: request.method,
-        target: url.pathname,
-        nodeID: headers.nodeID,
-        timestamp: headers.timestamp,
-        nonce: headers.nonce,
-        signature: headers.signature,
-        body: read.bytes,
-        now: now(),
-      }, body.public_key, options.store);
-      if (!proof.ok) return json({ error: "enrollment proof failed" }, proof.reason === "stale_timestamp" ? 401 : 401);
-      const keyBytes = decodeBase64Url(body.public_key);
-      const requestID = await captureNodeBodyDigest(keyBytes);
-      const fingerprint = requestID.slice(0, 32).match(/.{4}/g)?.join("-") ?? requestID.slice(0, 16);
-      const createdAt = now();
-      try {
-        const enrollment = await options.store.createEnrollmentRequest({
-          requestID,
-          nodeID: body.node_id,
-          publicKey: body.public_key,
-          fingerprint,
-          softwareVersion: body.software_version,
-          createdAt,
-          expiresAt: createdAt + ENROLLMENT_TTL_MS,
-        });
-        return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, ...enrollment }, enrollment.status === "pending" ? 202 : 200);
-      } catch {
-        return json({ error: "enrollment request could not be recorded" }, 409);
-      }
-    }
+type CaptureNodeRoute = { kind: "heartbeat" } | { kind: "claim" } |
+  { kind: "complete"; jobID: string; generation: string; elapsedMs: string } |
+  { kind: "failure"; jobID: string };
 
-    const isHeartbeatPath = url.pathname === "/v1/capture-nodes/heartbeat";
-    const isClaimPath = url.pathname === "/v1/capture-nodes/jobs/claim";
-    const isCompletePath = /^\/v1\/capture-nodes\/jobs\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/complete\/\d{1,12}$/.test(url.pathname);
-    const isFailurePath = /^\/v1\/capture-nodes\/jobs\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/failure$/.test(url.pathname);
-    if (!isHeartbeatPath && !isClaimPath && !isCompletePath && !isFailurePath) return json({ error: "not found" }, 404);
-    if (request.method !== "POST") return methodNotAllowed("POST");
+async function dispatchCaptureNodeRequest(request: Request, options: CaptureNodeApiOptions, now: () => number): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith("/v1/capture-nodes/")) return null;
+  if (!options.enabled) return json({ error: "not found" }, 404);
+  if (url.search) return json({ error: "query parameters are not supported" }, 400);
+  if (url.pathname === "/v1/capture-nodes/enrollment-requests") return handleEnrollment(request, url.pathname, options, now);
+  const route = captureNodeRoute(url.pathname);
+  if (!route) return json({ error: "not found" }, 404);
+  return handleSignedCaptureRequest(request, url.pathname, route, options, now);
+}
 
-    const read = await readBoundedBody(request, isCompletePath ? CAPTURE_NODE_MAX_PNG_BYTES : CAPTURE_NODE_MAX_JSON_BYTES);
-    if (!read.ok) return json({ error: read.reason }, read.status);
-    const headers = signedHeaders(request);
-    if (!headers) return json({ error: "capture-node authentication required" }, 401);
-    const auth = await authenticateCaptureNodeRequest({
-      method: request.method,
-      target: url.pathname,
-      nodeID: headers.nodeID,
-      timestamp: headers.timestamp,
-      nonce: headers.nonce,
-      signature: headers.signature,
-      body: read.bytes,
-      now: now(),
-    }, (nodeID) => options.store.findNode(nodeID), options.store);
-    if (!auth.ok) return json({ error: "capture-node authentication failed" }, auth.reason === "node_unavailable" ? 403 : 401);
+function captureNodeRoute(path: string): CaptureNodeRoute | null {
+  if (path === "/v1/capture-nodes/heartbeat") return { kind: "heartbeat" };
+  if (path === "/v1/capture-nodes/jobs/claim") return { kind: "claim" };
+  const complete = path.match(/^\/v1\/capture-nodes\/jobs\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/complete\/(\d{1,12})\/(\d{1,6})$/);
+  if (complete) return { kind: "complete", jobID: complete[1], generation: complete[2], elapsedMs: complete[3] };
+  const failure = path.match(/^\/v1\/capture-nodes\/jobs\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/failure$/);
+  return failure ? { kind: "failure", jobID: failure[1] } : null;
+}
 
-    if (url.pathname === "/v1/capture-nodes/heartbeat") {
-      if (request.method !== "POST") return methodNotAllowed("POST");
-      if (!isJson(request)) return json({ error: "application/json is required" }, 415);
-      const data = parseJSON(read.bytes);
-      if (!isHeartbeatRequest(data)) return json({ error: "invalid heartbeat" }, 400);
-      if (!await options.store.heartbeat(auth.principal.nodeID, data, now())) return json({ error: "capture node is unavailable" }, 403);
-      return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: now(), lease_seconds: 90, node_status: "approved" });
-    }
+async function handleEnrollment(request: Request, path: string, options: CaptureNodeApiOptions, now: () => number): Promise<Response> {
+  if (request.method !== "POST") return methodNotAllowed("POST");
+  if (!isJson(request)) return json({ error: "application/json is required" }, 415);
+  const read = await readBoundedRequestBody(request, CAPTURE_NODE_MAX_JSON_BYTES);
+  if (read.ok === false) return json({ error: read.reason }, read.status);
+  const body = parseJSON(read.bytes);
+  if (!isEnrollmentRequest(body)) return json({ error: "invalid enrollment request" }, 400);
+  const headers = signedHeaders(request);
+  if (!headers || headers.nodeID !== body.node_id) return json({ error: "enrollment proof failed" }, 401);
+  const proof = await verifyCaptureNodeRequestProof({
+    method: request.method, target: path, nodeID: headers.nodeID, timestamp: headers.timestamp,
+    nonce: headers.nonce, signature: headers.signature, body: read.bytes, now: now(),
+  }, body.public_key, options.store);
+  if (!proof.ok) return json({ error: "enrollment proof failed" }, 401);
+  return recordEnrollmentRequest(body, options.store, now);
+}
 
-    if (url.pathname === "/v1/capture-nodes/jobs/claim") {
-      if (request.method !== "POST") return methodNotAllowed("POST");
-      if (read.bytes.byteLength !== 0) return json({ error: "claim request body must be empty" }, 400);
-      if (!canClaimCapture(auth.principal) || !canPublishCapture(auth.principal)) return json({ error: "capture capability required" }, 403);
-      const job = await options.store.claimNextJob(auth.principal.nodeID, now());
-      return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: now(), job });
-    }
+async function recordEnrollmentRequest(body: { node_id: string; public_key: string; software_version: string },
+  store: CaptureNodeApiStore, now: () => number): Promise<Response> {
+  const requestID = await captureNodeBodyDigest(decodeBase64Url(body.public_key));
+  const fingerprint = requestID.slice(0, 32).match(/.{4}/g)?.join("-") ?? requestID.slice(0, 16);
+  const createdAt = now();
+  try {
+    const enrollment = await store.createEnrollmentRequest({
+      requestID, nodeID: body.node_id, publicKey: body.public_key, fingerprint,
+      softwareVersion: body.software_version, createdAt, expiresAt: createdAt + ENROLLMENT_TTL_MS,
+    });
+    return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, ...enrollment }, enrollment.status === "pending" ? 202 : 200);
+  } catch {
+    return json({ error: "enrollment request could not be recorded" }, 409);
+  }
+}
 
-    const completeMatch = url.pathname.match(/^\/v1\/capture-nodes\/jobs\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/complete\/(\d{1,12})$/);
-    if (completeMatch) {
-      if (request.method !== "POST") return methodNotAllowed("POST");
-      if (request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() !== "image/png") {
-        return json({ error: "image/png is required" }, 415);
-      }
-      if (!canPublishCapture(auth.principal)) return json({ error: "capture publish capability required" }, 403);
-      const generation = parsePositiveInteger(completeMatch[2]);
-      if (generation === null) return json({ error: "invalid capture generation" }, 400);
-      const job = await options.store.readOwnedJob(completeMatch[1], auth.principal.nodeID, generation);
-      if (!job) return json({ error: "capture assignment is no longer active" }, 409);
-      const png = validateCapturePng(read.bytes, {
-        width: job.render.viewport.width,
-        height: job.render.viewport.height,
-        maxBytes: CAPTURE_NODE_MAX_PNG_BYTES,
-      });
-      if (!png.ok) return json({ error: png.reason }, png.reason === "payload_too_large" ? 413 : 400);
-      const digest = await captureNodeBodyDigest(read.bytes);
-      const result = await options.store.complete(completeMatch[1], auth.principal.nodeID, generation, read.bytes, digest, now());
-      return completionResponse(result);
-    }
+async function handleSignedCaptureRequest(request: Request, path: string, route: CaptureNodeRoute,
+  options: CaptureNodeApiOptions, now: () => number): Promise<Response> {
+  if (request.method !== "POST") return methodNotAllowed("POST");
+  const maxBytes = route.kind === "complete" ? CAPTURE_NODE_MAX_PNG_BYTES : CAPTURE_NODE_MAX_JSON_BYTES;
+  const read = await readBoundedRequestBody(request, maxBytes);
+  if (read.ok === false) return json({ error: read.reason }, read.status);
+  const headers = signedHeaders(request);
+  if (!headers) return json({ error: "capture-node authentication required" }, 401);
+  const auth = await authenticateCaptureNodeRequest({
+    method: request.method, target: path, nodeID: headers.nodeID, timestamp: headers.timestamp,
+    nonce: headers.nonce, signature: headers.signature, body: read.bytes, now: now(),
+  }, (nodeID) => options.store.findNode(nodeID), options.store);
+  if (!auth.ok) return json({ error: "capture-node authentication failed" }, auth.reason === "node_unavailable" ? 403 : 401);
+  return dispatchSignedOperation(route, request, read.bytes, auth.principal, options.store, now);
+}
 
-    const failureMatch = url.pathname.match(/^\/v1\/capture-nodes\/jobs\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/failure$/);
-    if (failureMatch) {
-      if (request.method !== "POST") return methodNotAllowed("POST");
-      if (!isJson(request)) return json({ error: "application/json is required" }, 415);
-      if (!canClaimCapture(auth.principal)) return json({ error: "capture claim capability required" }, 403);
-      const data = parseJSON(read.bytes);
-      if (!isFailureRequest(data)) return json({ error: "invalid failure request" }, 400);
-      const result = await options.store.fail(failureMatch[1], auth.principal.nodeID, data, now());
-      return completionResponse(result);
-    }
+async function dispatchSignedOperation(route: CaptureNodeRoute, request: Request, bytes: Uint8Array,
+  principal: CaptureNodeAuthRecord,
+  store: CaptureNodeApiStore, now: () => number): Promise<Response> {
+  if (route.kind === "heartbeat") return handleHeartbeat(request, bytes, principal, store, now);
+  if (route.kind === "claim") return handleClaim(bytes, principal, store, now);
+  if (route.kind === "complete") return handleComplete(request, bytes, route, principal, store, now);
+  return handleFailure(request, bytes, route.jobID, principal, store, now);
+}
 
-    return json({ error: "not found" }, 404);
-  };
+async function handleHeartbeat(request: Request, bytes: Uint8Array, principal: CaptureNodeAuthRecord,
+  store: CaptureNodeApiStore, now: () => number): Promise<Response> {
+  if (!isJson(request)) return json({ error: "application/json is required" }, 415);
+  const data = parseJSON(bytes);
+  if (!isHeartbeatRequest(data)) return json({ error: "invalid heartbeat" }, 400);
+  const serverTime = now();
+  if (!await store.heartbeat(principal.nodeID, data, serverTime)) return json({ error: "capture node is unavailable" }, 403);
+  return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: serverTime, lease_seconds: 90, node_status: "approved" });
+}
+
+async function handleClaim(bytes: Uint8Array, principal: CaptureNodeAuthRecord, store: CaptureNodeApiStore,
+  now: () => number): Promise<Response> {
+  if (bytes.byteLength !== 0) return json({ error: "claim request body must be empty" }, 400);
+  if (!canClaimCapture(principal) || !canPublishCapture(principal)) return json({ error: "capture capability required" }, 403);
+  const serverTime = now();
+  const job = await store.claimNextJob(principal.nodeID, serverTime);
+  return json({ protocol_version: CAPTURE_NODE_PROTOCOL_VERSION, server_time: serverTime, job });
+}
+
+async function handleComplete(request: Request, bytes: Uint8Array, route: Extract<CaptureNodeRoute, { kind: "complete" }>,
+  principal: CaptureNodeAuthRecord, store: CaptureNodeApiStore, now: () => number): Promise<Response> {
+  if (!isPngRequest(request)) return json({ error: "image/png is required" }, 415);
+  if (!canPublishCapture(principal)) return json({ error: "capture publish capability required" }, 403);
+  const generation = parsePositiveInteger(route.generation);
+  const elapsedMs = parseNonNegativeInteger(route.elapsedMs);
+  if (generation === null) return json({ error: "invalid capture generation" }, 400);
+  if (elapsedMs === null || elapsedMs > 120_000) return json({ error: "invalid provider elapsed time" }, 400);
+  const job = await store.readOwnedJob(route.jobID, principal.nodeID, generation);
+  if (!job) return json({ error: "capture assignment is no longer active" }, 409);
+  const png = validateCapturePng(bytes, {
+    width: job.render.viewport.width, height: job.render.viewport.height, maxBytes: CAPTURE_NODE_MAX_PNG_BYTES,
+  });
+  if (png.ok === false) return json({ error: png.reason }, png.reason === "payload_too_large" ? 413 : 400);
+  const digest = await captureNodeBodyDigest(bytes);
+  return completionResponse(await store.complete(route.jobID, principal.nodeID, generation, bytes, digest, elapsedMs, now()));
+}
+
+async function handleFailure(request: Request, bytes: Uint8Array, jobID: string, principal: CaptureNodeAuthRecord,
+  store: CaptureNodeApiStore, now: () => number): Promise<Response> {
+  if (!isJson(request)) return json({ error: "application/json is required" }, 415);
+  if (!canClaimCapture(principal)) return json({ error: "capture claim capability required" }, 403);
+  const data = parseJSON(bytes);
+  if (!isFailureRequest(data)) return json({ error: "invalid failure request" }, 400);
+  return completionResponse(await store.fail(jobID, principal.nodeID, data, now()));
+}
+
+function isPngRequest(request: Request): boolean {
+  return request.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase() === "image/png";
 }
 
 function completionResponse(result: "published" | "recorded" | "stale" | "not_owned" | "node_unavailable"): Response {
@@ -176,37 +189,6 @@ function signedHeaders(request: Request) {
 
 function isJson(request: Request): boolean {
   return (request.headers.get("Content-Type") ?? "").split(";", 1)[0]?.trim().toLowerCase() === "application/json";
-}
-
-async function readBoundedBody(request: Request, maxBytes: number): Promise<
-  { ok: true; bytes: Uint8Array } | { ok: false; reason: "payload too large" | "invalid request body"; status: 400 | 413 }
-> {
-  const contentLength = request.headers.get("Content-Length");
-  if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) {
-    return { ok: false, reason: "payload too large", status: 413 };
-  }
-  if (!request.body) return { ok: true, bytes: new Uint8Array() };
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const part = await reader.read();
-      if (part.done) break;
-      total += part.value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        return { ok: false, reason: "payload too large", status: 413 };
-      }
-      chunks.push(part.value);
-    }
-  } catch {
-    return { ok: false, reason: "invalid request body", status: 400 };
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return { ok: true, bytes };
 }
 
 function parseJSON(bytes: Uint8Array): unknown {
@@ -249,6 +231,12 @@ function parsePositiveInteger(value: string | null): number | null {
   if (!value || !/^\d{1,12}$/.test(value)) return null;
   const result = Number(value);
   return Number.isSafeInteger(result) && result > 0 ? result : null;
+}
+
+function parseNonNegativeInteger(value: string | null): number | null {
+  if (value === null || !/^\d{1,6}$/.test(value)) return null;
+  const result = Number(value);
+  return Number.isSafeInteger(result) && result >= 0 ? result : null;
 }
 
 function methodNotAllowed(allowed: string): Response {

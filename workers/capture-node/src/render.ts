@@ -1,4 +1,5 @@
 import { chromium, type Browser } from "playwright";
+import type { CaptureRenderResult } from "../../device-sync/src/capture-provider.ts";
 import { validateCaptureNavigation, validateCaptureRenderSpec } from "../../device-sync/src/capture-node/egress-policy.ts";
 import { CAPTURE_NODE_MAX_PNG_BYTES, type AssignedCaptureJob, type CaptureNodeFailureCode } from "../../device-sync/src/capture-node/protocol.ts";
 import { validateCapturePng } from "../../device-sync/src/capture-node/png-validation.ts";
@@ -16,13 +17,14 @@ export async function renderAssignedCapture(
   configuredHosts: readonly string[],
   proxyServer: string,
   launch: typeof chromium.launch = chromium.launch,
-): Promise<Uint8Array> {
+): Promise<CaptureRenderResult> {
   if (job.protocol_version !== "v1" || !validateCaptureRenderSpec(job.render).ok ||
       job.render.allowed_hosts.some((host) => !configuredHosts.includes(host))) {
     throw new CaptureNodeRenderError("egress_denied");
   }
   if (!proxyServer.startsWith("http://")) throw new CaptureNodeRenderError("egress_denied");
 
+  const startedAt = performance.now();
   let browser: Browser | null = null;
   try {
     browser = await launch({
@@ -58,7 +60,12 @@ export async function renderAssignedCapture(
         width: job.render.viewport.width, height: job.render.viewport.height, maxBytes: CAPTURE_NODE_MAX_PNG_BYTES,
       });
       if (!validation.ok) throw new CaptureNodeRenderError("payload_invalid");
-      return bytes;
+      return {
+        png: bytes,
+        width: job.render.viewport.width,
+        height: job.render.viewport.height,
+        elapsed_ms: Math.max(0, Math.round(performance.now() - startedAt)),
+      };
     } finally {
       await context.close().catch(() => undefined);
     }

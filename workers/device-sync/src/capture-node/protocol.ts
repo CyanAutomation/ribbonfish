@@ -1,4 +1,5 @@
 import { sha256HexBytes } from "../crypto-primitives.ts";
+import type { CaptureRenderSpec } from "../capture-provider.ts";
 export { decodeBase64Url, encodeBase64Url } from "../device-signature.ts";
 
 export const CAPTURE_NODE_PROTOCOL_VERSION = "v1" as const;
@@ -13,13 +14,7 @@ export type CaptureNodeStatus = "pending" | "approved" | "paused" | "revoked";
 export type CaptureNodeRole = "capture_node";
 export type DevicePrincipalRole = CaptureNodeRole | "display_device" | "administrator";
 
-export interface CaptureRenderSpec {
-  url: string;
-  allowed_hosts: string[];
-  viewport: { width: number; height: number };
-  wait_for_selector: string | null;
-  timeout_ms: number;
-}
+export type { CaptureRenderSpec } from "../capture-provider.ts";
 
 export interface AssignedCaptureJob {
   protocol_version: typeof CAPTURE_NODE_PROTOCOL_VERSION;
@@ -27,6 +22,7 @@ export interface AssignedCaptureJob {
   capture_id: string;
   generation: number;
   lease_until: number;
+  provider_scope: string;
   render: CaptureRenderSpec;
 }
 
