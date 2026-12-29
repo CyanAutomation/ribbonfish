@@ -10,6 +10,7 @@ import { parseApiDashboardConfig, loadDashboardSources } from "./api-dashboard/i
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
 import { isPNG, storePngAsset, MAX_ASSET_BYTES } from "./asset-store.ts";
 import type { ApiHostRequestStats, DashboardDisplayModel, DashboardSource } from "./api-dashboard/model.ts";
+import { CaptureAdmissionPausedError, readCaptureAdmissionState } from "./capture-admission.ts";
 
 type CaptureEnv = ManagementBindings;
 type DueTarget = { capture_id: string; next_due_at: number; capture_type: string };
@@ -106,6 +107,36 @@ export class CaptureTargetNotAllowedError extends Error {
   }
 }
 
+async function insertCaptureJob(
+  env: CaptureEnv,
+  jobID: string,
+  captureID: string,
+  now: number,
+  scheduledDueAt: number | null,
+) {
+  try {
+    return await env.DB.prepare(
+      "INSERT OR IGNORE INTO capture_jobs (job_id, capture_id, status, attempts, created_at, validator_outcome, result_kind, scheduled_due_at, " +
+      "browser_ms_total, browser_ms_response_header, browser_ms_reserve, browser_ms_legacy_unknown) " +
+      "VALUES (?, ?, 'queued', 0, ?, 'unknown', 'screenshot', ?, 0, 0, 0, 0)",
+    ).bind(jobID, captureID, now, scheduledDueAt).run();
+  } catch (error) {
+    if ((error instanceof Error ? error.message : String(error)).includes("capture_admission_paused")) {
+      throw new CaptureAdmissionPausedError();
+    }
+    throw error;
+  }
+}
+
+async function captureDispatchSkip(env: CaptureEnv): Promise<{ reason?: string } | null> {
+  if (!env.CAPTURE_QUEUE || typeof env.CAPTURE_QUEUE.send !== "function") return {};
+  try {
+    return (await readCaptureAdmissionState(env)).paused ? { reason: "capture_admission_paused" } : null;
+  } catch {
+    return { reason: "capture_admission_unavailable" };
+  }
+}
+
 export async function enqueueCapture(captureID: string, env: CaptureEnv, { now = Date.now(), scheduled = false } = {}) {
   const target = await env.DB.prepare(
     "SELECT capture_id, url, capture_interval_seconds, enabled, next_due_at, capture_type FROM capture_targets WHERE capture_id = ?",
@@ -120,11 +151,7 @@ export async function enqueueCapture(captureID: string, env: CaptureEnv, { now =
   }
 
   const jobID = crypto.randomUUID();
-  const inserted = await env.DB.prepare(
-    "INSERT OR IGNORE INTO capture_jobs (job_id, capture_id, status, attempts, created_at, validator_outcome, result_kind, scheduled_due_at, " +
-    "browser_ms_total, browser_ms_response_header, browser_ms_reserve, browser_ms_legacy_unknown) " +
-    "VALUES (?, ?, 'queued', 0, ?, 'unknown', 'screenshot', ?, 0, 0, 0, 0)",
-  ).bind(jobID, captureID, now, scheduled ? target.next_due_at : null).run();
+  const inserted = await insertCaptureJob(env, jobID, captureID, now, scheduled ? target.next_due_at : null);
   if (inserted.meta?.changes !== 1) {
     const existing = await env.DB.prepare(
       "SELECT job_id, status FROM capture_jobs WHERE capture_id = ? AND status IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1",
@@ -141,7 +168,8 @@ export async function enqueueCapture(captureID: string, env: CaptureEnv, { now =
 }
 
 export async function dispatchDueCaptures(env: CaptureEnv, now = Date.now()) {
-  if (!env.CAPTURE_QUEUE || typeof env.CAPTURE_QUEUE.send !== "function") return { enqueued: 0, skipped: true };
+  const skip = await captureDispatchSkip(env);
+  if (skip) return { enqueued: 0, skipped: true, ...skip };
   await cleanupStaleAutomaticCaptureSkips(env, now);
   const pending = await env.DB.prepare(
     "SELECT COUNT(*) AS count FROM capture_jobs WHERE status IN ('queued', 'running')",

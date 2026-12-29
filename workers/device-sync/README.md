@@ -200,6 +200,11 @@ revision token so agents fetch the migrated rotation interval.
 `init:local` is only for a fresh local database. It applies `schema.sql` and
 records the migrations already represented by that schema. Production schema
 changes use `npm run migrate:management`.
+
+Migration `0030_capture_admission_hold.sql` adds the default-open durable
+maintenance hold that blocks new capture-job inserts while leaving accepted
+Queue work drainable. Its API, compatibility guarantees, and future drain
+procedure are documented in [`docs/capture-admission-hold.md`](docs/capture-admission-hold.md).
 Migrations `0006_asset_reconciliation.sql` and `0007_capture_validators.sql` add
 the asset registry and sweep cursors, then nullable source-validator metadata.
 Apply migrations with `npm run migrate:management` before deploying code that
@@ -315,6 +320,8 @@ digest with 200.
 | --- | --- |
 | `GET /admin/api/overview` | Devices, playlist revisions, current pointer, missing active assets, unresolved asset integrity issues, recent audit events, and capture usage forecast |
 | `GET /admin/api/capture-forecast` | Current daily Ribbonfish Browser Run usage, free-plan quota, and per-site forecast; read-only |
+| `GET /admin/api/capture-admission` | Read the durable maintenance hold; fails closed if control state is unavailable |
+| `PATCH /admin/api/capture-admission` | Pause or resume new capture admission with `{ "paused": boolean }`; real transitions are actor-attributed and audited |
 | `GET /admin/api/intervals` | Supported capture and rotation values and defaults |
 | `GET /admin/api/capture-decisions` | Latest non-pending decision for enabled capture targets; at most 1,000 rows |
 | `POST /admin/api/jev/capture-assessment` | Request an advisory assessment for `{capture_id}`; rate limited and recorded, with no schedule mutation |

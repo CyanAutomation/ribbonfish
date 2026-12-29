@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { dispatchCaptureOutbox, dispatchDueCaptures, enqueueCapture, handleCaptureQueue } from "./capture-workflow.ts";
+import { CaptureAdmissionPausedError } from "./capture-admission.ts";
 import worker, { fetchHandler, queueHandler, scheduledHandler } from "./index.ts";
 import { handleAdminRequest } from "./admin.ts";
 import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
@@ -254,6 +255,147 @@ test("manual capture run normalizes uppercase UUIDs before the database lookup",
   }
 });
 
+test("capture admission hold blocks new manual and scheduled jobs while queued work still drains", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env, messages } = environment(sqlite, {
+      async quickAction() {
+        return new Response(screenshot, { headers: { "Content-Type": "image/png" } });
+      },
+    });
+    const created = await createCapturePlaylist(env);
+    const captureID = created.body.captures[0].capture_id;
+    const accepted = messages[0];
+    const activation = await handleAdminRequest(await request("/admin/api/active-playlist", {
+      method: "PUT", body: { playlist_id: "operations", revision: created.body.revision },
+    }), env);
+    assert.equal(activation.status, 200);
+    const dueAt = Date.now() - 1;
+    sqlite.prepare("UPDATE capture_jobs SET queue_dispatch_after_at = NULL WHERE job_id = ?").run(accepted.job_id);
+    sqlite.prepare("UPDATE capture_targets SET next_due_at = ? WHERE capture_id = ?").run(dueAt, captureID);
+    messages.length = 0;
+    sqlite.prepare("UPDATE capture_admission_control SET paused = 1, changed_at = ?, changed_by = 'operator@example.test' WHERE singleton = 1")
+      .run(Date.now());
+
+    await assert.rejects(enqueueCapture(captureID, env), CaptureAdmissionPausedError);
+    const manual = await handleAdminRequest(await request(`/admin/api/captures/${captureID}/run`, {
+      method: "POST", body: {},
+    }), env);
+    assert.equal(manual.status, 503);
+    assert.deepEqual(await manual.json(), {
+      error: "capture_admission_paused",
+      message: "Capture admission is paused for maintenance; existing capture jobs continue to drain.",
+    });
+
+    const scheduled = await dispatchDueCaptures(env, dueAt + 1);
+    assert.deepEqual(scheduled, { enqueued: 0, skipped: true, reason: "capture_admission_paused" });
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_jobs WHERE capture_id = ?").get(captureID).count, 1,
+      "a held tick does not create another durable job");
+    assert.equal(messages.length, 0, "scheduled admission does not publish a new queue message while held");
+
+    const outbox = await dispatchCaptureOutbox(env, dueAt + 1);
+    assert.equal(outbox.enqueued, 1, "the durable outbox continues publishing previously accepted work");
+    assert.deepEqual(messages, [accepted]);
+
+    const message = { body: accepted, acked: false, ack() { this.acked = true; }, retry() { throw new Error("accepted work should drain"); } };
+    await handleCaptureQueue({ messages: [message] }, env);
+    assert.equal(message.acked, true, "accepted queue work remains consumable while new admissions are held");
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(accepted.job_id).status, "succeeded");
+
+    sqlite.prepare("UPDATE capture_targets SET next_due_at = ? WHERE capture_id = ?").run(dueAt + 2, captureID);
+    sqlite.prepare("UPDATE capture_admission_control SET paused = 0, changed_at = ?, changed_by = 'operator@example.test' WHERE singleton = 1")
+      .run(Date.now());
+    const resumed = await dispatchDueCaptures(env, dueAt + 2);
+    assert.deepEqual(resumed, { enqueued: 1, skipped: false });
+    assert.equal(messages.length, 2, "due work is admitted again after the hold is released");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("capture admission control API is Access protected, durable, idempotent, and audited only for transitions", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env } = environment(sqlite);
+    env.ADMIN_ACCESS_REQUIRED = "true";
+    env.ADMIN_ALLOWED_EMAILS = "operator@example.test";
+    const path = "/admin/api/capture-admission";
+    const anonymous = await handleAdminRequest(await request(path), env);
+    assert.equal(anonymous.status, 401);
+
+    const ctx = { access: { async getIdentity() { return { email: "operator@example.test" }; } } };
+    const initial = await handleAdminRequest(await request(path), env, ctx);
+    assert.equal(initial.status, 200, await initial.clone().text());
+    assert.equal((await initial.json()).paused, false, "migration defaults to normal admission");
+
+    const pause = await handleAdminRequest(await request(path, { method: "PATCH", body: { paused: true } }), env, ctx);
+    assert.equal(pause.status, 200, await pause.clone().text());
+    assert.deepEqual(await pause.json(), {
+      paused: true,
+      changed: true,
+      changed_at: sqlite.prepare("SELECT changed_at FROM capture_admission_control WHERE singleton = 1").get().changed_at,
+      changed_by: "operator@example.test",
+    });
+    const repeated = await handleAdminRequest(await request(path, { method: "PATCH", body: { paused: true } }), env, ctx);
+    assert.equal((await repeated.json()).changed, false);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE event_type = 'capture.admission_paused'").get().count, 1);
+
+    const invalid = await handleAdminRequest(await request(path, { method: "PATCH", body: { paused: false, extra: true } }), env, ctx);
+    assert.equal(invalid.status, 400);
+    const resume = await handleAdminRequest(await request(path, { method: "PATCH", body: { paused: false } }), env, ctx);
+    assert.equal((await resume.json()).paused, false);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM audit_events WHERE event_type = 'capture.admission_resumed'").get().count, 1);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("capture admission API fails closed if its durable singleton row is missing", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env } = environment(sqlite);
+    sqlite.prepare("DELETE FROM capture_admission_control WHERE singleton = 1").run();
+    const response = await handleAdminRequest(await request("/admin/api/capture-admission"), env);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+      error: "capture_admission_control_unavailable",
+      message: "Capture admission control is unavailable; new capture requests are blocked.",
+    });
+    const site = await registerCaptureSite(env, "https://example.com/held-without-control", 900);
+    const manual = await handleAdminRequest(await request(`/admin/api/captures/${site.body.capture_id}/run`, {
+      method: "POST", body: {},
+    }), env);
+    assert.equal(manual.status, 503);
+    assert.deepEqual(await manual.json(), {
+      error: "capture_admission_control_unavailable",
+      message: "Capture admission control is unavailable; new capture requests are blocked.",
+    });
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_jobs").get().count, 0);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("playlist-triggered initial capture dispatch respects the durable admission hold", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env, messages } = environment(sqlite);
+    const site = await registerCaptureSite(env, "https://example.com/held-playlist", 900);
+    assert.equal(site.response.status, 200);
+    sqlite.prepare("UPDATE capture_admission_control SET paused = 1 WHERE singleton = 1").run();
+    const playlist = await handleAdminRequest(await request("/admin/api/playlists", {
+      method: "POST",
+      body: { id: "held-operations", rotation_interval: "90s", assets: [], captures: [{ capture_id: site.body.capture_id }] },
+    }), env);
+    assert.equal(playlist.status, 201, await playlist.clone().text());
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_jobs").get().count, 0,
+      "saving the playlist does not admit its initial capture while the hold is active");
+    assert.equal(messages.length, 0, "playlist dispatch does not publish a new Queue message");
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("scheduled recovery restages expired capture leases and dispatches the same job to the capture queue", async () => {
   const sqlite = await freshDatabase();
   try {
@@ -410,6 +552,7 @@ test("dead-letter messages stage bounded recovery and never execute captures", a
     const created = await createCapturePlaylist(env);
     const original = messages.shift();
     const now = Date.now();
+    sqlite.prepare("UPDATE capture_admission_control SET paused = 1 WHERE singleton = 1").run();
     sqlite.prepare(
       "UPDATE capture_jobs SET status = 'queued', attempts = 3, retry_cycle_attempts = 3, lease_until = NULL WHERE job_id = ?",
     ).run(original.job_id);
@@ -432,8 +575,12 @@ test("dead-letter messages stage bounded recovery and never execute captures", a
     });
     assert.ok(retryAt >= now + 60_000 && retryAt <= now + 61_000);
 
-    await scheduledHandler({ scheduledTime: retryAt }, env);
+    const scheduled = await scheduledHandler({ scheduledTime: retryAt }, env);
     assert.deepEqual(messages, [{ job_id: original.job_id }]);
+    assert.equal(scheduled.dispatched_capture_jobs, 1, "the D1 outbox drains an already accepted retry while admission is held");
+    assert.equal(scheduled.reason, "capture_admission_paused", "new scheduled admission remains blocked during the drain");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_jobs").get().count, 1,
+      "dead-letter recovery reuses its durable job instead of admitting another one");
   } finally {
     sqlite.close();
   }

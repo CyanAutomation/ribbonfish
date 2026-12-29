@@ -9,6 +9,12 @@ import { hasExactKeys, hasOnlyKeys, isRecord, isString } from "./validation.ts";
 import { readAdminJSON as readJSON } from "./admin-request.ts";
 import { parseMetadata } from "./admin-metadata.ts";
 import { auditStatement } from "./admin-audit.ts";
+import {
+  CaptureAdmissionControlUnavailableError,
+  CaptureAdmissionPausedError,
+  readCaptureAdmissionState,
+  updateCaptureAdmissionState,
+} from "./capture-admission.ts";
 import { createApiDashboard, readApiDashboards, updateApiDashboard } from "./admin-api-dashboards.ts";
 import {
   configuredCaptureReserveMs,
@@ -145,6 +151,7 @@ async function handleAdminStaticRoute({ request, url, env }: AdminRouteContext):
 async function dispatchAdminApiRoute(context: AdminRouteContext): Promise<Response> {
   const routes: AdminApiRoute[] = [
     handleAdminReadRoutes,
+    handleAdminAdmissionRoutes,
     handleAdminEnrollmentRoutes,
     handleAdminDashboardRoutes,
     handleAdminCaptureRoutes,
@@ -262,6 +269,41 @@ async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteC
     default:
       return null;
   }
+}
+
+async function handleAdminAdmissionRoutes({ request, url, env, actorID }: AdminRouteContext): Promise<Response | null> {
+  if (url.pathname === "/admin/api/capture-admission") {
+    try {
+      if (request.method === "GET") {
+        return await withAdminMethod(request, "GET", async () => jsonResponse(await readCaptureAdmissionState(env)));
+      }
+      if (request.method === "PATCH") {
+        return await withAdminMethod(request, "PATCH", async () => {
+          const data = await readJSON(request);
+          if (!hasExactKeys(data, ["paused"]) || typeof data.paused !== "boolean") {
+            throw new HTTPError(400, "request body must contain only a boolean paused field");
+          }
+          return jsonResponse(await updateCaptureAdmissionState(env, data.paused, actorID));
+        });
+      }
+      return methodNotAllowed("GET, PATCH");
+    } catch (error) {
+      const response = captureAdmissionErrorResponse(error);
+      if (response) return response;
+      throw error;
+    }
+  }
+  return null;
+}
+
+function captureAdmissionErrorResponse(error: unknown): Response | null {
+  if (error instanceof CaptureAdmissionPausedError) {
+    return jsonResponse({ error: "capture_admission_paused", message: "Capture admission is paused for maintenance; existing capture jobs continue to drain." }, 503);
+  }
+  if (error instanceof CaptureAdmissionControlUnavailableError) {
+    return jsonResponse({ error: "capture_admission_control_unavailable", message: "Capture admission control is unavailable; new capture requests are blocked." }, 503);
+  }
+  return null;
 }
 
 async function recordJevAssessmentFailure(
@@ -419,19 +461,26 @@ async function handleAdminCaptureRoutes({ request, url, env, actorID }: AdminRou
   }
   const runMatch = url.pathname.match(/^\/admin\/api\/captures\/([0-9a-f-]{36})\/run$/i);
   if (runMatch) {
-    return await withAdminMethod(request, "POST", async () => {
-      let result;
-      try {
-        result = await enqueueCapture(runMatch[1].toLowerCase(), env);
-      } catch (error) {
-        if (error instanceof CaptureTargetNotAllowedError) throw new HTTPError(409, error.message);
-        throw new HTTPError(503, "Capture could not be queued. Check the capture queue configuration and try again.");
-      }
-      if (!result) throw new HTTPError(404, "That webpage capture is no longer available.");
-      return jsonResponse({ job_id: result.job_id, status: result.status }, 202);
-    });
+    return await withAdminMethod(request, "POST", () => requestManualCaptureRun(runMatch[1].toLowerCase(), env));
   }
   return null;
+}
+
+async function requestManualCaptureRun(captureID: string, env: WorkerEnvironment): Promise<Response> {
+  let result;
+  try {
+    if ((await readCaptureAdmissionState(env)).paused) {
+      return captureAdmissionErrorResponse(new CaptureAdmissionPausedError())!;
+    }
+    result = await enqueueCapture(captureID, env);
+  } catch (error) {
+    if (error instanceof CaptureTargetNotAllowedError) throw new HTTPError(409, error.message);
+    const admissionResponse = captureAdmissionErrorResponse(error);
+    if (admissionResponse) return admissionResponse;
+    throw new HTTPError(503, "Capture could not be queued. Check the capture queue configuration and try again.");
+  }
+  if (!result) throw new HTTPError(404, "That webpage capture is no longer available.");
+  return jsonResponse({ job_id: result.job_id, status: result.status }, 202);
 }
 
 async function handleAdminAssetRoutes({ request, url, env, actorID }: AdminRouteContext): Promise<Response | null> {
