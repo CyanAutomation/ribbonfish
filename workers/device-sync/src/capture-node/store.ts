@@ -41,6 +41,88 @@ type OwnedJobRow = {
   wait_for_selector: string | null;
 };
 
+type ActiveCaptureNodeFailure = {
+  retry_cycle_attempts: number;
+  capture_id: string;
+  capture_interval_seconds: number;
+};
+
+function readActiveCaptureNodeFailure(
+  db: D1Database,
+  jobID: string,
+  nodeID: string,
+  request: CaptureNodeFailureRequest,
+  now: number,
+) {
+  return db.prepare(
+    "SELECT j.retry_cycle_attempts, j.capture_id, t.capture_interval_seconds FROM capture_jobs j " +
+    "JOIN capture_targets t ON t.capture_id = j.capture_id JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
+    "JOIN capture_execution_slot s ON s.singleton = 1 JOIN capture_nodes n ON n.node_id = l.node_id " +
+    "WHERE j.job_id = ? AND j.status = 'running' AND j.execution_generation = ? AND j.lease_until > ? " +
+    "AND l.node_id = ? AND l.generation = ? AND l.status = 'leased' AND l.lease_until > ? " +
+    "AND n.status = 'approved' AND s.owner_type = 'capture_node' AND s.owner_id = j.job_id " +
+    "AND s.generation = j.execution_generation AND s.lease_until > ? AND t.capture_provider = 'capture_node' " +
+    "AND t.capture_node_id = l.node_id",
+  ).bind(jobID, request.generation, now, nodeID, request.generation, now, now)
+    .first<ActiveCaptureNodeFailure>();
+}
+
+function captureNodeFailureStatements(
+  db: D1Database,
+  input: {
+    jobID: string;
+    nodeID: string;
+    request: CaptureNodeFailureRequest;
+    active: ActiveCaptureNodeFailure;
+    committedAt: number;
+    error: string;
+    failureAttemptID: string;
+    plan: CaptureNodeFailurePlan;
+  },
+) {
+  const { jobID, nodeID, request, active, committedAt, error, failureAttemptID, plan } = input;
+  return [
+    db.prepare(
+      "UPDATE capture_node_job_leases SET status = 'failed', finished_at = ?, failure_code = ?, failure_attempt_id = ? " +
+      "WHERE job_id = ? AND node_id = ? AND generation = ? AND status = 'leased' AND lease_until > ? " +
+      "AND EXISTS (SELECT 1 FROM capture_jobs j JOIN capture_nodes n ON n.node_id = capture_node_job_leases.node_id " +
+      "JOIN capture_targets t ON t.capture_id = j.capture_id JOIN capture_execution_slot s ON s.singleton = 1 " +
+      "WHERE j.job_id = capture_node_job_leases.job_id AND j.status = 'running' " +
+      "AND j.execution_generation = capture_node_job_leases.generation AND j.lease_until > ? " +
+      "AND n.status = 'approved' AND t.capture_provider = 'capture_node' AND t.capture_node_id = capture_node_job_leases.node_id " +
+      "AND s.owner_type = 'capture_node' AND s.owner_id = j.job_id AND s.generation = j.execution_generation AND s.lease_until > ?)",
+    ).bind(committedAt, request.code, failureAttemptID, jobID, nodeID, request.generation,
+      committedAt, committedAt, committedAt),
+    db.prepare(
+      "UPDATE capture_jobs SET status = ?, finished_at = ?, lease_until = NULL, retry_after_at = ?, " +
+      "queue_dispatch_attempts = 0, queue_dispatch_after_at = NULL, queue_dispatch_lease_until = NULL, error = ? " +
+      "WHERE job_id = ? AND status = 'running' AND execution_generation = ? AND lease_until > ? " +
+      "AND EXISTS (SELECT 1 FROM capture_node_job_leases l JOIN capture_nodes n ON n.node_id = l.node_id " +
+      "JOIN capture_execution_slot s ON s.singleton = 1 JOIN capture_targets t ON t.capture_id = capture_jobs.capture_id " +
+      "WHERE l.job_id = capture_jobs.job_id AND l.node_id = ? AND l.generation = capture_jobs.execution_generation " +
+      "AND l.status = 'failed' AND l.failure_attempt_id = ? AND l.failure_code = ? AND l.finished_at = ? " +
+      "AND l.lease_until > ? AND n.status = 'approved' " +
+      "AND s.owner_type = 'capture_node' AND s.owner_id = capture_jobs.job_id AND s.generation = capture_jobs.execution_generation " +
+      "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id)",
+    ).bind(plan.status, plan.finishedAt, plan.retryAfterAt, error,
+      jobID, request.generation, committedAt, nodeID, failureAttemptID, request.code, committedAt,
+      committedAt, committedAt),
+    db.prepare(
+      "UPDATE capture_targets SET last_attempt_at = ?, last_error = ?, " +
+      "failure_count = failure_count + ?, next_due_at = CASE WHEN ? = 1 THEN next_due_at ELSE ? END " +
+      "WHERE capture_id = ? AND EXISTS (SELECT 1 FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
+      "WHERE j.job_id = ? AND j.status = ? AND j.execution_generation = ? AND j.error = ? " +
+      "AND l.node_id = ? AND l.generation = j.execution_generation AND l.status = 'failed' " +
+      "AND l.failure_attempt_id = ? AND l.failure_code = ? AND l.finished_at = ?)",
+    ).bind(committedAt, error, plan.failureCountDelta, plan.retry ? 1 : 0, plan.nextDueAt,
+      active.capture_id, jobID, plan.status, request.generation, error, nodeID, failureAttemptID, request.code, committedAt),
+  ];
+}
+
+function captureNodeFailureCommitSucceeded(results: Array<{ meta?: { changes?: number } }>) {
+  return results[0]?.meta?.changes === 1 && results[1]?.meta?.changes === 1 && results[2]?.meta?.changes === 1;
+}
+
 export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManagementStore {
   private readonly env: CaptureNodeStoreEnvironment;
 
@@ -147,45 +229,16 @@ export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManag
   }
 
   async fail(jobID: string, nodeID: string, request: CaptureNodeFailureRequest, now: number) {
-    const active = await this.env.DB.prepare(
-      "SELECT j.retry_cycle_attempts, j.capture_id, t.capture_interval_seconds FROM capture_jobs j " +
-      "JOIN capture_targets t ON t.capture_id = j.capture_id JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
-      "JOIN capture_execution_slot s ON s.singleton = 1 JOIN capture_nodes n ON n.node_id = l.node_id " +
-      "WHERE j.job_id = ? AND j.status = 'running' AND j.execution_generation = ? AND j.lease_until > ? " +
-      "AND l.node_id = ? AND l.generation = ? AND l.status = 'leased' AND l.lease_until > ? " +
-      "AND n.status = 'approved' AND s.owner_type = 'capture_node' AND s.owner_id = j.job_id " +
-      "AND s.generation = j.execution_generation AND s.lease_until > ? AND t.capture_provider = 'capture_node' " +
-      "AND t.capture_node_id = l.node_id",
-    ).bind(jobID, request.generation, now, nodeID, request.generation, now, now)
-      .first<{ retry_cycle_attempts: number; capture_id: string; capture_interval_seconds: number }>();
+    const active = await readActiveCaptureNodeFailure(this.env.DB, jobID, nodeID, request, now);
     if (!active) return "stale" as const;
-    const plan = captureNodeFailurePlan(active.retry_cycle_attempts, request.code, now, active.capture_interval_seconds);
+    const committedAt = Math.max(now, Date.now());
+    const plan = captureNodeFailurePlan(active.retry_cycle_attempts, request.code, committedAt, active.capture_interval_seconds);
     const error = `Capture node failure: ${request.code}`;
-    const result = await this.env.DB.batch([
-      this.env.DB.prepare(
-        "UPDATE capture_jobs SET status = ?, finished_at = ?, lease_until = NULL, retry_after_at = ?, " +
-        "queue_dispatch_attempts = 0, queue_dispatch_after_at = NULL, queue_dispatch_lease_until = NULL, error = ? " +
-        "WHERE job_id = ? AND status = 'running' AND execution_generation = ? AND EXISTS (" +
-        "SELECT 1 FROM capture_node_job_leases l JOIN capture_nodes n ON n.node_id = l.node_id " +
-        "JOIN capture_execution_slot s ON s.singleton = 1 JOIN capture_targets t ON t.capture_id = capture_jobs.capture_id " +
-        "WHERE l.job_id = capture_jobs.job_id AND l.node_id = ? AND l.generation = capture_jobs.execution_generation " +
-        "AND l.status = 'leased' AND l.lease_until > ? AND n.status = 'approved' " +
-        "AND s.owner_type = 'capture_node' AND s.owner_id = capture_jobs.job_id AND s.generation = capture_jobs.execution_generation " +
-        "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id)",
-      ).bind(plan.status, plan.finishedAt, plan.retryAfterAt, error,
-        jobID, request.generation, nodeID, now, now),
-      this.env.DB.prepare(
-        "UPDATE capture_node_job_leases SET failure_code = ? WHERE job_id = ? AND node_id = ? AND generation = ? " +
-        "AND status IN ('expired', 'failed')",
-      ).bind(request.code, jobID, nodeID, request.generation),
-      this.env.DB.prepare(
-        "UPDATE capture_targets SET last_attempt_at = ?, last_error = ?, " +
-        "failure_count = failure_count + ?, next_due_at = CASE WHEN ? = 1 THEN next_due_at ELSE ? END " +
-        "WHERE capture_id = ? AND EXISTS (SELECT 1 FROM capture_jobs WHERE job_id = ? AND status = ? AND execution_generation = ?)",
-      ).bind(now, error, plan.failureCountDelta, plan.retry ? 1 : 0, plan.nextDueAt,
-        active.capture_id, jobID, plan.status, request.generation),
-    ]);
-    return result[0]?.meta?.changes === 1 ? "recorded" as const : "stale" as const;
+    const failureAttemptID = crypto.randomUUID();
+    const result = await this.env.DB.batch(captureNodeFailureStatements(this.env.DB, {
+      jobID, nodeID, request, active, committedAt, error, failureAttemptID, plan,
+    }));
+    return captureNodeFailureCommitSucceeded(result) ? "recorded" as const : "stale" as const;
   }
 
   async listNodes(now: number): Promise<CaptureNodeManagementSummary[]> {

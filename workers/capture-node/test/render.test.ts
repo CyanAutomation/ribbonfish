@@ -60,7 +60,9 @@ test("render uses a fresh sandboxed browser context, enforces per-request hosts,
   assert.equal(output.height, 240);
   assert.ok(output.elapsed_ms >= 0);
   assert.deepEqual(observed.launchOptions?.proxy, { server: "http://capture-egress:3128" });
+  assert.equal(observed.launchOptions?.chromiumSandbox, true, "the production launch path must explicitly enable Chromium sandboxing");
   assert.equal((observed.launchOptions?.args as string[]).includes("--no-sandbox"), false);
+  assert.equal((observed.launchOptions?.args as string[]).includes("--disable-setuid-sandbox"), false);
   assert.equal(continued, 1);
   assert.equal(aborted, 0);
   assert.equal(contextClosed, 1);

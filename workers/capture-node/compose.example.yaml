@@ -15,7 +15,7 @@ services:
     mem_limit: 256m
     cpus: 0.25
     pids_limit: 32
-    tmpfs: [/tmp:rw,noexec,nosuid,size=32m]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m"]
     expose: ["3128"]
     networks: [capture_internal, capture_outbound]
 
@@ -44,7 +44,7 @@ services:
     cpus: 2.0
     pids_limit: 128
     shm_size: 256m
-    tmpfs: [/tmp:rw,nosuid,size=256m]
+    tmpfs: ["/tmp:rw,nosuid,size=256m"]
     secrets:
       - source: capture_node_key
         target: capture-node-ed25519

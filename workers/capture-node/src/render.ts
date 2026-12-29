@@ -12,6 +12,16 @@ export class CaptureNodeRenderError extends Error {
   }
 }
 
+export function launchCaptureBrowser(proxyServer?: string, launch: typeof chromium.launch = chromium.launch): Promise<Browser> {
+  return launch({
+    headless: true,
+    chromiumSandbox: true,
+    ...(proxyServer ? { proxy: { server: proxyServer } } : {}),
+    timeout: 10_000,
+    args: ["--disable-dev-shm-usage"],
+  });
+}
+
 export async function renderAssignedCapture(
   job: AssignedCaptureJob,
   configuredHosts: readonly string[],
@@ -27,12 +37,7 @@ export async function renderAssignedCapture(
   const startedAt = performance.now();
   let browser: Browser | null = null;
   try {
-    browser = await launch({
-      headless: true,
-      proxy: { server: proxyServer },
-      timeout: 10_000,
-      args: ["--disable-dev-shm-usage"],
-    });
+    browser = await launchCaptureBrowser(proxyServer, launch);
     const context = await browser.newContext({
       viewport: { width: job.render.viewport.width, height: job.render.viewport.height },
       serviceWorkers: "block",

@@ -390,6 +390,7 @@ CREATE TABLE IF NOT EXISTS capture_node_job_leases (
   finished_at INTEGER,
   completion_attempt_id TEXT,
   completion_sha256 TEXT CHECK (completion_sha256 IS NULL OR length(completion_sha256) = 64),
+  failure_attempt_id TEXT,
   failure_code TEXT CHECK (failure_code IS NULL OR failure_code IN (
     'browser_launch_failed', 'navigation_failed', 'selector_timeout', 'capture_timeout', 'egress_denied', 'payload_invalid', 'internal_error'
   )),
@@ -402,6 +403,8 @@ CREATE INDEX IF NOT EXISTS capture_node_job_leases_node_status_idx ON capture_no
 CREATE INDEX IF NOT EXISTS capture_node_job_leases_capture_idx ON capture_node_job_leases(capture_id, assigned_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS capture_node_job_completion_attempt_idx
   ON capture_node_job_leases(completion_attempt_id) WHERE completion_attempt_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS capture_node_job_failure_attempt_idx
+  ON capture_node_job_leases(failure_attempt_id) WHERE failure_attempt_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS capture_execution_slot (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -451,7 +454,7 @@ BEGIN
   ON CONFLICT(job_id) DO UPDATE SET capture_id = excluded.capture_id, node_id = excluded.node_id,
     generation = excluded.generation, status = 'leased', assigned_at = excluded.assigned_at,
     lease_until = excluded.lease_until, finished_at = NULL, failure_code = NULL,
-    completion_attempt_id = NULL, completion_sha256 = NULL;
+    completion_attempt_id = NULL, completion_sha256 = NULL, failure_attempt_id = NULL;
 END;
 
 CREATE TRIGGER IF NOT EXISTS capture_jobs_release_execution_slot

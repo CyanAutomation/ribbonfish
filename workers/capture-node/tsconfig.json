@@ -10,5 +10,5 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "../device-sync/src/capture-node/protocol.ts", "../device-sync/src/capture-node/egress-policy.ts", "../device-sync/src/capture-node/png-validation.ts", "../device-sync/src/crypto-primitives.ts"]
+  "include": ["src/**/*.ts", "scripts/**/*.ts", "test/**/*.ts", "../device-sync/src/capture-node/protocol.ts", "../device-sync/src/capture-node/egress-policy.ts", "../device-sync/src/capture-node/png-validation.ts", "../device-sync/src/crypto-primitives.ts"]
 }

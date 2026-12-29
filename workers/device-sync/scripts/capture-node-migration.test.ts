@@ -5,6 +5,7 @@ import test from "node:test";
 
 const migration = await readFile(new URL("../migrations/0030_capture_nodes.sql", import.meta.url), "utf8");
 const completionMigration = await readFile(new URL("../migrations/0031_capture_node_completion_witness.sql", import.meta.url), "utf8");
+const failureMigration = await readFile(new URL("../migrations/0032_capture_node_failure_witness.sql", import.meta.url), "utf8");
 
 function migrationDatabase() {
   const database = new DatabaseSync(":memory:");
@@ -32,6 +33,7 @@ function migrationDatabase() {
     INSERT INTO capture_history VALUES ('browser-1', 'job-1', 'a', 10, 20);
     ${migration}
     ${completionMigration}
+    ${failureMigration}
   `);
   database.prepare(`INSERT INTO capture_nodes (node_id, public_key, fingerprint, status, software_version,
     created_at, approved_at, approved_by, last_heartbeat_at, available) VALUES (?, ?, ?, 'approved', ?, ?, ?, ?, ?, 1)`).run(
@@ -128,7 +130,27 @@ test("capture-node completion witness is one-shot and cleared only for a new lea
     assert.equal(database.prepare("SELECT completion_attempt_id FROM capture_node_job_leases WHERE job_id = 'job-1'").get()?.completion_attempt_id, "attempt-1");
     database.prepare("UPDATE capture_jobs SET status = 'queued', lease_until = NULL WHERE job_id = 'job-1'").run();
     database.prepare("UPDATE capture_jobs SET status = 'running', started_at = 1002, lease_until = 200002 WHERE job_id = 'job-1'").run();
-    const lease = database.prepare("SELECT generation, status, completion_attempt_id, completion_sha256 FROM capture_node_job_leases WHERE job_id = 'job-1'").get();
-    assert.deepEqual({ ...lease }, { generation: 2, status: "leased", completion_attempt_id: null, completion_sha256: null });
+    const lease = database.prepare("SELECT generation, status, completion_attempt_id, completion_sha256, failure_attempt_id FROM capture_node_job_leases WHERE job_id = 'job-1'").get();
+    assert.deepEqual({ ...lease }, {
+      generation: 2, status: "leased", completion_attempt_id: null, completion_sha256: null, failure_attempt_id: null,
+    });
+  } finally { database.close(); }
+});
+
+test("capture-node failure witness is a unique one-shot and clears only on a new generation", () => {
+  const database = migrationDatabase();
+  try {
+    selectCaptureNode(database);
+    database.prepare("UPDATE capture_nodes SET available = 1, last_heartbeat_at = 1000 WHERE node_id = 'node-1'").run();
+    database.prepare("UPDATE capture_jobs SET status = 'running', started_at = 1000, lease_until = 200000 WHERE job_id = 'job-1'").run();
+    database.prepare("UPDATE capture_node_job_leases SET status = 'failed', finished_at = 1001, failure_code = 'internal_error', failure_attempt_id = 'failure-1' WHERE job_id = 'job-1'").run();
+    database.prepare("INSERT INTO capture_jobs (job_id, capture_id) VALUES ('job-2', 'browser-1')").run();
+    assert.throws(() => database.prepare("INSERT INTO capture_node_job_leases (job_id, capture_id, node_id, generation, status, assigned_at, lease_until, finished_at, failure_code, failure_attempt_id) " +
+      "VALUES ('job-2', 'browser-1', 'node-1', 1, 'failed', 1000, 200000, 1001, 'internal_error', 'failure-1')").run(),
+      /UNIQUE constraint failed/);
+    database.prepare("UPDATE capture_jobs SET status = 'queued', lease_until = NULL WHERE job_id = 'job-1'").run();
+    database.prepare("UPDATE capture_jobs SET status = 'running', started_at = 1002, lease_until = 200002 WHERE job_id = 'job-1'").run();
+    const lease = database.prepare("SELECT status, failure_code, failure_attempt_id FROM capture_node_job_leases WHERE job_id = 'job-1'").get();
+    assert.deepEqual({ ...lease }, { status: "leased", failure_code: null, failure_attempt_id: null });
   } finally { database.close(); }
 });

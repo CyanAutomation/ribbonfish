@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { dispatchCaptureOutbox, dispatchDueCaptures, enqueueCapture, handleCaptureQueue } from "./capture-workflow.ts";
+import { cleanupExpiredCaptures, dispatchCaptureOutbox, dispatchDueCaptures, enqueueCapture, handleCaptureQueue } from "./capture-workflow.ts";
 import {
   CaptureAdmissionControlInvalidError,
   CaptureAdmissionControlMissingError,
@@ -2879,10 +2879,24 @@ test("multiple approved Archerfish agents coexist but only the explicitly assign
       capture_provider: "capture_node", capture_node_id: nodeID, provider_elapsed_ms: 1234,
       provider_elapsed_source: "capture_node", browser_ms: 0,
     });
-    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID).status, "succeeded");
+    assert.deepEqual({ ...sqlite.prepare("SELECT status, result_kind FROM capture_jobs WHERE job_id = ?").get(jobID) },
+      { status: "succeeded", result_kind: "screenshot" });
     assert.equal(sqlite.prepare("SELECT owner_id FROM capture_execution_slot WHERE singleton = 1").get().owner_id, null);
     assert.ok(objects.has(`assets/${digest}`));
     assert.equal(browserCalls, 0);
+
+    await cleanupExpiredCaptures(env, Date.now() + 31 * 24 * 60 * 60 * 1000);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history WHERE job_id = ?").get(jobID).count, 0,
+      "ordinary history retention may remove an expired screenshot history row");
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID).status, "succeeded");
+    assert.equal(sqlite.prepare("SELECT status FROM capture_node_job_leases WHERE job_id = ?").get(jobID).status, "completed");
+    assert.equal(sqlite.prepare("SELECT current_sha256 FROM capture_targets WHERE capture_id = ?").get(captureID).current_sha256, null);
+    assert.equal(sqlite.prepare("SELECT state FROM managed_assets WHERE sha256 = ?").get(digest)?.state, undefined,
+      "retention removes the managed asset record only after history and current references are gone");
+    assert.equal(objects.has(`assets/${digest}`), false, "retention removes the unreferenced local screenshot object");
+    assert.throws(() => sqlite.prepare("DELETE FROM capture_targets WHERE capture_id = ?").run(captureID),
+      /FOREIGN KEY constraint failed/, "the durable job lease keeps its target identity protected from deletion");
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_node_job_leases WHERE job_id = ?").get(jobID).count, 1);
   } finally { sqlite.close(); }
 });
 
@@ -2897,6 +2911,149 @@ test("capture-node failure planning clamps the post-claim attempts invariant", a
     assert.equal(retry.status, "queued");
     assert.ok(Number.isSafeInteger(retry.retry_after_at) && retry.retry_after_at > failedAt,
       "attempts=0 must still produce a finite bounded retry time");
+  } finally { sqlite.close(); }
+});
+
+test("paused and revoked Archerfish agents cannot report a capture failure", async () => {
+  for (const status of ["paused", "revoked"] as const) {
+    const sqlite = await freshDatabase();
+    try {
+      const { store, nodeID, jobID, assignment } = await prepareCaptureNodeAssignment(sqlite);
+      sqlite.prepare("UPDATE capture_nodes SET status = ?, available = 0 WHERE node_id = ?").run(status, nodeID);
+      assert.equal(await store.fail(jobID, nodeID, {
+        generation: assignment!.generation, code: "internal_error",
+      }, Date.now()), "stale");
+      assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID).status, "running");
+      assert.deepEqual({ ...sqlite.prepare(
+        "SELECT status, failure_attempt_id FROM capture_node_job_leases WHERE job_id = ?",
+      ).get(jobID) }, { status: "expired", failure_attempt_id: null });
+      assert.equal(sqlite.prepare("SELECT last_error FROM capture_targets WHERE capture_id = ?")
+        .get(assignment!.capture_id).last_error, null);
+    } finally { sqlite.close(); }
+  }
+});
+
+test("simultaneous Archerfish failures have one witness and mutate the target once", async () => {
+  for (const codes of [
+    ["internal_error", "internal_error"] as const,
+    ["internal_error", "egress_denied"] as const,
+  ]) {
+    const sqlite = await freshDatabase();
+    try {
+      const { store, nodeID, jobID, assignment } = await prepareCaptureNodeAssignment(sqlite);
+      sqlite.prepare("UPDATE capture_jobs SET retry_cycle_attempts = 1 WHERE job_id = ?").run(jobID);
+      const lastGood = "8".repeat(64);
+      sqlite.prepare("UPDATE capture_targets SET current_sha256 = ?, current_size = 17 WHERE capture_id = ?")
+        .run(lastGood, assignment!.capture_id);
+      const before = { ...sqlite.prepare(
+        "SELECT last_error, failure_count, next_due_at, current_sha256 FROM capture_targets WHERE capture_id = ?",
+      ).get(assignment!.capture_id) };
+      const now = Date.now();
+      const results = await Promise.all(codes.map((code) => store.fail(jobID, nodeID, {
+        generation: assignment!.generation, code,
+      }, now)));
+      assert.deepEqual(results.filter((result) => result === "recorded").length, 1);
+      assert.deepEqual(results.filter((result) => result === "stale").length, 1);
+
+      const lease = { ...sqlite.prepare(
+        "SELECT status, failure_code, failure_attempt_id, finished_at FROM capture_node_job_leases WHERE job_id = ?",
+      ).get(jobID) };
+      assert.equal(lease.status, "failed");
+      assert.ok(typeof lease.failure_attempt_id === "string" && lease.failure_attempt_id.length > 0);
+      assert.ok(codes.includes(lease.failure_code));
+      assert.ok(Number.isSafeInteger(lease.finished_at));
+      const job = { ...sqlite.prepare("SELECT status, retry_after_at FROM capture_jobs WHERE job_id = ?").get(jobID) };
+      const target = { ...sqlite.prepare(
+        "SELECT last_error, failure_count, next_due_at, current_sha256 FROM capture_targets WHERE capture_id = ?",
+      ).get(assignment!.capture_id) };
+      assert.match(target.last_error, new RegExp(lease.failure_code));
+      assert.equal(target.current_sha256, lastGood, "failure handling keeps the last good screenshot active");
+      if (lease.failure_code === "egress_denied") {
+        assert.equal(job.status, "failed");
+        assert.equal(target.failure_count, before.failure_count + 1);
+      } else {
+        assert.equal(job.status, "queued");
+        assert.ok(job.retry_after_at > now);
+        assert.equal(target.failure_count, before.failure_count);
+      }
+      if (lease.failure_code === "egress_denied") assert.notEqual(target.next_due_at, before.next_due_at);
+      assert.equal(sqlite.prepare("SELECT owner_id FROM capture_execution_slot WHERE singleton = 1").get().owner_id, null);
+    } finally { sqlite.close(); }
+  }
+});
+
+test("Archerfish failure rechecks ownership and expiry at the final write", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { env, store, nodeID, jobID, assignment } = await prepareCaptureNodeAssignment(sqlite);
+    const before = { ...sqlite.prepare(
+      "SELECT last_error, failure_count, next_due_at FROM capture_targets WHERE capture_id = ?",
+    ).get(assignment!.capture_id) };
+    const originalBatch = env.DB.batch.bind(env.DB);
+    let expiredBeforeCommit = false;
+    env.DB.batch = async (statements) => {
+      if (!expiredBeforeCommit) {
+        expiredBeforeCommit = true;
+        const past = Date.now() - 1;
+        sqlite.prepare("UPDATE capture_jobs SET lease_until = ? WHERE job_id = ?").run(past, jobID);
+        sqlite.prepare("UPDATE capture_node_job_leases SET lease_until = ? WHERE job_id = ?").run(past, jobID);
+        sqlite.prepare("UPDATE capture_execution_slot SET lease_until = ? WHERE owner_id = ?").run(past, jobID);
+      }
+      return originalBatch(statements);
+    };
+
+    assert.equal(await store.fail(jobID, nodeID, {
+      generation: assignment!.generation, code: "internal_error",
+    }, Date.now()), "stale");
+    assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID).status, "running");
+    assert.equal(sqlite.prepare("SELECT status, failure_attempt_id FROM capture_node_job_leases WHERE job_id = ?")
+      .get(jobID).status, "leased");
+    assert.deepEqual({ ...sqlite.prepare(
+      "SELECT last_error, failure_count, next_due_at FROM capture_targets WHERE capture_id = ?",
+    ).get(assignment!.capture_id) }, before);
+  } finally { sqlite.close(); }
+});
+
+test("Archerfish completion racing a failure has one terminal owner and no mixed publication", async () => {
+  const sqlite = await freshDatabase();
+  try {
+    const { store, nodeID, jobID, assignment, objects } = await prepareCaptureNodeAssignment(sqlite);
+    const lastGood = "7".repeat(64);
+    sqlite.prepare("UPDATE capture_targets SET current_sha256 = ?, current_size = 17 WHERE capture_id = ?")
+      .run(lastGood, assignment!.capture_id);
+    objects.set(`assets/${lastGood}`, new Uint8Array([7]));
+    const digest = createHash("sha256").update(screenshot).digest("hex");
+    const results = await Promise.all([
+      store.complete(jobID, nodeID, assignment!.generation, screenshot, digest, 1234, Date.now()),
+      store.fail(jobID, nodeID, { generation: assignment!.generation, code: "egress_denied" }, Date.now()),
+    ]);
+    const completionWon = results.includes("published");
+    const failureWon = results.includes("recorded");
+    assert.notEqual(completionWon, failureWon, "exactly one terminal operation owns the generation");
+    const job = sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(jobID);
+    const target = sqlite.prepare("SELECT current_sha256, failure_count FROM capture_targets WHERE capture_id = ?")
+      .get(assignment!.capture_id);
+    const lease = sqlite.prepare("SELECT status, completion_attempt_id, failure_attempt_id FROM capture_node_job_leases WHERE job_id = ?")
+      .get(jobID);
+    if (completionWon) {
+      assert.equal(job.status, "succeeded");
+      assert.equal(target.current_sha256, digest);
+      assert.equal(target.failure_count, 0);
+      assert.equal(lease.status, "completed");
+      assert.ok(lease.completion_attempt_id);
+      assert.equal(lease.failure_attempt_id, null);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history WHERE job_id = ?").get(jobID).count, 1);
+    } else {
+      assert.equal(job.status, "failed");
+      assert.equal(target.current_sha256, lastGood);
+      assert.equal(target.failure_count, 1);
+      assert.equal(lease.status, "failed");
+      assert.ok(lease.failure_attempt_id);
+      assert.equal(lease.completion_attempt_id, null);
+      assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM capture_history WHERE job_id = ?").get(jobID).count, 0);
+      assert.equal(objects.has(`assets/${digest}`), false);
+      assert.equal(objects.has(`assets/${lastGood}`), true, "a failure preserves the last good screenshot object");
+    }
   } finally { sqlite.close(); }
 });
 
