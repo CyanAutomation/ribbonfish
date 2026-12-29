@@ -24,8 +24,8 @@ assert.match(`${chrootAttempt.stdout ?? ""}\n${chrootAttempt.stderr ?? ""}`, /op
 
 const mountDirectory = mkdtempSync(join(tmpdir(), "archerfish-seccomp-"));
 try {
-  const mountAttempt = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "mount", "-t", "tmpfs",
-    "-o", "size=1m,nosuid,nodev", "tmpfs", mountDirectory], { encoding: "utf8", timeout: 3000 });
+  const mountAttempt = spawnSync("unshare", ["--user", "--map-root-user", "--mount", "--propagation", "unchanged",
+    "mount", "-t", "tmpfs", "-o", "size=1m,nosuid,nodev", "tmpfs", mountDirectory], { encoding: "utf8", timeout: 3000 });
   assert.equal(mountAttempt.error, undefined, "the nested user-namespace mount negative check must execute");
   const mountOutput = `${mountAttempt.stdout ?? ""}\n${mountAttempt.stderr ?? ""}`;
   assert.notEqual(mountAttempt.status, 0, "CAP_SYS_ADMIN in a nested user namespace must not bypass the seccomp gate");
