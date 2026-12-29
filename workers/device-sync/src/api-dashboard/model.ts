@@ -1,5 +1,28 @@
 export type Provider = "uptime-kuma" | "atlassian-statuspage";
 export type Health = "operational" | "degraded" | "down" | "maintenance" | "pending" | "unknown" | "stale";
+export type DashboardLayout = "cards" | "comparison";
+
+export interface DashboardComparisonRow {
+  id: string;
+  label: string;
+  /** Provider component IDs keyed by the configured dashboard source ID. */
+  component_ids: Record<string, string>;
+}
+
+export interface DashboardComparisonGroup {
+  id: string;
+  name: string;
+  rows: DashboardComparisonRow[];
+}
+
+export interface DashboardComparison {
+  groups: DashboardComparisonGroup[];
+}
+
+export interface DashboardDisplayModel {
+  layout: DashboardLayout;
+  comparison?: DashboardComparison;
+}
 
 export interface DashboardIncident {
   id: string;

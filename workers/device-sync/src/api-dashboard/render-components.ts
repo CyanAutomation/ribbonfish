@@ -1,4 +1,28 @@
 /** Small, shared SVG components used by the captured API status dashboard. */
+export const dashboardLayoutTokens = {
+  canvas: "#0b1422",
+  panel: "#142238",
+  raised: "#202d40",
+  rowAlternate: "#1a2d48",
+  group: "#172a45",
+  border: "#627d9e",
+  text: "#f4f7fa",
+  muted: "#b8c3cc",
+  subtle: "#95a1aa",
+} as const;
+
+export const dashboardLayoutMetrics = {
+  safeInset: 48,
+  summaryLabelBaseline: 64,
+  summaryHeadlineBaseline: 112,
+  summarySourceBaseline: 144,
+  summaryDetailsBaseline: 165,
+  summaryHealthBaseline: 194,
+  summaryHeaderHeight: 226,
+  summaryHistoryHeaderHeight: 226,
+  historyLegendBottomGap: 8,
+} as const;
+
 export function svgText(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[char]!);
 }
@@ -28,7 +52,7 @@ export function svgSourceNotice(input: { x: number; y: number; width: number; sc
   const detailY = y + scale * (unavailable ? 50 : 43);
   const titleText = truncateText(title, Math.max(8, Math.floor((width - scale * 34) / (scale * 8.5))));
   const detailSvg = showDetail ? detailParts.slice(0, unavailable ? 3 : 1).map((part, index) => `<text x="${x + scale * 14}" y="${detailY + index * scale * 19}" fill="#d0dbea" font-size="${scale * 13}">${svgText(truncateText(part, Math.max(8, Math.floor((width - scale * 34) / (scale * 8.5)))))}</text>`).join("") : "";
-  return `<g role="group" aria-label="${svgText(title)}"><rect x="${x}" y="${y}" width="${width}" height="${scale * height}" rx="${scale * 9}" fill="#202d40" stroke="${svgText(color)}" stroke-width="${scale}"/><rect x="${x}" y="${y}" width="${scale * 4}" height="${scale * height}" rx="${scale * 2}" fill="${svgText(color)}"/><text x="${x + scale * 14}" y="${titleY}" fill="${svgText(color)}" font-size="${scale * 15}" font-weight="700">${svgText(titleText)}</text>${detailSvg}</g>`;
+  return `<g role="group" aria-label="${svgText(title)}"><rect x="${x}" y="${y}" width="${width}" height="${scale * height}" rx="${scale * 9}" fill="${dashboardLayoutTokens.raised}" stroke="${svgText(color)}" stroke-width="${scale}"/><rect x="${x}" y="${y}" width="${scale * 4}" height="${scale * height}" rx="${scale * 2}" fill="${svgText(color)}"/><text x="${x + scale * 14}" y="${titleY}" fill="${svgText(color)}" font-size="${scale * 15}" font-weight="700">${svgText(titleText)}</text>${detailSvg}</g>`;
 }
 
 /** Prominent, readable health counts used above the detail cards. */
@@ -43,7 +67,7 @@ export function svgHealthOverview(x: number, y: number, width: number, scale: nu
     const label = item.showCount === false ? item.label : `${item.count} ${item.label}`;
     const chipWidth = s(34 + label.length * 8.5);
     if (cursor + chipWidth > x + width) break;
-    result += `<rect x="${cursor}" y="${y - s(23)}" width="${chipWidth}" height="${s(31)}" rx="${s(8)}" fill="#142238" stroke="${svgText(item.color)}" stroke-width="${s(1)}"/>`;
+    result += `<rect x="${cursor}" y="${y - s(23)}" width="${chipWidth}" height="${s(31)}" rx="${s(8)}" fill="${dashboardLayoutTokens.panel}" stroke="${svgText(item.color)}" stroke-width="${s(1)}"/>`;
     result += svgStatusDot(cursor + s(13), y - s(7), s(4), item.color);
     result += `<text x="${cursor + s(23)}" y="${y}" fill="${svgText(item.color)}" font-size="${s(15)}" font-weight="700">${svgText(label)}</text>`;
     cursor += chipWidth + gap;
@@ -52,11 +76,22 @@ export function svgHealthOverview(x: number, y: number, width: number, scale: nu
 }
 
 export function svgPanel(x: number, y: number, width: number, height: number, scale: number, accentColor: string): string {
-  return `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="#142238" stroke="#627d9e" stroke-width="${2 * scale}"/><rect x="${x}" y="${y}" width="${7 * scale}" height="${height}" rx="${4 * scale}" fill="${svgText(accentColor)}"/>`;
+  return `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="${dashboardLayoutTokens.panel}" stroke="${dashboardLayoutTokens.border}" stroke-width="${2 * scale}"/><rect x="${x}" y="${y}" width="${7 * scale}" height="${height}" rx="${4 * scale}" fill="${svgText(accentColor)}"/>`;
 }
 
 export function svgStatusBadge(x: number, y: number, width: number, height: number, scale: number, label: string, color: string): string {
-  return `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="#142238" stroke="${svgText(color)}" stroke-width="${2 * scale}"/>${svgStatusDot(x + 34 * scale, y + height / 2, 9 * scale, color)}<text x="${x + 56 * scale}" y="${y + height / 2 + 7 * scale}" fill="${svgText(color)}" font-family="Ribbon Sans" font-size="${20 * scale}" font-weight="700">${svgText(label)}</text>`;
+  const fontSize = Math.max(12, 20 * scale);
+  const textX = x + 56 * scale;
+  const maxCharacters = Math.max(6, Math.floor((width - 72 * scale) / (fontSize * 0.58)));
+  const shownLabel = truncateText(label, maxCharacters);
+  const baseline = y + height / 2 + fontSize * 0.35;
+  return `<g role="status" aria-label="${svgText(label)}" data-health-badge="true"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="${dashboardLayoutTokens.panel}" stroke="${svgText(color)}" stroke-width="${2 * scale}"/>${svgStatusDot(x + 34 * scale, y + height / 2, 9 * scale, color)}<text x="${textX}" y="${baseline}" fill="${svgText(color)}" font-family="Ribbon Sans" font-size="${fontSize}" font-weight="700">${svgText(shownLabel)}</text></g>`;
+}
+
+export function svgStatusBadgeWidth(label: string, scale: number, preferredWidth: number, availableWidth: number): number {
+  const fontSize = Math.max(12, 20 * scale);
+  const requiredWidth = Math.ceil(72 * scale + label.length * fontSize * 0.62);
+  return Math.min(availableWidth, Math.max(preferredWidth, requiredWidth));
 }
 
 /** Compact, reusable feed-health label kept visually distinct from service status. */
@@ -82,7 +117,7 @@ export function svgServiceRow(input: { x: number; y: number; right: number; scal
   const historyGap = historyWidth ? scale * 12 : 0;
   const maxName = Math.max(8, Math.floor((right - x - scale * 38 - statusWidth - historyWidth - historyLabelWidth - historyGap) / (scale * 10.5)));
   let row = svgStatusDot(x + scale * 7, y - scale * 5, scale * 5, color);
-  row += `<text x="${x + scale * 22}" y="${y}" fill="#e5edf6" font-size="${scale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`;
+  row += `<text x="${x + scale * 22}" y="${y}" fill="${dashboardLayoutTokens.text}" font-size="${scale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`;
   if (history?.length) {
     const historyX = right - (shownStatus ? statusWidth + historyGap : 0) - historyWidth;
     row += `<text x="${historyX - historyLabelWidth}" y="${y - scale * 3}" fill="#94a3b8" font-size="${scale * (compact ? 9 : 11)}">24h</text>`;
@@ -247,7 +282,7 @@ export function svgMaintenanceAgenda(input: { x: number; y: number; width: numbe
   const metrics = maintenanceAgendaMetrics(width, scale, events.length, hiddenCount);
   const innerX = x + s(12);
   const cardWidth = (metrics.innerWidth - (metrics.columns - 1) * metrics.columnGap) / metrics.columns;
-  let result = `<g role="group" aria-label="${svgText(title)}" data-columns="${metrics.columns}"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${s(14)}" fill="#18263b" stroke="#7659a8" stroke-width="${s(2)}"/><rect x="${x}" y="${y}" width="${s(7)}" height="${height}" rx="${s(4)}" fill="#a78bfa"/><text x="${x + s(20)}" y="${headerBaseline}" fill="#e3d8ff" font-size="${s(24)}" font-weight="700">${svgText(title)}</text>`;
+  let result = `<g role="group" aria-label="${svgText(title)}" data-columns="${metrics.columns}"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${s(14)}" fill="${dashboardLayoutTokens.panel}" stroke="#9a84c7" stroke-width="${s(2)}"/><rect x="${x}" y="${y}" width="${s(7)}" height="${height}" rx="${s(4)}" fill="#a78bfa"/><text x="${x + s(20)}" y="${headerBaseline}" fill="#e3d8ff" font-size="${s(24)}" font-weight="700">${svgText(title)}</text>`;
   events.forEach((event, index) => {
     const column = index % metrics.columns;
     const row = Math.floor(index / metrics.columns);
@@ -256,7 +291,7 @@ export function svgMaintenanceAgenda(input: { x: number; y: number; width: numbe
     const textX = cardX + s(18);
     const contentWidth = cardWidth - s(36);
     const maxChars = (fontSize: number) => Math.max(8, Math.floor(contentWidth / (fontSize * s(0.54))));
-    result += `<g role="group" aria-label="Maintenance event ${index + 1}" data-maintenance-card="${index}" data-row="${row}" data-column="${column}"><rect x="${cardX}" y="${rowTop}" width="${cardWidth}" height="${metrics.cardHeight}" rx="${s(10)}" fill="#202d40" stroke="#3c4d66" stroke-width="${s(1)}"/>`;
+    result += `<g role="group" aria-label="Maintenance event ${index + 1}" data-maintenance-card="${index}" data-row="${row}" data-column="${column}"><rect x="${cardX}" y="${rowTop}" width="${cardWidth}" height="${metrics.cardHeight}" rx="${s(10)}" fill="${dashboardLayoutTokens.raised}" stroke="${dashboardLayoutTokens.border}" stroke-width="${s(1)}"/>`;
     result += `<rect x="${cardX}" y="${rowTop}" width="${s(5)}" height="${metrics.cardHeight}" rx="${s(2)}" fill="${svgText(event.color)}"/>`;
     result += `<text x="${textX}" y="${rowTop + s(26)}" fill="#f4f7fb" font-size="${s(26)}" font-weight="700">${svgText(truncateText(event.name, maxChars(26)))}</text>`;
     const alreadyStarted = /active|in.?progress|ongoing|started/i.test(event.status);
@@ -283,7 +318,7 @@ export function svgEventPanel(input: { x: number; y: number; width: number; heig
   const { x, y, width, height, scale, events, hiddenCount = 0 } = input;
   if (!events.length || width <= 0 || height <= 0) return "";
   const s = (value: number) => value * scale;
-  let result = `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${s(10)}" fill="#202d40"/>`;
+  let result = `<rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${s(10)}" fill="${dashboardLayoutTokens.raised}"/>`;
   events.forEach((event, index) => {
     const rowY = y + s(7 + index * 54);
     const titleBaseline = rowY + s(19);

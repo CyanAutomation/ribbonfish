@@ -35,6 +35,7 @@ import { buildFleetInsights } from "../public/admin/fleet-insights.ts";
 import { formatTimestamp } from "../public/admin/admin-formatters.ts";
 import { renderFindingCard, renderFindingList } from "../public/admin/ui-components.ts";
 import { deviceNeedsReview } from "../public/admin/device-needs-review.ts";
+import { renderApiDashboards } from "../public/admin/api-dashboard-view.ts";
 
 // Contract source: ../README.md#local-development and ../README.md#management-api.
 // Device health presentation contract: ../README.md#management-api.
@@ -825,6 +826,51 @@ test("API dashboard configuration defaults to structured source controls with op
   const advanced = byID(nodes, "api-dashboard-advanced-json");
   assert.equal(attribute(advanced, "open"), undefined);
   assert.ok(descendants(advanced).some((item) => item.tagName === "textarea" && attribute(item, "name") === "sources-json"));
+  const layout = descendants(form).find((item) => item.tagName === "select" && attribute(item, "name") === "layout");
+  assert.ok(layout, "the create form exposes layout selection");
+  assert.deepEqual(descendants(layout).filter((item) => item.tagName === "option").map((item) => attribute(item, "value")), ["cards", "comparison"]);
+  assert.ok(descendants(form).some((item) => item.tagName === "textarea" && attribute(item, "name") === "comparison-json"));
+});
+
+test("API dashboard editor exposes validated cards and comparison configuration", () => {
+  const dom = new JSDOM("<section id='api-dashboard-list'></section>");
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { configurable: true, value: dom.window.document });
+  try {
+    renderApiDashboards([{
+      capture_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      name: "Synthetic dashboard",
+      enabled: 1,
+      capture_interval_seconds: 300,
+      viewport_width: 1920,
+      viewport_height: 1080,
+      configuration: {
+        width: 1920,
+        height: 1080,
+        layout: "comparison",
+        sources: [{ id: "west", provider: "atlassian-statuspage", display_name: "West", hostname: "west.example.org", enabled: true }],
+        comparison: { groups: [{ id: "core", name: "Core", rows: [{ id: "api", label: "API", component_ids: { west: "component-api" } }] }] },
+      },
+      sources: [{
+        id: "west", displayName: "West", freshness: "fresh", components: [
+          { id: "component-api", name: "Public API", status: "operational", isGroup: false },
+        ],
+      }],
+      recent_metrics: {},
+    }], { showMessage() {}, async showConfirmDialog() { return false; } });
+    const form = dom.window.document.querySelector("[data-api-dashboard-edit]")!;
+    const layout = form.querySelector<HTMLSelectElement>("[data-dashboard-layout]")!;
+    const mapping = form.querySelector<HTMLTextAreaElement>('textarea[name="comparison-json"]')!;
+    assert.deepEqual([...layout.options].map((option) => option.value), ["cards", "comparison"]);
+    assert.equal(layout.value, "comparison");
+    assert.match(mapping.value, /component-api/);
+    assert.match(dom.window.document.querySelector(".api-dashboard-source-health")?.textContent ?? "", /Public API · component-api/);
+    assert.match(form.textContent ?? "", /Names are not matched automatically/);
+  } finally {
+    if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
+    else delete (globalThis as { document?: Document }).document;
+    dom.window.close();
+  }
 });
 
 test("fleet findings retain a direct deep link without a duplicate sidebar item", async () => {

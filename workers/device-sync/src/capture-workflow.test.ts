@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { dispatchCaptureOutbox, dispatchDueCaptures, enqueueCapture, handleCaptureQueue } from "./capture-workflow.ts";
 import worker, { fetchHandler, queueHandler, scheduledHandler } from "./index.ts";
 import { handleAdminRequest } from "./admin.ts";
+import { dashboardSVG, renderDashboardPNG } from "./api-dashboard/render.ts";
 
 const placeholder = new Uint8Array(await readFile(new URL("../public/admin/capture-pending.png", import.meta.url)));
 const screenshot = new Uint8Array(await readFile(new URL("../../../agent/defaults/assets/service-health.png", import.meta.url)));
@@ -943,6 +944,182 @@ test("API dashboard captures bypass Browser Run budgets and reuse the shared pla
     assert.equal(invalidConfigAcked, true);
     assert.equal(sqlite.prepare("SELECT status FROM capture_jobs WHERE job_id = ?").get(invalidConfig.job_id).status, "failed");
     assert.equal(browserCalls, 0);
+  } finally {
+    globalThis.fetch = original;
+    sqlite.close();
+  }
+});
+
+function generatedDashboardScenarioData(scenario, now, base) {
+  const statuspage = structuredClone(base.statuspage);
+  const kumaConfig = structuredClone(base.kumaConfig);
+  const kumaHeartbeat = structuredClone(base.kumaHeartbeat);
+  if (scenario.endsWith("-72")) {
+    const degraded = scenario === "mixed-degraded-72";
+    const stale = scenario === "stale-72";
+    const groupID = "synthetic-platform";
+    statuspage.status = { indicator: degraded ? "minor" : "none", description: degraded ? "Minor service degradation" : "All systems operational" };
+    statuspage.components = [
+      { id: groupID, name: "Synthetic platform", status: "operational", group: true },
+      ...Array.from({ length: 36 }, (_, index) => ({
+        id: `component-${index + 1}`, name: `Synthetic service ${index + 1}`,
+        status: degraded && index === 0 ? "partial_outage" : "operational", group_id: groupID,
+      })),
+    ];
+    statuspage.incidents = [];
+    statuspage.scheduled_maintenances = [];
+    const monitorIDs = Array.from({ length: 36 }, (_, index) => 101 + index);
+    kumaConfig.publicGroupList = [{ id: 10, name: "Synthetic platform", weight: 1,
+      monitorList: monitorIDs.map((id, index) => ({ id, name: `Synthetic service ${index + 37}` })) }];
+    kumaConfig.incidents = [];
+    kumaConfig.maintenanceList = [];
+    const beatAt = new Date(now - (stale ? 20 * 60_000 : 30_000)).toISOString();
+    kumaHeartbeat.heartbeatList = Object.fromEntries(monitorIDs.map((id) => [String(id), [{ status: 1, time: beatAt, ping: 42 }]]));
+    return { statuspage, kumaConfig, kumaHeartbeat };
+  }
+  if (scenario === "healthy") {
+    statuspage.components.forEach((component) => { component.status = "operational"; });
+    statuspage.incidents = [];
+    statuspage.scheduled_maintenances = [];
+    kumaConfig.incidents = [];
+    kumaConfig.maintenanceList = [];
+    Object.values(kumaHeartbeat.heartbeatList).forEach((beats) => beats.splice(0, beats.length, { status: 1, time: new Date(now - 30_000).toISOString(), ping: 42 }));
+  } else if (scenario === "incident-maintenance") {
+    statuspage.components.find((component) => component.id === "component-2").status = "partial_outage";
+    statuspage.scheduled_maintenances[0].scheduled_for = new Date(now + 60 * 60_000).toISOString();
+    statuspage.scheduled_maintenances[0].scheduled_until = new Date(now + 2 * 60 * 60_000).toISOString();
+    kumaHeartbeat.heartbeatList["202"] = [{ status: 3, time: new Date(now - 30_000).toISOString(), ping: 12 }];
+  } else if (scenario === "stale-failed") {
+    Object.values(kumaHeartbeat.heartbeatList).forEach((beats) => {
+      for (const beat of beats) beat.time = new Date(now - 20 * 60_000).toISOString();
+    });
+  } else {
+    statuspage.components.reverse();
+    kumaConfig.publicGroupList.reverse();
+  }
+  return { statuspage, kumaConfig, kumaHeartbeat };
+}
+
+function generatedDashboardFetcher(scenario, values) {
+  return async (input) => {
+    const url = new URL(String(input));
+    if (["stale-failed", "all-unavailable-72"].includes(scenario) && url.hostname === "status.example.org") {
+      return new Response("Synthetic status feed unavailable", { status: 503 });
+    }
+    if (scenario === "all-unavailable-72" && url.hostname === "monitor.example.org") {
+      return new Response("Synthetic monitoring feed unavailable", { status: 503 });
+    }
+    const value = url.hostname === "status.example.org" ? values.statuspage
+      : url.pathname.includes("/heartbeat/") ? values.kumaHeartbeat : values.kumaConfig;
+    return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
+  };
+}
+
+function assertGeneratedSummaryBadge(scenario, svg) {
+  const expectedBadges = {
+    "healthy-72": { label: "72/72 Operational" },
+    "mixed-degraded-72": { label: "Degraded · 71/72 operational" },
+    "stale-72": { label: "Stale · 36/72 confirmed" },
+    "all-unavailable-72": { label: "Unavailable", forbiddenLabel: "72/72 Operational" },
+  };
+  const expected = expectedBadges[scenario];
+  if (!expected) return;
+  assert.ok(svg.includes(`aria-label="${expected.label}" data-health-badge="true"`), `${scenario} queue state receives its summary badge`);
+  assert.ok(!expected.forbiddenLabel || !svg.includes(`aria-label="${expected.forbiddenLabel}"`), `${scenario} never labels unavailable data operational`);
+}
+
+function assertGeneratedDashboardScenario(scenario, layout, sources, svg) {
+  assertGeneratedSummaryBadge(scenario, svg);
+  if (layout === "comparison" && !scenario.endsWith("-72")) assert.match(svg, /data-layout="comparison"/);
+  if (scenario === "incident-maintenance") {
+    assert.match(svg, /Elevated error rate/);
+    assert.match(svg, /Degraded/);
+    assert.match(svg, /Maintenance/);
+    assert.match(svg, /Database maintenance|Scheduled maintenance/);
+    assert.ok(sources.some((source) => source.components.some((component) => component.status === "degraded")));
+    assert.ok(sources.some((source) => source.components.some((component) => component.status === "maintenance")));
+  }
+  if (scenario === "stale-failed") {
+    assert.ok(sources.some((source) => source.freshness === "stale"));
+    assert.ok(sources.some((source) => source.freshness === "unavailable"));
+    assert.match(svg, /Unconfirmed|Feed unavailable/);
+  }
+  if (scenario === "all-unavailable-72") {
+    assert.ok(sources.every((source) => source.freshness === "unavailable"));
+  }
+  if (layout === "comparison" && scenario === "missing-order") {
+    assert.match(svg, /Missing service/);
+    assert.ok(svg.indexOf("Core API</text>") < svg.indexOf("Reporting</text>"), "comparison rows use configured order after provider order changes");
+  }
+}
+
+async function captureGeneratedDashboardScenario(input) {
+  const { sqlite, env, objects, sourceConfig, comparison, base, scenario, layout, width, height } = input;
+  const now = Date.now();
+  globalThis.fetch = generatedDashboardFetcher(scenario, generatedDashboardScenarioData(scenario, now, base));
+  const requestBody = { name: `Synthetic ${scenario} ${layout} ${width}`, capture_interval_seconds: 300, width, height,
+    sources: sourceConfig, ...(layout === "comparison" ? { layout, comparison } : {}) };
+  const created = await handleAdminRequest(await request("/admin/api/api-dashboards", { method: "POST", body: requestBody }), env);
+  assert.equal(created.status, 201, await created.clone().text());
+  const dashboard = await created.json();
+  const job = await enqueueCapture(dashboard.capture_id, env, { now });
+  await handleCaptureQueue({ messages: [{ body: { job_id: job.job_id }, ack() {}, retry() { throw new Error("synthetic capture unexpectedly retried"); } }] }, env, now);
+
+  const stored = sqlite.prepare("SELECT current_sha256, api_content_hash, api_status_json FROM capture_targets WHERE capture_id = ?").get(dashboard.capture_id);
+  const sources = JSON.parse(stored.api_status_json);
+  const display = layout === "comparison" ? { layout: "comparison", comparison: input.comparison } : { layout: "cards" };
+  const svg = dashboardSVG(sources, width, height, display);
+  if (scenario === "all-unavailable-72") {
+    const unavailable = sqlite.prepare("SELECT status, error FROM capture_jobs WHERE job_id = ?").get(job.job_id);
+    assert.equal(unavailable.status, "queued", `${scenario} ${layout} stages the existing retry for unavailable sources`);
+    assert.match(unavailable.error, /All dashboard sources are unavailable/);
+    assert.equal(stored.current_sha256, null, `${scenario} ${layout} does not publish a fabricated health image`);
+    assert.ok(sources.every((source) => source.freshness === "unavailable"));
+    assertGeneratedDashboardScenario(scenario, layout, sources, svg);
+    return;
+  }
+  const expectedPNG = await renderDashboardPNG(sources, width, height, display);
+  const actualPNG = objects.get(`assets/${stored.current_sha256}`);
+  assert.ok(actualPNG, `${scenario} ${layout} ${width}x${height} stores its generated PNG`);
+  assert.equal(Buffer.from(actualPNG).equals(Buffer.from(expectedPNG)), true, `${scenario} ${layout} ${width}x${height} uses the configured display model`);
+  assert.equal(stored.api_content_hash, createHash("sha256").update(svg).digest("hex"), "content hash includes the selected layout and mapping");
+  assert.equal(Buffer.from(actualPNG).readUInt32BE(16), width);
+  assert.equal(Buffer.from(actualPNG).readUInt32BE(20), height);
+  assert.deepEqual(sources.map((source) => source.provider), ["atlassian-statuspage", "uptime-kuma"]);
+  assertGeneratedDashboardScenario(scenario, layout, sources, svg);
+}
+
+test("generated API dashboards capture both providers in their configured layout at supported display sizes", async () => {
+  const sqlite = await freshDatabase();
+  const base = {
+    statuspage: JSON.parse(await readFile(new URL("./api-dashboard/fixtures/statuspage-summary.json", import.meta.url), "utf8")),
+    kumaConfig: JSON.parse(await readFile(new URL("./api-dashboard/fixtures/kuma-config.json", import.meta.url), "utf8")),
+    kumaHeartbeat: JSON.parse(await readFile(new URL("./api-dashboard/fixtures/kuma-heartbeat.json", import.meta.url), "utf8")),
+  };
+  const original = globalThis.fetch;
+  let browserCalls = 0;
+  try {
+    const { env, objects } = environment(sqlite, { async quickAction() { browserCalls++; throw new Error("API dashboards must not use the browser provider"); } });
+    env.API_STATUS_ALLOWED_HOSTS = "status.example.org,monitor.example.org";
+    const sourceConfig = [
+      { id: "west", provider: "atlassian-statuspage", display_name: "West services", enabled: true, hostname: "status.example.org" },
+      { id: "north", provider: "uptime-kuma", display_name: "North services", enabled: true, hostname: "monitor.example.org", slug: "public" },
+    ];
+    const comparison = { groups: [{ id: "customer-facing", name: "Customer-facing services", rows: [
+      { id: "core-api", label: "Core API", component_ids: { west: "component-1", north: "101" } },
+      { id: "reporting", label: "Reporting", component_ids: { west: "component-2", north: "202" } },
+      { id: "unknown", label: "Unknown service", component_ids: { west: "component-3", north: "102" } },
+      { id: "missing", label: "Missing service", component_ids: { west: "missing-west", north: "missing-north" } },
+    ] }] };
+    for (const scenario of ["healthy", "incident-maintenance", "stale-failed", "missing-order", "healthy-72", "mixed-degraded-72", "stale-72", "all-unavailable-72"]) {
+      const scenarioComparison = scenario.endsWith("-72") ? { groups: [{ id: "service-fleet", name: "Synthetic service fleet", rows: Array.from({ length: 36 }, (_, index) => ({
+        id: `service-${index + 1}`, label: `Synthetic service ${index + 1}`, component_ids: { west: `component-${index + 1}`, north: String(101 + index) },
+      })) }] } : comparison;
+      for (const layout of ["cards", "comparison"]) for (const [width, height] of [[1920, 1080], [1280, 720]]) {
+        await captureGeneratedDashboardScenario({ sqlite, env, objects, sourceConfig, comparison: scenarioComparison, base, scenario, layout, width, height });
+      }
+    }
+    assert.equal(browserCalls, 0, "generated API dashboards never invoke Browser Run");
   } finally {
     globalThis.fetch = original;
     sqlite.close();

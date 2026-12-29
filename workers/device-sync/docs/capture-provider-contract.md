@@ -71,10 +71,9 @@ render provider.
 
 The current Browser Run provider remains the default in this phase. A future
 provider selection or operational mode requires a separate reviewed change.
-API-dashboard captures remain on the existing `renderDashboardPNG` path; the
-later wallboard layout work should pass its parsed layout and explicit mapping
-at that generated-capture call without routing dashboards through this
-screenshot provider.
+API-dashboard captures remain on the existing `renderDashboardPNG` path and
+pass their parsed layout and explicit comparison mapping directly to that
+renderer. They do not route dashboard images through this screenshot provider.
 
 The machine-readable contract tests live in
 `src/capture-provider.contract.test.ts`. `src/capture.test.ts` also verifies

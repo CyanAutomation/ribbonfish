@@ -484,6 +484,42 @@ test("API dashboard editor adds provider-aware sources and preserves existing ID
   }
 });
 
+test("API dashboard create submits the selected comparison layout and validated mapping", { timeout: 5000 }, async () => {
+  const { dom, window, requests } = openConsole();
+  try {
+    await settle();
+    await navigate(window, () => window.document.querySelector('#module-navigation a[href="#dashboards-section"]').click());
+    const form = window.document.querySelector<HTMLFormElement>("#api-dashboard-form")!;
+    const setSource = (row: Element, values: { id: string; provider: string; display: string; hostname: string; slug?: string }) => {
+      row.querySelector<HTMLInputElement>('[data-source-field="id"]')!.value = values.id;
+      const provider = row.querySelector<HTMLSelectElement>('[data-source-field="provider"]')!;
+      provider.value = values.provider;
+      provider.dispatchEvent(new window.Event("change", { bubbles: true }));
+      row.querySelector<HTMLInputElement>('[data-source-field="display_name"]')!.value = values.display;
+      row.querySelector<HTMLInputElement>('[data-source-field="hostname"]')!.value = values.hostname;
+      if (values.slug) row.querySelector<HTMLInputElement>('[data-source-field="slug"]')!.value = values.slug;
+    };
+    const west = form.querySelector("[data-dashboard-source]")!;
+    setSource(west, { id: "west", provider: "atlassian-statuspage", display: "West", hostname: "west.example.org" });
+    form.querySelector<HTMLButtonElement>("[data-add-dashboard-source]")!.click();
+    const north = [...form.querySelectorAll("[data-dashboard-source]")][1]!;
+    setSource(north, { id: "north", provider: "uptime-kuma", display: "North", hostname: "north.example.org", slug: "public" });
+    form.querySelector<HTMLSelectElement>('[name="layout"]')!.value = "comparison";
+    form.querySelector<HTMLTextAreaElement>('[name="comparison-json"]')!.value = JSON.stringify({ groups: [{ id: "core", name: "Core services", rows: [
+      { id: "api", label: "Public API", component_ids: { west: "cmp-west-api", north: "42" } },
+    ] }] });
+    form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    await settle();
+    const create = requests.find((request) => request.path === "/admin/api/api-dashboards" && request.options.method === "POST");
+    assert.ok(create);
+    const body = JSON.parse(create.options.body);
+    assert.equal(body.layout, "comparison");
+    assert.deepEqual(body.comparison.groups[0].rows[0].component_ids, { west: "cmp-west-api", north: "42" });
+  } finally {
+    dom.window.close();
+  }
+});
+
 test("capture site summaries show each fact once and labelled filters match the site status", async () => {
   const { dom, window } = openConsole();
   try {

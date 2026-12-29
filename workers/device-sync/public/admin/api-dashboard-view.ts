@@ -255,7 +255,22 @@ function renderDashboardSource(source: Dashboard, configuredSources: Map<string,
   if (!disabled && source.error) row.append(node("p", source.error, "capture-target__error"));
   appendSourceRequestStats(row, source.requestStats);
   appendSourceCacheDetails(row, source.cache);
+  appendComparisonComponentIDs(row, source);
   return row;
+}
+
+function appendComparisonComponentIDs(row: HTMLElement, source: Dashboard): void {
+  const components = (Array.isArray(source.components) ? source.components : [])
+    .filter((component: Dashboard) => component && !component.isGroup && typeof component.id === "string")
+    .slice(0, 100);
+  if (!components.length) return;
+  const total = source.components.filter((component: Dashboard) => component && !component.isGroup && typeof component.id === "string").length;
+  const details = node("details", undefined, "api-dashboard-source-health__components");
+  details.append(node("summary", `Comparison component IDs · showing ${components.length} of ${total}`));
+  const list = node("ul");
+  for (const component of components) list.append(node("li", `${component.name ?? "Unnamed service"} · ${component.id}`));
+  details.append(list);
+  row.append(details);
 }
 
 function appendSourceRequestStats(row: HTMLElement, stats: Dashboard | null | undefined): void {
@@ -337,13 +352,15 @@ function renderDashboardEditor(dashboard: Dashboard, callbacks: ApiDashboardView
   const nameField = dashboardNameField(dashboard.name);
   const intervalField = dashboardIntervalField(dashboard.capture_interval_seconds);
   const resolution = dashboardResolutionFields(config, dashboard);
+  const layout = dashboardLayoutField(config.layout);
+  const comparison = dashboardComparisonField(config.comparison);
   const dashboardDetails = createSettingsGroup("Dashboard details", {
     headingLevel: "h4",
     description: "Set the display name, refresh schedule, and generated image size.",
     className: "api-dashboard-edit__details",
     ownerDocument: document,
   });
-  dashboardDetails.content.append(nameField.field.element, intervalField.field.element, resolution.element);
+  dashboardDetails.content.append(nameField.field.element, intervalField.field.element, resolution.element, layout.element, comparison.element);
   form.append(dashboardDetails.element);
   const sourceEditor = buildDashboardSourceEditor(form, config.sources ?? []);
   const feedback = node("p", undefined, "form-feedback");
@@ -361,6 +378,7 @@ function renderDashboardEditor(dashboard: Dashboard, callbacks: ApiDashboardView
   form.addEventListener("submit", (event) => saveDashboardSettings(event, {
     dashboard, callbacks, form, feedback, save, sourceEditor, nameInput: nameField.input,
     intervalInput: intervalField.input, widthInput: resolution.width, heightInput: resolution.height,
+    layoutInput: layout.input, comparisonInput: comparison.input,
   }));
   editor.append(form);
   return editor;
@@ -399,6 +417,39 @@ function dashboardResolutionFields(config: Dashboard, dashboard: Dashboard) {
   return { element: resolution, width, height };
 }
 
+function dashboardLayoutField(value: string | undefined) {
+  const input = node("select", undefined, "field-control") as HTMLSelectElement;
+  input.name = "layout";
+  input.dataset.dashboardLayout = "true";
+  for (const [mode, label] of [["cards", "Source cards"], ["comparison", "Service comparison grid"]] as const) {
+    const option = node("option", label) as HTMLOptionElement;
+    option.value = mode;
+    option.selected = (value ?? "cards") === mode;
+    input.append(option);
+  }
+  return { input, element: createFormField("Dashboard layout", input, {
+    description: "Cards work for any source set. The comparison grid uses explicit source and component IDs from the mapping below.",
+    ownerDocument: document,
+  }).element };
+}
+
+function dashboardComparisonField(value: unknown) {
+  const details = node("details", undefined, "advanced-json-editor");
+  details.dataset.apiDashboardComparison = "true";
+  details.append(node("summary", "Comparison service mapping (JSON)"));
+  const input = node("textarea", undefined, "field-control") as HTMLTextAreaElement;
+  input.name = "comparison-json";
+  input.rows = 10;
+  input.spellcheck = false;
+  input.value = value ? JSON.stringify(value, null, 2) : "";
+  const field = createFormField("Comparison groups", input, {
+    description: "Define ordered groups and rows. Each row maps source IDs to exact provider component IDs. Names are not matched automatically; unmapped and missing services are shown explicitly.",
+    ownerDocument: document,
+  });
+  details.append(field.element);
+  return { input, element: details };
+}
+
 function dimensionInput(name: string, min: number, max: number, value: number): HTMLInputElement {
   const input = node("input", undefined, "field-control") as HTMLInputElement;
   input.name = name;
@@ -414,10 +465,12 @@ async function saveDashboardSettings(
   event: Event,
   {
     dashboard, callbacks, form, feedback, save, sourceEditor, nameInput, intervalInput, widthInput, heightInput,
+    layoutInput, comparisonInput,
   }: {
     dashboard: Dashboard; callbacks: ApiDashboardViewCallbacks; form: HTMLFormElement; feedback: HTMLElement; save: HTMLButtonElement;
     sourceEditor: ReturnType<typeof createApiDashboardSourceEditor>; nameInput: HTMLInputElement; intervalInput: HTMLSelectElement;
     widthInput: HTMLInputElement; heightInput: HTMLInputElement;
+    layoutInput: HTMLSelectElement; comparisonInput: HTMLTextAreaElement;
   },
 ) {
   event.preventDefault();
@@ -425,10 +478,12 @@ async function saveDashboardSettings(
   const finishBusy = beginButtonBusy(save, "Saving dashboard…", feedback);
   try {
     if (!sourceEditor.validate()) throw new Error("Fix the highlighted source fields before saving.");
-    const parsed = parseApiDashboardConfig({ sources: sourceEditor.getSources(), width: Number(widthInput.value), height: Number(heightInput.value) });
+    const comparison = comparisonInput.value.trim() ? JSON.parse(comparisonInput.value) as unknown : undefined;
+    const parsed = parseApiDashboardConfig({ sources: sourceEditor.getSources(), width: Number(widthInput.value), height: Number(heightInput.value),
+      layout: layoutInput.value, comparison });
     await api(`/admin/api/api-dashboards/${encodeURIComponent(dashboard.capture_id)}`, {
       method: "PATCH", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: nameInput.value, ...parsed, capture_interval_seconds: Number(intervalInput.value) }),
+      body: JSON.stringify({ name: nameInput.value, ...parsed, comparison: parsed.comparison ?? null, capture_interval_seconds: Number(intervalInput.value) }),
     });
     form.dataset.dirty = "false";
     callbacks.showMessage("API dashboard configuration saved. Click Refresh data to view the updated settings.", false, "dashboards");
