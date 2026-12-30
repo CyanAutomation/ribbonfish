@@ -2,7 +2,7 @@ import { isPNG, storePngAsset } from "./asset-store.ts";
 import { ASSET_WRITE_LEASE_MS } from "./asset-registry.ts";
 import { isSupportedCaptureInterval } from "./intervals.ts";
 import { CloudflareBrowserRunCaptureProvider } from "./cloudflare-browser-run-provider.ts";
-import { CaptureProviderError, type BrowserUsageHeaderStatus, type CaptureProvider } from "./capture-provider.ts";
+import { CaptureProviderError, type BrowserUsageHeaderStatus, type CaptureProvider, type CaptureRenderResult } from "./capture-provider.ts";
 
 export type { BrowserUsageHeaderStatus } from "./capture-provider.ts";
 export { parseBrowserUsageHeader } from "./cloudflare-browser-run-provider.ts";
@@ -20,6 +20,7 @@ interface CaptureErrorOptions {
   browserRunElapsedMs?: number;
   browserMsHeaderStatus?: BrowserUsageHeaderStatus;
   browserStarted?: boolean;
+  stale?: boolean;
   cause?: unknown;
 }
 
@@ -37,8 +38,9 @@ class CaptureError extends Error {
   browserRunElapsedMs: number;
   browserMsHeaderStatus: BrowserUsageHeaderStatus;
   browserStarted: boolean;
+  stale: boolean;
   constructor(message: string, { retryable = false, status = null, browserMs = 0, browserRunElapsedMs = 0,
-    browserMsHeaderStatus = "unavailable", browserStarted = false, cause }: CaptureErrorOptions = {}) {
+    browserMsHeaderStatus = "unavailable", browserStarted = false, stale = false, cause }: CaptureErrorOptions = {}) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = "CaptureError";
     this.retryable = retryable;
@@ -47,6 +49,7 @@ class CaptureError extends Error {
     this.browserRunElapsedMs = browserRunElapsedMs;
     this.browserMsHeaderStatus = browserMsHeaderStatus;
     this.browserStarted = browserStarted;
+    this.stale = stale;
   }
 }
 
@@ -129,30 +132,30 @@ export async function captureScreenshot(
   target: CaptureTarget,
   env: Pick<ManagementBindings, "CAPTURE_ALLOWED_HOSTS" | "BROWSER" | "ASSETS" | "DB">,
   provider?: CaptureProvider,
+  leaseIsCurrent?: () => Promise<boolean>,
 ) {
-  const spec = captureRenderSpec(target, env, provider);
+  if (!provider && typeof env.BROWSER?.quickAction !== "function") {
+    throw new CaptureError("Browser Run binding is unavailable.", { retryable: true });
+  }
+  const spec = createCaptureRenderSpec(target, env);
   const selectedProvider = provider ?? new CloudflareBrowserRunCaptureProvider(env.BROWSER);
   const rendered = await renderWithProvider(selectedProvider, spec);
   const completedRequest = completedCaptureRequest(rendered);
-  validateProviderRender(rendered, completedRequest);
-  const capturedAt = Date.now();
-  const asset = await publishCapturePNG(rendered.png, env, completedRequest);
-  return { sha256: asset.sha256, size: asset.size, captured_at: capturedAt, ...completedRequest };
+  if (leaseIsCurrent && !await leaseIsCurrent()) {
+    throw new CaptureError("Capture attempt lease is stale.", { ...completedRequest, stale: true });
+  }
+  return await publishCaptureRenderResult(rendered, env);
 }
 
-function captureRenderSpec(
+export function createCaptureRenderSpec(
   target: CaptureTarget,
-  env: Pick<ManagementBindings, "CAPTURE_ALLOWED_HOSTS" | "BROWSER">,
-  provider: CaptureProvider | undefined,
+  env: Pick<ManagementBindings, "CAPTURE_ALLOWED_HOSTS">,
 ) {
   const url = validateCaptureTargetURL(target.url, env.CAPTURE_ALLOWED_HOSTS);
   const width = target.viewport_width;
   const height = target.viewport_height;
   if (!isValidCaptureViewport(width, height)) {
     throw new CaptureError("Stored capture viewport is invalid.");
-  }
-  if (!provider && typeof env.BROWSER?.quickAction !== "function") {
-    throw new CaptureError("Browser Run binding is unavailable.", { retryable: true });
   }
   const waitForSelector = normalizeCaptureSelector(target.wait_for_selector);
   return {
@@ -164,7 +167,19 @@ function captureRenderSpec(
   } as const;
 }
 
-async function renderWithProvider(provider: CaptureProvider, spec: ReturnType<typeof captureRenderSpec>) {
+export async function publishCaptureRenderResult(
+  rendered: CaptureRenderResult,
+  env: Pick<ManagementBindings, "ASSETS" | "DB">,
+  options: { registerAsset?: boolean } = {},
+) {
+  const completedRequest = completedCaptureRequest(rendered);
+  validateProviderRender(rendered, completedRequest);
+  const capturedAt = Date.now();
+  const asset = await publishCapturePNG(rendered.png, env, completedRequest, options.registerAsset !== false);
+  return { sha256: asset.sha256, size: asset.size, captured_at: capturedAt, ...completedRequest, providerElapsedMs: rendered.elapsed_ms };
+}
+
+async function renderWithProvider(provider: CaptureProvider, spec: ReturnType<typeof createCaptureRenderSpec>) {
   try {
     return await provider.render(spec);
   } catch (error) {
@@ -204,10 +219,11 @@ function validateProviderRender(
   }
 }
 
-async function publishCapturePNG(png: Uint8Array, env: Pick<ManagementBindings, "ASSETS" | "DB">, completedRequest: CaptureErrorOptions) {
+async function publishCapturePNG(png: Uint8Array, env: Pick<ManagementBindings, "ASSETS" | "DB">,
+  completedRequest: CaptureErrorOptions, registerAsset = true) {
   try {
     return await storePngAsset(png, env.ASSETS, {
-      db: env.DB,
+      ...(registerAsset ? { db: env.DB } : {}),
       stagingMs: ASSET_WRITE_LEASE_MS,
     });
   } catch (error) {

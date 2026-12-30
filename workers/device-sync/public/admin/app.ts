@@ -22,6 +22,7 @@ import { createApiDashboardSourceEditor } from "./api-dashboard-editor.ts";
 import { parseApiDashboardConfig } from "../../src/api-dashboard/config.ts";
 import { renderApiDashboards } from "./api-dashboard-view.ts";
 import { createCaptureTargetRenderer } from "./capture-sites-view.ts";
+import { createCaptureNodeManagementPanel } from "./capture-node-controls.ts";
 import { renderPlaylistReadiness, type PlaylistReadinessViewData } from "./playlist-readiness-view.ts";
 import { renderCaptureEfficiencyModule } from "./capture-efficiency-module.ts";
 import { renderFleetOverviewA2ui } from "./fleet-overview.ts";
@@ -88,6 +89,9 @@ const apiDashboardCreateEditor = createApiDashboardSourceEditor(
   requiredFormControl<HTMLTextAreaElement>(apiDashboardCreateForm, "sources-json"),
 );
 let latestOverview: any = null;
+let captureNodeManagementState: { enabled: boolean; nodes: any[]; pendingEnrollments: any[] } = {
+  enabled: false, nodes: [], pendingEnrollments: [],
+};
 let pendingEnrollmentsLoaded = false;
 let pendingEnrollmentIDs = new Set<string>();
 let playlistEditSource: { playlist_id: string; revision: string } | null = null;
@@ -640,7 +644,29 @@ const renderCaptureTargets = createCaptureTargetRenderer({
   filterCaptureTargets,
   showMessage,
   showConfirmDialog,
+  getCaptureNodeState: () => captureNodeManagementState,
+  onCaptureProviderSaved: () => { void refreshData(); },
 });
+
+function renderCaptureNodeManagement() {
+  const root = requiredElement<HTMLElement>(document, "#capture-node-management-root");
+  root.replaceChildren();
+  root.hidden = !captureNodeManagementState.enabled;
+  if (!captureNodeManagementState.enabled) return;
+  root.append(createCaptureNodeManagementPanel({
+    enabled: true,
+    nodes: captureNodeManagementState.nodes,
+    pendingEnrollments: captureNodeManagementState.pendingEnrollments,
+    confirmRevoke: async (nodeID) => showConfirmDialog({
+      title: "Revoke Archerfish agent?",
+      description: `Revoke ${nodeID}? It will lose the ability to claim or publish captures. Its active lease will be fenced.`,
+      confirmLabel: "Revoke agent",
+      destructive: true,
+    }),
+    onChanged: () => { void refreshData(); },
+    onError: (error) => showMessage(error instanceof Error ? error.message : "Archerfish agent action failed.", true, "sites"),
+  }));
+}
 
 function renderAvailableSites(targets, selectedIDs = null) {
   const list = requiredElement(document, "#available-sites .asset-selection__list");
@@ -1072,6 +1098,17 @@ async function refreshData(): Promise<boolean> {
     api("/admin/api/api-dashboards").catch(() => []),
   ]);
   if (hasUnsavedApiDashboardChanges()) return false;
+  if (overview.capture_node_enabled === true) {
+    const [nodes, pendingEnrollments] = await Promise.all([
+      api("/admin/api/capture-nodes").catch(() => null),
+      api("/admin/api/capture-nodes/enrollment-requests").catch(() => null),
+    ]);
+    captureNodeManagementState = nodes && pendingEnrollments
+      ? { enabled: true, nodes, pendingEnrollments }
+      : { enabled: false, nodes: [], pendingEnrollments: [] };
+  } else {
+    captureNodeManagementState = { enabled: false, nodes: [], pendingEnrollments: [] };
+  }
   intervalDefinitions = intervals;
   populateIntervalSelect(requiredElement(document, "#playlist-form [name=rotation_interval]"), intervals.rotation.options,
     intervals.rotation.default, (option) => option.value);
@@ -1104,6 +1141,7 @@ async function refreshData(): Promise<boolean> {
     overview.capture_efficiency,
   );
   renderCaptureTargets(browserTargets, captureDecisions);
+  renderCaptureNodeManagement();
   renderApiDashboards(apiDashboards, { showMessage, showConfirmDialog });
   renderAvailableSites(overview.capture_targets ?? []);
   renderDevices(overview.devices, overview.active_playlist);

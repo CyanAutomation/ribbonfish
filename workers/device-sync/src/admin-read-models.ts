@@ -99,7 +99,8 @@ export async function readOverview(env: WorkerEnvironment) {
       "FROM audit_events ORDER BY occurred_at DESC LIMIT ?",
     ).bind(20).all(),
     env.DB.prepare(
-      "SELECT t.capture_id, t.url, t.name, t.capture_type, t.api_status_json, t.api_last_fetch_at, t.api_last_image_at, t.capture_interval_seconds, t.viewport_width, t.viewport_height, t.wait_for_selector, " +
+      "SELECT t.capture_id, t.url, t.name, t.capture_type, t.capture_provider, t.capture_node_id, t.capture_provider_scope, " +
+      "t.api_status_json, t.api_last_fetch_at, t.api_last_image_at, t.capture_interval_seconds, t.viewport_width, t.viewport_height, t.wait_for_selector, " +
       "CASE WHEN t.current_sha256 IS NOT NULL AND t.last_success_at >= ? THEN t.current_sha256 ELSE t.placeholder_sha256 END AS sha256, " +
       "CASE WHEN t.current_size IS NOT NULL AND t.last_success_at >= ? THEN t.current_size ELSE t.placeholder_size END AS size, " +
       "t.last_attempt_at, t.last_success_at, " +
@@ -328,54 +329,101 @@ function summarizeOverviewCaptureTargets(
     history.push(row);
     historyByCapture.set(row.capture_id, history);
   }
-  return targets.map((target) => {
-    const source = target.capture_type === "api-dashboard" ? null : new URL(target.url);
-    const runtime = runtimeAverageByCapture.get(target.capture_id);
-    const duration = durationSummaryByCapture.get(target.capture_id);
-    const history = summarizeCaptureHistory((historyByCapture.get(target.capture_id) ?? []).map((row) => ({
-      captured_at: Number(row.captured_at),
-      sha256: typeof row.sha256 === "string" ? row.sha256 : null,
-      job_id: typeof row.job_id === "string" ? row.job_id : undefined,
-      quality_review: row.quality_review === "complete" || row.quality_review === "incomplete" || row.quality_review === "uncertain"
-        ? row.quality_review : null,
-      quality_review_reason: row.quality_review_reason === "loading" || row.quality_review_reason === "missing_content" ||
-        row.quality_review_reason === "authentication" || row.quality_review_reason === "layout" || row.quality_review_reason === "other"
-        ? row.quality_review_reason : null,
-    })));
-    const lastSuccessAt = finiteNonNegativeOrNull(target.last_success_at);
-    return {
-      capture_id: target.capture_id,
-      display_url: source ? source.origin + source.pathname : "API dashboard",
-      capture_type: target.capture_type ?? "browser-screenshot",
-      api_status: parseMetadata(target.api_status_json) ?? [],
-      api_last_fetch_at: target.api_last_fetch_at ?? null,
-      api_last_image_at: target.api_last_image_at ?? null,
-      name: target.name ?? null,
-      capture_interval_seconds: target.capture_interval_seconds,
-      wait_for_selector: target.wait_for_selector,
-      viewport: { width: target.viewport_width, height: target.viewport_height },
-      sha256: target.sha256,
-      size: target.size,
-      last_attempt_at: target.last_attempt_at,
-      last_success_at: target.last_success_at,
-      screenshot_age_seconds: lastSuccessAt === null ? null : Math.max(0, Math.floor((now - lastSuccessAt) / 1000)),
-      ...history,
-      last_error: target.last_error,
-      job_status: target.job_status,
-      next_due_at: target.next_due_at,
-      schedule_reviewed: target.schedule_reviewed_at != null,
-      active_in_playlist: target.active_in_playlist === 1,
-      average_browser_ms: target.capture_type !== "api-dashboard" && typeof runtime?.average_browser_ms === "number" && Number.isFinite(runtime.average_browser_ms)
-        ? runtime.average_browser_ms : null,
-      browser_ms_samples: Number(runtime?.sample_count ?? 0),
-      browser_ms_source_totals: {
-        response_header: finiteNonNegativeOrNull(runtime?.response_header_browser_ms_total) ?? 0,
-        reserve: finiteNonNegativeOrNull(runtime?.reserve_browser_ms_total) ?? 0,
-        unknown: finiteNonNegativeOrNull(runtime?.unknown_browser_ms_total) ?? 0,
-      },
-      duration_summary: target.capture_type === "api-dashboard" ? null : summarizeDurationAggregate(duration, reserveMs),
-    };
-  });
+  return targets.map((target) => summarizeCaptureTarget(target, {
+    history: historyByCapture.get(target.capture_id) ?? [],
+    runtime: runtimeAverageByCapture.get(target.capture_id),
+    duration: durationSummaryByCapture.get(target.capture_id),
+    now,
+    reserveMs,
+  }));
+}
+
+function summarizeCaptureTarget(target: SqlRow, data: {
+  history: SqlRow[]; runtime: SqlRow | undefined; duration: SqlRow | undefined; now: number; reserveMs: number;
+}) {
+  const history = summarizeCaptureHistory(data.history.map(mapCaptureHistoryRow));
+  const lastSuccessAt = finiteNonNegativeOrNull(target.last_success_at);
+  return {
+    capture_id: target.capture_id,
+    display_url: captureTargetDisplayURL(target),
+    capture_type: target.capture_type,
+    capture_provider: target.capture_provider,
+    capture_node_id: target.capture_node_id,
+    capture_provider_scope: target.capture_provider_scope,
+    api_status: parseMetadata(target.api_status_json) ?? [],
+    api_last_fetch_at: target.api_last_fetch_at ?? null,
+    api_last_image_at: target.api_last_image_at ?? null,
+    name: target.name,
+    capture_interval_seconds: target.capture_interval_seconds,
+    wait_for_selector: target.wait_for_selector,
+    viewport: { width: target.viewport_width, height: target.viewport_height },
+    sha256: target.sha256,
+    size: target.size,
+    last_attempt_at: target.last_attempt_at,
+    last_success_at: target.last_success_at,
+    screenshot_age_seconds: lastSuccessAt === null ? null : Math.max(0, Math.floor((data.now - lastSuccessAt) / 1000)),
+    ...history,
+    last_error: target.last_error,
+    job_status: target.job_status,
+    next_due_at: target.next_due_at,
+    schedule_reviewed: target.schedule_reviewed_at != null,
+    active_in_playlist: target.active_in_playlist === 1,
+    ...captureRuntimeSummary(target, data.runtime),
+    duration_summary: target.capture_type === "api-dashboard" ? null : summarizeDurationAggregate(data.duration, data.reserveMs),
+  };
+}
+
+function captureTargetDisplayURL(target: SqlRow): string {
+  if (target.capture_type === "api-dashboard") return "API dashboard";
+  const source = new URL(target.url);
+  return source.origin + source.pathname;
+}
+
+function mapCaptureHistoryRow(row: SqlRow) {
+  return {
+    captured_at: Number(row.captured_at),
+    sha256: typeof row.sha256 === "string" ? row.sha256 : null,
+    job_id: typeof row.job_id === "string" ? row.job_id : undefined,
+    quality_review: captureQualityReview(row.quality_review),
+    quality_review_reason: captureQualityReviewReason(row.quality_review_reason),
+  };
+}
+
+function captureQualityReview(value: unknown): "complete" | "incomplete" | "uncertain" | null {
+  return value === "complete" || value === "incomplete" || value === "uncertain" ? value : null;
+}
+
+function captureQualityReviewReason(value: unknown): "loading" | "missing_content" | "authentication" | "layout" | "other" | null {
+  return value === "loading" || value === "missing_content" || value === "authentication" || value === "layout" || value === "other"
+    ? value : null;
+}
+
+function captureRuntimeSummary(target: SqlRow, runtime: SqlRow | undefined) {
+  return {
+    average_browser_ms: averageBrowserRun(target.capture_type, runtime),
+    browser_ms_samples: runtime ? Number(runtime.sample_count ?? 0) : 0,
+    browser_ms_source_totals: captureBrowserRunTotals(runtime),
+  };
+}
+
+function averageBrowserRun(captureType: string, runtime: SqlRow | undefined): number | null {
+  if (captureType === "api-dashboard" || !runtime) return null;
+  const average = runtime.average_browser_ms;
+  if (typeof average !== "number" || !Number.isFinite(average)) return null;
+  return average;
+}
+
+function captureBrowserRunTotals(runtime: SqlRow | undefined) {
+  if (!runtime) return { response_header: 0, reserve: 0, unknown: 0 };
+  return {
+    response_header: finiteMetricOrZero(runtime.response_header_browser_ms_total),
+    reserve: finiteMetricOrZero(runtime.reserve_browser_ms_total),
+    unknown: finiteMetricOrZero(runtime.unknown_browser_ms_total),
+  };
+}
+
+function finiteMetricOrZero(value: unknown): number {
+  return finiteNonNegativeOrNull(value) ?? 0;
 }
 
 function summarizeOverviewCaptureEfficiency(

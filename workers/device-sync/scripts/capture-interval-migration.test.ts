@@ -2,12 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
+import { withoutCaptureNodeExecutionTriggers } from "./migration-fixtures.ts";
 
 test("capture interval migration adds choices and preserves target relationships and triggers", async () => {
   const db = new DatabaseSync(":memory:");
   try {
     db.exec("PRAGMA foreign_keys = ON;");
-    const schema = await readFile(new URL("../schema.sql", import.meta.url), "utf8");
+    const schema = withoutCaptureNodeExecutionTriggers(await readFile(new URL("../schema.sql", import.meta.url), "utf8"));
     const previousSchema = schema.replace(
       "CHECK (capture_interval_seconds IN (60, 300, 900, 1800, 3600, 10800, 21600, 43200, 86400))",
       "CHECK (capture_interval_seconds IN (900, 1800, 3600, 21600, 86400))",

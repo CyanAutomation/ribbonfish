@@ -45,21 +45,20 @@ The management API uses the existing Cloudflare Access identity and
      --command "SELECT name FROM d1_migrations ORDER BY name" --json
    ```
 
-   At the time this prerequisite was authorized, the expected latest entry was
-   `0029_jev_assessment_attempts.sql`. Stop if the ledger differs or contains
-   another pending migration; do not apply a migration without separate
-   operator approval.
-2. Apply only `0030_capture_admission_hold.sql` through the approved migration
-   procedure. It is additive and seeds `paused = 0`, so old Workers continue
-   admitting work. It does not need a capture drain. Do not include Archerfish
-   migrations `0030`–`0032` from PR #224; they must be renumbered to `0031`–
-   `0033` after this migration is reviewed and applied.
-3. Verify the new table has exactly singleton `1`, `paused = 0`, and the three
+   The approved prerequisite was applied after the ledger at
+   `0029_jev_assessment_attempts.sql`. The production ledger was read back with
+   `0030_capture_admission_hold.sql` exactly once.
+2. Do not rerun migration 0030. It is additive, seeded `paused = 0`, and its
+   trigger applies to older Worker insert paths. The separately reviewed
+   Archerfish follow-up adds only `0031_capture_nodes.sql`,
+   `0032_capture_node_completion_witness.sql`, and
+   `0033_capture_node_failure_witness.sql` in that order.
+3. The prerequisite readback confirmed the singleton `1`, `paused = 0`, and the three
    `capture_jobs_admission_control_missing`, `capture_jobs_admission_control_invalid`,
-   and `capture_jobs_admission_guard` triggers exist. Verify existing queued and
-   running capture rows were preserved. Then deploy the hold-capable Worker
-   with its regular deployment controls. Do not change Queue consumers or
-   schedules as part of this migration.
+   and `capture_jobs_admission_guard` triggers exist. It preserved existing
+   capture rows. The hold-capable Workers and normal Queue consumers are now
+   deployed and healthy; no Queue or schedule setting was changed for this
+   prerequisite.
 4. Verify the management Worker reports `GET /admin/api/capture-admission` as
    unpaused, the normal Cloudflare capture path still admits and completes a
    capture, and the native capture and dead-letter Queue consumers are healthy.
@@ -75,8 +74,14 @@ The management API uses the existing Cloudflare Access identity and
    accepted work continues through queue publication, retry, recovery, and
    completion. Do not delete queue messages or alter the existing Queue
    configuration.
-3. Wait for the following to reach zero before a later schema change requires
-   quiescence:
+3. For the Archerfish migration window, use the more specific two-cron-tick
+   D1 and Queue drain checks in
+   [`capture-node-phase2.md`](../../docs/capture-node-phase2.md#operator-rollout-procedure).
+   Keep draining until every queued/running/retry/outbox count and both Queue
+   and DLQ pending/in-flight counts are zero on both observations. A nonzero
+   count is a stop condition; leave the hold active and let accepted jobs drain.
+   The following query is the original compact D1 summary and does not replace
+   those separate counters:
 
    ```sql
    SELECT COUNT(*) AS active_jobs
@@ -90,15 +95,12 @@ The management API uses the existing Cloudflare Access identity and
        OR queue_dispatch_after_at IS NULL OR queue_dispatch_after_at <= unixepoch() * 1000);
    ```
 
-   Also confirm in the Cloudflare Queue dashboard that both
-   `ribbonfish-captures` and `ribbonfish-capture-dead-letter` have no pending
-   messages, and confirm the scheduled Worker is healthy. A nonzero count is a
-   stop condition; leave the hold active and let accepted jobs drain.
-4. Take the approved D1 recovery bookmark and confirm the migration ledger
-   immediately before applying any later migration. Keep the hold active while
-   applying and verifying all ordered migrations and deploying the compatible
-   Worker. `npm run migrate:management` applies every pending migration in the
-   checked-out package, so review that exact pending list before running it.
+   Also confirm the scheduled Worker and both consumers stay healthy.
+4. Take a fresh read-only D1 recovery bookmark after the two zero observations
+   and confirm the migration ledger before each later migration. Keep the hold
+   active while applying and verifying the ordered 0031–0033 Archerfish files
+   separately. `npm run migrate:management` applies every pending migration in
+   the checked-out package; do not use it for the one-file-at-a-time procedure.
    The normal merge workflow runs `scripts/migration-readiness.ts`; it checks
    `d1_migrations` and blocks both Worker deployments if any repository
    migration is unapplied. It does not apply migrations itself.
@@ -106,11 +108,10 @@ The management API uses the existing Cloudflare Access identity and
    Access-protected PATCH endpoint with `{ "paused": false }`, read the state
    back, and confirm new manual, scheduled, and playlist-triggered work resumes.
 
-If `0030` fails, stop before deploying the Worker. Preserve the recovery
-bookmark, inspect the migration ledger and actual table/trigger state, and
-follow the approved D1 recovery procedure before retrying. Do not drop the
-hold table or trigger as a rollback shortcut. If a later schema migration
-fails, stop before running subsequent migrations and leave the hold active.
+If any later Archerfish migration fails, stop before running subsequent files.
+Preserve the recovery bookmark, inspect the migration ledger and actual
+table/trigger state, and follow the approved D1 recovery procedure before any
+retry. Do not drop the hold table or trigger as a rollback shortcut.
 
 The hold is D1 state and is not reset by Worker deployment or code rollback.
 If the application is rolled back to a Worker that predates this endpoint while

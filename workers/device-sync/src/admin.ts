@@ -53,6 +53,8 @@ import {
 } from "./jev-use-cases.ts";
 import { assessPlaylistReadiness } from "./playlist-readiness.ts";
 import { readPlaylistContent } from "./playlist-revision.ts";
+import { createCaptureNodeManagementApi } from "./capture-node/management-api.ts";
+import { D1CaptureNodeStore } from "./capture-node/store.ts";
 import type { SqlRow, WorkerEnvironment, WorkerExecutionContext } from "./worker-contracts.ts";
 
 type AdminRequestContext = Partial<Pick<WorkerExecutionContext, "access" | "waitUntil">>;
@@ -158,6 +160,7 @@ async function dispatchAdminApiRoute(context: AdminRouteContext): Promise<Respon
     handleAdminEnrollmentRoutes,
     handleAdminDashboardRoutes,
     handleAdminCaptureRoutes,
+    handleAdminCaptureNodeRoutes,
     handleAdminAssetRoutes,
     handleAdminPlaylistRoutes,
     handleAdminDeviceRoutes,
@@ -169,10 +172,22 @@ async function dispatchAdminApiRoute(context: AdminRouteContext): Promise<Respon
   return jsonResponse({ error: "not found" }, 404);
 }
 
+async function handleAdminCaptureNodeRoutes({ request, env, actorID }: AdminRouteContext): Promise<Response | null> {
+  const api = createCaptureNodeManagementApi({
+    enabled: env.CAPTURE_NODE_ENABLED === "true",
+    store: new D1CaptureNodeStore(env),
+    resolveAccessIdentity: async () => actorID,
+  });
+  return await api(request);
+}
+
 async function handleAdminReadRoutes({ request, url, env, actorID }: AdminRouteContext): Promise<Response | null> {
   switch (url.pathname) {
     case "/admin/api/overview":
-      return await withAdminMethod(request, "GET", async () => jsonResponse(await readOverview(env)));
+      return await withAdminMethod(request, "GET", async () => jsonResponse({
+        ...await readOverview(env),
+        capture_node_enabled: env.CAPTURE_NODE_ENABLED === "true",
+      }));
     case "/admin/api/capture-forecast":
       return await withAdminMethod(request, "GET", async () => jsonResponse(await readCaptureForecast(env)));
     case "/admin/api/intervals":

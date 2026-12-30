@@ -56,6 +56,9 @@ function openConsole(initialDashboards = [], {
   storedCaptureView,
   unavailableLocalStorage = false,
   fakeTimers = false,
+  captureNodeEnabled = false,
+  captureNodes = [],
+  pendingCaptureNodeEnrollments = [],
 } = {}) {
   const dom = new JSDOM(html, { url: "https://example.test/admin/", runScripts: "outside-only" });
   const { window } = dom;
@@ -64,10 +67,37 @@ function openConsole(initialDashboards = [], {
   const scheduledTimers = new Map();
   let nextTimerID = 0;
   const overview = overviewFixture();
+  overview.capture_node_enabled = captureNodeEnabled;
   if (captureTargets) overview.capture_targets = captureTargets;
-  let apiDashboards = initialDashboards;
   const captureDecisions = initialDecisions;
   let fail = false;
+  const responseByPath = new Map([
+    ["/admin/api/capture-sites", { schedule_reviewed: false }],
+    ["/admin/api/playlists", { revision: "revision-1", capture_count: 2 }],
+    ["/admin/api/jev/capture-assessment", {
+      suggestion: "skip_once", risk: { score: 0, label: "Low", confidence: 0.9 },
+      skip_eligibility: { eligible: true, due_at: 1_800_000_000_000 },
+    }],
+    ["/admin/api/playlists/operations/rev-two/readiness", playlistReadinessResult()],
+    ["/admin/api/jev/playlist-readiness-assessment", playlistReadinessResult(true)],
+    ["/admin/api/active-playlist", { active_playlist: { playlist_id: "operations", revision: "rev-two" } }],
+    ["/admin/api/overview", overview],
+    ["/admin/api/capture-nodes", captureNodes],
+    ["/admin/api/capture-nodes/enrollment-requests", pendingCaptureNodeEnrollments],
+    ["/admin/api/api-dashboards", initialDashboards],
+    ["/admin/api/capture-decisions", captureDecisions],
+    ["/admin/api/intervals", {
+      capture: { default: 86400, options: [
+        { value: 900, label: "15 minutes" }, { value: 1800, label: "30 minutes" },
+        { value: 3600, label: "1 hour" }, { value: 10800, label: "3 hours" },
+        { value: 21600, label: "6 hours" }, { value: 43200, label: "12 hours" }, { value: 86400, label: "24 hours" },
+      ] },
+      rotation: { default: "90s", options: [
+        { value: "30s", label: "30 seconds" }, { value: "60s", label: "60 seconds" },
+        { value: "90s", label: "90 seconds" }, { value: "120s", label: "120 seconds" }, { value: "5m", label: "5 minutes" },
+      ] },
+    }],
+  ]);
   window.matchMedia = (query) => ({
     matches: smallScreen && query === "(max-width: 56rem)",
     media: query,
@@ -97,28 +127,7 @@ function openConsole(initialDashboards = [], {
   window.fetch = async (path, options = {}) => {
     calls.push(path);
     requests.push({ path, options });
-    const body = fail ? { error: "Refresh failed" } :
-      path === "/admin/api/capture-sites" ? { schedule_reviewed: false } :
-      path === "/admin/api/playlists" ? { revision: "revision-1", capture_count: 2 } :
-      path === "/admin/api/jev/capture-assessment" ? {
-        suggestion: "skip_once", risk: { score: 0, label: "Low", confidence: 0.9 },
-        skip_eligibility: { eligible: true, due_at: 1_800_000_000_000 },
-      } :
-      path === "/admin/api/playlists/operations/rev-two/readiness" ? playlistReadinessResult() :
-      path === "/admin/api/jev/playlist-readiness-assessment" ? playlistReadinessResult(true) :
-      path === "/admin/api/active-playlist" ? { active_playlist: { playlist_id: "operations", revision: "rev-two" } } :
-      path === "/admin/api/overview" ? overview : path === "/admin/api/api-dashboards" ? apiDashboards :
-      path === "/admin/api/capture-decisions" ? captureDecisions : path === "/admin/api/intervals" ? {
-        capture: { default: 86400, options: [
-          { value: 900, label: "15 minutes" }, { value: 1800, label: "30 minutes" },
-          { value: 3600, label: "1 hour" }, { value: 10800, label: "3 hours" },
-          { value: 21600, label: "6 hours" }, { value: 43200, label: "12 hours" }, { value: 86400, label: "24 hours" },
-        ] },
-        rotation: { default: "90s", options: [
-          { value: "30s", label: "30 seconds" }, { value: "60s", label: "60 seconds" },
-          { value: "90s", label: "90 seconds" }, { value: "120s", label: "120 seconds" }, { value: "5m", label: "5 minutes" },
-        ] },
-      } : [];
+    const body = fail ? { error: "Refresh failed" } : responseByPath.get(path) ?? [];
     return { ok: !fail, json: async () => body };
   };
   window.eval(appBundle);
@@ -135,9 +144,42 @@ function openConsole(initialDashboards = [], {
       pending.forEach(({ callback }) => callback());
     },
     setFailure(value) { fail = value; },
-    setDashboards(value) { apiDashboards = value; },
+    setDashboards(value) { responseByPath.set("/admin/api/api-dashboards", value); },
   };
 }
+
+test("enabled capture-node management appears in screenshot-site controls through the admin entrypoint", async () => {
+  const captureNode = {
+    node_id: "node-office", status: "approved", fingerprint: "f00d-cafe", software_version: "1.2.3",
+    capabilities: ["capture_claim", "capture_publish"], available: true, last_heartbeat_at: Date.now(),
+    last_capture_at: Date.now() - 1000, last_capture_outcome: "succeeded", last_error_code: null,
+  };
+  const { dom, window, calls, requests } = openConsole([], {
+    captureNodeEnabled: true,
+    captureNodes: [captureNode],
+    pendingCaptureNodeEnrollments: [{
+      request_id: "a".repeat(64), node_id: "node-pending", fingerprint: "dead-beef", software_version: "1.2.4", expires_at: Date.now() + 60_000,
+    }],
+  });
+  try {
+    await settle();
+    assert.ok(calls.includes("/admin/api/capture-nodes"));
+    assert.ok(calls.includes("/admin/api/capture-nodes/enrollment-requests"));
+    const selector = window.document.querySelector<HTMLSelectElement>("#capture-target-cards .capture-provider-control select");
+    assert.ok(selector);
+    assert.equal(selector.value, "cloudflare");
+    assert.match(window.document.querySelector("#capture-node-management-root").textContent, /node-pending/);
+    assert.match(window.document.querySelector("#capture-node-management-root").textContent, /node-office/);
+    selector.value = "capture_node:node-office";
+    selector.dispatchEvent(new window.Event("change"));
+    await settle();
+    assert.ok(requests.some(({ path, options }) => path.endsWith("/provider") && options.method === "PATCH" &&
+      JSON.parse(String(options.body)).node_id === "node-office"));
+    assert.equal(window.document.querySelector("#api-dashboard-list .capture-provider-control"), null);
+  } finally {
+    dom.window.close();
+  }
+});
 
 function playlistReadinessResult(withAssessment = false) {
   return {
