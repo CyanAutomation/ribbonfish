@@ -215,6 +215,7 @@ class IndependentControlPlaneEmulator {
   private unauthorizedFailureRecorded = false;
   private readonly heartbeatFaults = ["503", "429", "malformed"];
   private readonly claimFaults = ["429", "malformed", "drop"];
+  private resetRetryBackoffOnNextEmptyClaim = false;
   private readonly enrollmentIDs = new Set<string>();
 
   constructor(key: Buffer, cert: Buffer) {
@@ -230,6 +231,7 @@ class IndependentControlPlaneEmulator {
   get timeoutFailed() { return this.timeoutFailureRecorded; }
   get unauthorizedFailed() { return this.unauthorizedFailureRecorded; }
   get replayCount() { return this.uploadedDigests.length; }
+  get transientFaultsDrained() { return this.heartbeatFaults.length === 0 && this.claimFaults.length === 0; }
 
   private async handle(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse) {
     const body = await readRequestBody(request);
@@ -304,9 +306,16 @@ class IndependentControlPlaneEmulator {
 
   private handleHeartbeat(response: import("node:http").ServerResponse) {
     if (!this.approved) return responseJSON(response, 403, { error: "pending approval" });
+    if (this.resetRetryBackoffOnNextEmptyClaim) {
+      return responseJSON(response, 200, { protocol_version: "v1", server_time: Date.now(), lease_seconds: 90, node_status: "approved" });
+    }
     const fault = this.heartbeatFaults.shift();
-    if (fault === "503" || fault === "429") return responseJSON(response, Number(fault), { error: "injected transient response" });
+    if (fault === "503" || fault === "429") {
+      this.resetRetryBackoffOnNextEmptyClaim = true;
+      return responseJSON(response, Number(fault), { error: "injected transient response" });
+    }
     if (fault === "malformed") {
+      this.resetRetryBackoffOnNextEmptyClaim = true;
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end("{");
       return;
@@ -316,14 +325,23 @@ class IndependentControlPlaneEmulator {
 
   private handleClaim(response: import("node:http").ServerResponse) {
     if (!this.approved) return responseJSON(response, 403, { error: "pending approval" });
+    if (this.resetRetryBackoffOnNextEmptyClaim) {
+      this.resetRetryBackoffOnNextEmptyClaim = false;
+      return responseJSON(response, 200, { protocol_version: "v1", server_time: Date.now(), job: null });
+    }
     const fault = this.claimFaults.shift();
-    if (fault === "429") return responseJSON(response, 429, { error: "injected rate limit" });
+    if (fault === "429") {
+      this.resetRetryBackoffOnNextEmptyClaim = true;
+      return responseJSON(response, 429, { error: "injected rate limit" });
+    }
     if (fault === "malformed") {
+      this.resetRetryBackoffOnNextEmptyClaim = true;
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end("{\"protocol_version\":");
       return;
     }
     if (fault === "drop") {
+      this.resetRetryBackoffOnNextEmptyClaim = true;
       response.socket?.destroy();
       return;
     }
@@ -558,6 +576,23 @@ function agentDiagnostics(container: string, secret: string) {
   return `container=${container} state=${state}\n${safeOutput}`;
 }
 
+function workerAgentDiagnostics(
+  harness: LocalWorkerHarness,
+  container: string,
+  secret: string,
+  proxy: ReturnType<typeof createFixtureProxy>,
+  origin: ReturnType<typeof createFixtureOrigin>,
+  jobID?: string,
+) {
+  const workerState = jobID ? `job_state=${JSON.stringify(harness.query<{ status: string; execution_generation: number }>(
+    "SELECT status, execution_generation FROM capture_jobs WHERE job_id = ?", jobID))}\nlease_state=${JSON.stringify(
+    harness.query<{ status: string }>("SELECT status FROM capture_node_job_leases WHERE job_id = ?", jobID))}` : "";
+  const workerLogs = redactQualificationSecret(harness.logs.join(""), secret).slice(-8_000);
+  return [agentDiagnostics(container, secret), `proxy_destinations=${proxy.connects.join(",")}`,
+    `synthetic_origin_page_requests=${origin.pageRequests}`, workerState, `wrangler_logs:\n${workerLogs}`]
+    .filter(Boolean).join("\n");
+}
+
 function stopAgent(container: string, secret: string) {
   run("docker", ["stop", "--time", "10", container], { timeout: 15_000, allowFailure: true });
   const rawLogs = dockerLogs(container);
@@ -653,11 +688,13 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
     "a different identity cannot replace the emulator's enrolled key");
   emulator.approve();
   await waitFor(() => emulator.completedReplay && emulator.timeoutFailed && emulator.unauthorizedFailed,
-    "Archerfish did not complete emulator faults, expired-lease fencing, replay, timeout, and egress rejection", 120_000,
-    { diagnostics });
+    "Archerfish did not complete emulator faults, expired-lease fencing, replay, timeout, and egress rejection", 90_000,
+    { diagnostics: () => `${diagnostics()}\nemulator_requests=${JSON.stringify(emulator.requests)}\n` +
+      `emulator_faults_drained=${emulator.transientFaultsDrained}` });
 
   assert.equal(emulator.violations.length, 0, `independent signature verifier rejected no valid agent requests: ${emulator.violations.join(",")}`);
   assert.equal(emulator.expiredRejected, true, "an expired first lease was rejected by the emulator");
+  assert.equal(emulator.transientFaultsDrained, true, "each injected transient fault reached the real client");
   assert.equal(emulator.replayCount, 2, "lost completion acknowledgement caused exactly one duplicate upload");
   assert.equal(emulator.uploadedDigests[0], emulator.uploadedDigests[1], "replayed upload bytes have the same digest");
   assert.ok(emulator.requests.some((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")));
@@ -709,7 +746,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
     const response = await harness.request("/admin/api/capture-nodes/enrollment-requests");
     return response.status === 200 && response.json<Array<{ node_id: string }>>().some((node) => node.node_id === nodeID);
   }, "real agent enrollment did not reach the actual Ribbonfish control plane", 30_000,
-  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
+  { diagnostics: () => workerAgentDiagnostics(harness, container, privateKeyPEM, proxy, origin) });
   const pendingResponse = await harness.request("/admin/api/capture-nodes/enrollment-requests");
   const pending = pendingResponse.json<Array<{ request_id: string; node_id: string }>>().find((entry) => entry.node_id === nodeID);
   assert.ok(pending);
@@ -719,7 +756,8 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(approval.status, 200, approval.text());
   await waitFor(() => harness.query<{ available: number }>(
     "SELECT available FROM capture_nodes WHERE node_id = ?", nodeID).some((row) => row.available === 1),
-  "real Archerfish did not heartbeat after approval", 30_000, { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
+  "real Archerfish did not heartbeat after approval", 30_000,
+  { diagnostics: () => workerAgentDiagnostics(harness, container, privateKeyPEM, proxy, origin) });
 
   const siteResponse = await harness.request("/admin/api/capture-sites", {
     method: "POST", body: JSON.stringify({ url: `https://${CAPTURE_HOST}/fixture`, viewport: { width: 320, height: 240 } }),
@@ -739,7 +777,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   const normalJobID = normalRun.json<{ job_id: string }>().job_id;
   await waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID)
     .some((job) => job.status === "succeeded"), "real Archerfish did not publish the normal capture", 90_000,
-  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
+  { diagnostics: () => workerAgentDiagnostics(harness, container, privateKeyPEM, proxy, origin, normalJobID) });
   const normal = harness.query<{ sha256: string; history_sha256: string; size: number; browser_ms: number; provider_ms: number; generation: number }>(
     "SELECT t.current_sha256 AS sha256, h.sha256 AS history_sha256, t.current_size AS size, h.browser_ms, " +
     "h.provider_elapsed_ms AS provider_ms, j.execution_generation AS generation FROM capture_targets t " +
@@ -769,7 +807,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
     "SELECT j.status, l.status AS lease_status FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id WHERE j.job_id = ?",
     failedJobID).some((job) => job.status === "queued" && job.lease_status === "failed"),
   "real Archerfish failure did not reach durable Worker failure/retry state", 60_000,
-  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
+  { diagnostics: () => workerAgentDiagnostics(harness, container, privateKeyPEM, proxy, origin, failedJobID) });
   assert.equal(harness.query<{ current_sha256: string }>(
     "SELECT current_sha256 FROM capture_targets WHERE capture_id = ?", captureID)[0]?.current_sha256, normal.sha256,
   "a failed capture must keep the last good object");
@@ -779,7 +817,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(recovery.status, 200);
   await waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", failedJobID)
     .some((job) => job.status === "succeeded"), "real agent did not recover the retried durable job", 90_000,
-  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
+  { diagnostics: () => workerAgentDiagnostics(harness, container, privateKeyPEM, proxy, origin, failedJobID) });
   const recovered = harness.query<{ generation: number; history_count: number; sha256: string; slot_owner: string | null }>(
     "SELECT j.execution_generation AS generation, (SELECT COUNT(*) FROM capture_history h WHERE h.capture_id = t.capture_id) AS history_count, " +
     "t.current_sha256 AS sha256, s.owner_id AS slot_owner FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id " +
