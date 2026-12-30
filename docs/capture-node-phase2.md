@@ -81,13 +81,13 @@ The lease table references `capture_jobs`, `capture_targets`, and `capture_nodes
 
 ### Current release state and future gates
 
-The repaired main branch is `74a88881ec285379fe07d9fce2621465b098c233` (`#227`). It restored normal capture transitions by checking direct-row D1 witnesses because SQLite trigger writes contribute to `meta.changes`. The Archerfish migrations are already applied. Production `CAPTURE_NODE_ENABLED` remains `false`, so the signed node API and management routes remain unavailable there; existing Cloudflare captures remain the default. This qualification change does not apply schema, alter Cloudflare configuration, enroll agents, or change the feature flag.
+Main includes the repaired capture transitions and the Archerfish qualification harness in `f7e681b8255d4773af2a771c46fa30d0b278ade9` (`#228`). The additive migrations 0030–0033 are already applied. At that release, production `CAPTURE_NODE_ENABLED` remained `false`, so the signed node API and management routes stayed unavailable; existing Cloudflare captures remained the default. Main passed 710 Device Sync tests, both production Worker deployments, and native AMD64/ARM64 local-only qualification with 14 tests per architecture and no skips. The qualification release did not alter schema, Cloudflare configuration, node enrollment, or the feature flag.
 
 Activation remains a separate reviewed operation. Before a future activation, verify the migration ledger contains 0030–0033 exactly once, confirm the repaired Worker and existing Cloudflare accounting/Queue behavior, and complete the physical host qualification for the actual deployment hardware. Keep the feature flag false until those gates and a distinct activation approval are complete. Do not reapply migrations 0031–0033; the schema is already applied. No automatic node-pool failover is part of this phase.
 
 To roll back provider use after a future activation, first return every Archerfish-assigned site to Cloudflare through the Access-protected management API while `CAPTURE_NODE_ENABLED=true`. Verify assignments and Cloudflare readiness, then disable the feature flag. Leave additive schema in place. If an application rollback occurs while the hold is still active, keep the hold active and restore a hold-capable Worker before resuming admission; older Workers' job inserts are still fenced by the database trigger. Do not run a destructive down migration.
 
-Image publication is separate and requires its own main/environment approval. Physical Agentlab and Raspberry Pi qualification, node enrollment, and any feature activation are later tasks. The current PR performs none of these operations.
+Image publication is separate and requires its own main/environment approval. Physical Rurilab qualification, node enrollment, and any feature activation are later tasks. See the [Linux operator runbook](archerfish-linux-operator-runbook.md) for the pinned Compose package and offline ARM64 qualification procedure. This default-off release did not publish an image, enroll a node, access a live site, or activate the feature.
 
 ## Validation boundary
 

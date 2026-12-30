@@ -21,6 +21,24 @@ interface QualificationWorkflow {
   jobs: Record<string, { "timeout-minutes"?: number; steps?: WorkflowStep[] }>;
 }
 
+interface PinnedCompose {
+  services: Record<string, {
+    image?: string;
+    build?: unknown;
+    profiles?: string[];
+    pull_policy?: string;
+    user?: string;
+    read_only?: boolean;
+    cap_drop?: string[];
+    security_opt?: string[];
+    networks?: string[];
+    environment?: Record<string, string>;
+    ports?: unknown[];
+    expose?: unknown[];
+  }>;
+  networks: Record<string, { internal?: boolean }>;
+}
+
 const requiredPatterns = [
   "workers/capture-node/**",
   "workers/device-sync/src/**",
@@ -33,6 +51,7 @@ const requiredPatterns = [
   "workers/device-sync/package-lock.json",
   "workers/device-sync/wrangler*.toml",
   "docs/capture-node-phase2.md",
+  "docs/archerfish-linux-operator-runbook.md",
   ".github/workflows/capture-node-image.yml",
 ];
 
@@ -66,4 +85,43 @@ test("native Archerfish qualification retains read-only, local-only and bounded 
   const qualification = job.steps?.find((step) => step.name === "Run simulator, emulator, and Worker sandbox qualification");
   assert.ok(qualification);
   assert.equal(qualification["timeout-minutes"], 20, "native qualification remains bounded");
+});
+
+test("the Linux install package requires an immutable image pin and preserves the node isolation boundary", async () => {
+  const composeSource = await readFile(new URL("workers/capture-node/compose.pinned.yaml", root), "utf8");
+  const compose = parse(composeSource, { uniqueKeys: true }) as PinnedCompose;
+  const agent = compose.services["archerfish-agent"];
+  const proxy = compose.services["archerfish-egress"];
+  assert.ok(agent);
+  assert.ok(proxy);
+  assert.match(agent.image ?? "", /^\$\{ARCHERFISH_IMAGE:\?/);
+  assert.match(agent.image ?? "", /sha256/);
+  assert.equal(proxy.image, agent.image, "agent and proxy use the same release image");
+  assert.deepEqual(agent.profiles, ["capture"], "the node is not started by a default Compose up");
+  assert.deepEqual(proxy.profiles, ["capture"]);
+  assert.equal(agent.pull_policy, "never", "offline runs cannot pull a different image");
+  assert.equal(proxy.pull_policy, "never");
+  assert.equal(agent.build, undefined, "the installation package never builds a mutable local image");
+  assert.equal(proxy.build, undefined, "the proxy also uses the immutable release image");
+  assert.equal(agent.user, "1000:1000");
+  assert.equal(agent.read_only, true);
+  assert.deepEqual(agent.cap_drop, ["ALL"]);
+  assert.ok(agent.security_opt?.includes("no-new-privileges:true"));
+  assert.ok(agent.security_opt?.includes("seccomp:./archerfish-seccomp-profile.json"));
+  assert.deepEqual(agent.networks, ["capture_internal"]);
+  assert.deepEqual(proxy.networks, ["capture_internal", "capture_outbound"]);
+  assert.equal(compose.networks.capture_internal?.internal, true);
+  assert.equal(agent.environment?.CAPTURE_NODE_ENABLED, "${CAPTURE_NODE_ENABLED:-false}");
+  for (const service of [agent, proxy]) {
+    assert.equal(service.ports, undefined, "no host ports are published");
+    assert.equal(service.expose, undefined, "no container ports are exposed by Compose");
+  }
+  assert.doesNotMatch(composeSource, /network_mode:\s*host|privileged:\s*true|cap_add:|\/var\/run\/docker\.sock/);
+
+  const runbook = await readFile(new URL("docs/archerfish-linux-operator-runbook.md", root), "utf8");
+  assert.match(runbook, /REPLACE_AFTER_APPROVED_PUBLICATION/);
+  assert.match(runbook, /offline.*qualification/i);
+  assert.match(runbook, /memory cgroup/i);
+  assert.match(runbook, /0400/);
+  assert.match(runbook, /do not visit a real site|synthetic HTTPS/i);
 });

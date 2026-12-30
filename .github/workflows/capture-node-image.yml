@@ -14,6 +14,7 @@ on:
       - "workers/device-sync/package-lock.json"
       - "workers/device-sync/wrangler*.toml"
       - "docs/capture-node-phase2.md"
+      - "docs/archerfish-linux-operator-runbook.md"
       - ".github/workflows/capture-node-image.yml"
   push:
     branches: [main]
@@ -29,6 +30,7 @@ on:
       - "workers/device-sync/package-lock.json"
       - "workers/device-sync/wrangler*.toml"
       - "docs/capture-node-phase2.md"
+      - "docs/archerfish-linux-operator-runbook.md"
       - ".github/workflows/capture-node-image.yml"
 
 permissions:
