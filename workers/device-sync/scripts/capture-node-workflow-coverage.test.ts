@@ -8,6 +8,8 @@ const root = new URL("../../../", import.meta.url);
 interface WorkflowStep {
   name?: string;
   uses?: string;
+  if?: string;
+  run?: string;
   "timeout-minutes"?: number;
   with?: Record<string, unknown>;
 }
@@ -34,6 +36,10 @@ interface PinnedCompose {
     networks?: string[];
     environment?: Record<string, string>;
     tmpfs?: string[];
+    mem_limit?: string;
+    cpus?: number;
+    pids_limit?: number;
+    shm_size?: string;
     ports?: unknown[];
     expose?: unknown[];
   }>;
@@ -54,6 +60,7 @@ const requiredPatterns = [
   "docs/capture-node-phase2.md",
   "docs/archerfish-linux-operator-runbook.md",
   ".github/workflows/capture-node-image.yml",
+  ".github/workflows/publish-archerfish.yml",
 ];
 
 async function loadWorkflow() {
@@ -86,6 +93,18 @@ test("native Archerfish qualification retains read-only, local-only and bounded 
   const qualification = job.steps?.find((step) => step.name === "Run simulator, emulator, and Worker sandbox qualification");
   assert.ok(qualification);
   assert.equal(qualification["timeout-minutes"], 20, "native qualification remains bounded");
+  const composeSmoke = job.steps?.find((step) => step.name === "Verify pinned Compose security on native ARM64");
+  assert.ok(composeSmoke, "the packaged Compose security settings run in native ARM64 CI");
+  assert.equal(composeSmoke.if, "matrix.architecture == 'arm64'");
+  assert.match(composeSmoke.run ?? "", /compose-sandbox-smoke\.sh/);
+  const chromiumSmoke = job.steps?.find((step) => step.name === "Run sandboxed nonroot headless Chromium smoke");
+  assert.ok(chromiumSmoke);
+  assert.match(chromiumSmoke.run ?? "", /--tmpfs \/tmp:rw,noexec,nosuid,size=256m/);
+  assert.match(chromiumSmoke.run ?? "", /--user 1000:1000/);
+
+  const publishWorkflow = await readFile(new URL(".github/workflows/publish-archerfish.yml", root), "utf8");
+  assert.match(publishWorkflow, /--tmpfs \/tmp:rw,noexec,nosuid,size=256m/);
+  assert.match(publishWorkflow, /--user 1000:1000/);
 });
 
 test("the Linux install package requires an immutable image pin and preserves the node isolation boundary", async () => {
@@ -95,8 +114,7 @@ test("the Linux install package requires an immutable image pin and preserves th
   const proxy = compose.services["archerfish-egress"];
   assert.ok(agent);
   assert.ok(proxy);
-  assert.match(agent.image ?? "", /^\$\{ARCHERFISH_IMAGE:\?/);
-  assert.match(agent.image ?? "", /sha256/);
+  assert.equal(agent.image, "${ARCHERFISH_IMAGE:?set a verified immutable sha256 image reference}");
   assert.equal(proxy.image, agent.image, "agent and proxy use the same release image");
   assert.deepEqual(agent.profiles, ["capture"], "the node is not started by a default Compose up");
   assert.deepEqual(proxy.profiles, ["capture"]);
@@ -105,12 +123,25 @@ test("the Linux install package requires an immutable image pin and preserves th
   assert.equal(agent.build, undefined, "the installation package never builds a mutable local image");
   assert.equal(proxy.build, undefined, "the proxy also uses the immutable release image");
   assert.equal(agent.user, "1000:1000");
+  assert.equal(proxy.user, "1000:1000");
   assert.equal(agent.read_only, true);
+  assert.equal(proxy.read_only, true);
   assert.deepEqual(agent.cap_drop, ["ALL"]);
+  assert.deepEqual(proxy.cap_drop, ["ALL"]);
   assert.ok(agent.security_opt?.includes("no-new-privileges:true"));
+  assert.ok(proxy.security_opt?.includes("no-new-privileges:true"));
   assert.ok(agent.security_opt?.includes("seccomp:./archerfish-seccomp-profile.json"));
   assert.ok(agent.tmpfs?.some((mount) => mount.startsWith("/tmp:rw,noexec,nosuid,")),
     "the agent's writable temporary storage must not be executable");
+  assert.ok(proxy.tmpfs?.some((mount) => mount.startsWith("/tmp:rw,noexec,nosuid,")),
+    "the proxy's writable temporary storage must not be executable");
+  assert.equal(agent.mem_limit, "2g");
+  assert.equal(agent.cpus, 2.0);
+  assert.equal(agent.pids_limit, 128);
+  assert.equal(agent.shm_size, "256m");
+  assert.equal(proxy.mem_limit, "256m");
+  assert.equal(proxy.cpus, 0.25);
+  assert.equal(proxy.pids_limit, 32);
   assert.deepEqual(agent.networks, ["capture_internal"]);
   assert.deepEqual(proxy.networks, ["capture_internal", "capture_outbound"]);
   assert.equal(compose.networks.capture_internal?.internal, true);
@@ -126,5 +157,11 @@ test("the Linux install package requires an immutable image pin and preserves th
   assert.match(runbook, /offline.*qualification/i);
   assert.match(runbook, /memory cgroup/i);
   assert.match(runbook, /0400/);
+  assert.match(runbook, /# tests 15/);
+  assert.match(runbook, /# pass 15/);
+  assert.match(runbook, /# fail 0/);
+  assert.match(runbook, /# skipped 0/);
+  assert.match(runbook, /#228.{0,120}14/i);
+  assert.match(runbook, /compose-pinned-up\.sh/);
   assert.match(runbook, /do not visit a real site|synthetic HTTPS/i);
 });

@@ -16,6 +16,7 @@ on:
       - "docs/capture-node-phase2.md"
       - "docs/archerfish-linux-operator-runbook.md"
       - ".github/workflows/capture-node-image.yml"
+      - ".github/workflows/publish-archerfish.yml"
   push:
     branches: [main]
     paths:
@@ -32,6 +33,7 @@ on:
       - "docs/capture-node-phase2.md"
       - "docs/archerfish-linux-operator-runbook.md"
       - ".github/workflows/capture-node-image.yml"
+      - ".github/workflows/publish-archerfish.yml"
 
 permissions:
   contents: read
@@ -72,10 +74,17 @@ jobs:
             --cap-drop ALL --security-opt no-new-privileges:true \
             --security-opt seccomp=workers/capture-node/archerfish-seccomp-profile.json \
             --memory 2g --cpus 2 --pids-limit 128 \
-            --tmpfs /tmp:rw,nosuid,size=128m --tmpfs /dev/shm:rw,nosuid,nodev,size=256m \
+            --tmpfs /tmp:rw,noexec,nosuid,size=256m --tmpfs /dev/shm:rw,nosuid,nodev,size=256m \
+            --user 1000:1000 \
             --env HOME=/tmp/archerfish-home \
             --entrypoint node cyanautomation/archerfish:ci-${{ matrix.architecture }} \
             scripts/chromium-sandbox-smoke.ts
+      - name: Verify pinned Compose security on native ARM64
+        if: matrix.architecture == 'arm64'
+        timeout-minutes: 5
+        env:
+          ARCHERFISH_TEST_IMAGE: cyanautomation/archerfish:ci-${{ matrix.architecture }}
+        run: bash workers/capture-node/scripts/compose-sandbox-smoke.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         timeout-minutes: 5
         with:

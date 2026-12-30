@@ -10,6 +10,7 @@ services:
     environment:
       CAPTURE_EGRESS_PORT: "3128"
       CAPTURE_EGRESS_ALLOWED_HOSTS: "${CAPTURE_NODE_ALLOWED_HOSTS:?set the exact controller and page hosts}"
+    user: "1000:1000"
     init: true
     read_only: true
     cap_drop: [ALL]
