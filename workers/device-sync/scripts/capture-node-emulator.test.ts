@@ -6,6 +6,7 @@ import { createServer as createHTTPServer } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createRestrictedConnectProxy } from "../../capture-node/src/egress-proxy.ts";
 import {
@@ -75,6 +76,49 @@ test("qualification diagnostics redact complete and wrapped private key material
   assert.equal(redacted.includes(secret), false);
   assert.equal(redacted.includes("YWJjZGVmZ2hpamts"), false);
   assert.match(redacted, /\[redacted private key\]/);
+});
+
+test("qualification entrypoint trusts only the fixture CA before starting Archerfish and fails closed", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ribbonfish-qualification-ca-"));
+  const bin = join(root, "bin");
+  const home = join(root, "home");
+  const logPath = join(root, "commands.log");
+  const certutilPath = join(bin, "certutil");
+  const nodePath = join(bin, "node");
+  const entrypointPath = fileURLToPath(new URL("./fixtures/archerfish-qualification-entrypoint.sh", import.meta.url));
+
+  try {
+    await import("node:fs/promises").then(({ mkdir, chmod }) => mkdir(bin).then(() => chmod(bin, 0o700)));
+    await writeFile(certutilPath, "#!/bin/sh\nprintf 'certutil' >> \"$QUALIFICATION_COMMAND_LOG\"\n" +
+      "for arg in \"$@\"; do printf ' %s' \"$arg\" >> \"$QUALIFICATION_COMMAND_LOG\"; done\n" +
+      "printf '\\n' >> \"$QUALIFICATION_COMMAND_LOG\"\n" +
+      "if [ \"${CERTUTIL_FAIL_ON_ADD:-0}\" = 1 ] && [ \"$1\" = -A ]; then exit 7; fi\n", { mode: 0o700 });
+    await writeFile(nodePath, "#!/bin/sh\nprintf 'node %s\\n' \"$*\" >> \"$QUALIFICATION_COMMAND_LOG\"\n", { mode: 0o700 });
+
+    const runEntrypoint = (failOnAdd: boolean) => spawnSync("sh", [entrypointPath], {
+      encoding: "utf8",
+      timeout: 3000,
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, QUALIFICATION_COMMAND_LOG: logPath,
+        ...(failOnAdd ? { CERTUTIL_FAIL_ON_ADD: "1" } : {}) },
+    });
+    const started = runEntrypoint(false);
+    assert.equal(started.error, undefined);
+    assert.equal(started.status, 0, `${started.stderr}\n${started.stdout}`);
+    const lines = (await readFile(logPath, "utf8")).trim().split("\n");
+    assert.equal(lines.length, 3);
+    assert.match(lines[0]!, /^certutil -N --empty-password -d sql:/);
+    assert.match(lines[1]!, /^certutil -A -d sql:/);
+    assert.match(lines[1]!, /-n Ribbonfish qualification CA -t C,, -i \/usr\/local\/share\/ca-certificates\/ribbonfish-qualification-ca\.crt$/);
+    assert.equal(lines[2], "node src/main.ts", "the wrapper starts the actual Archerfish entry point after CA import");
+
+    await writeFile(logPath, "");
+    const rejected = runEntrypoint(true);
+    assert.equal(rejected.error, undefined);
+    assert.notEqual(rejected.status, 0, "CA import failure must fail the agent startup");
+    assert.doesNotMatch(await readFile(logPath, "utf8"), /^node /m, "the agent must not start without the fixture CA");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("an intentional qualification failure closes an active CONNECT tunnel promptly and keeps a nonzero exit", async () => {

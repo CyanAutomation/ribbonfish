@@ -493,10 +493,14 @@ async function buildTrustedTestImage(root: string, baseImage: string, caCert: Bu
   const context = join(root, "trusted-test-image");
   await (await import("node:fs/promises")).mkdir(context, { recursive: true });
   await writeFile(join(context, "ribbonfish-qualification-ca.crt"), caCert, { mode: 0o644 });
+  await writeFile(join(context, "archerfish-qualification-entrypoint.sh"),
+    await readFile(join(DEVICE_SYNC_ROOT, "scripts/fixtures/archerfish-qualification-entrypoint.sh")), { mode: 0o755 });
   await writeFile(join(context, "Dockerfile"), `FROM ${baseImage}\nUSER root\n` +
     "COPY ribbonfish-qualification-ca.crt /usr/local/share/ca-certificates/ribbonfish-qualification-ca.crt\n" +
-    "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && " +
-    "update-ca-certificates && install -d -o node -g node /run/secrets && rm -rf /var/lib/apt/lists/*\n" +
+    "COPY archerfish-qualification-entrypoint.sh /usr/local/bin/archerfish-qualification-entrypoint\n" +
+    "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libnss3-tools && " +
+    "update-ca-certificates && chmod 0755 /usr/local/bin/archerfish-qualification-entrypoint && " +
+    "install -d -o node -g node /run/secrets && rm -rf /var/lib/apt/lists/*\n" +
     "USER 1000:1000\n");
   const image = `ribbonfish-archerfish-qualification:${randomUUID().slice(0, 12)}`;
   cleanup.defer(`remove trusted fixture image ${image}`, () => {
@@ -556,7 +560,7 @@ function startAgent(image: string, network: string, options: {
     "--env", `CAPTURE_NODE_EGRESS_PROXY=http://host.docker.internal:${options.proxyPort}`,
     "--env", `CAPTURE_NODE_ALLOWED_HOSTS=${options.allowedHosts ?? `${CONTROL_HOST},${CAPTURE_HOST}`}`,
     "--env", "CAPTURE_NODE_POLL_INTERVAL_MS=1000", "--mount", `type=bind,src=${options.keyPath},dst=/run/secrets/capture-node.key,readonly`,
-    "--entrypoint", "node", image, "src/main.ts"];
+    "--entrypoint", "/usr/local/bin/archerfish-qualification-entrypoint", image];
   const result = run("docker", args);
   const id = result.stdout.trim();
   assert.match(id, /^[0-9a-f]{12,64}$/);
