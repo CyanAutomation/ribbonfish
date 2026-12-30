@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { CaptureNodeSimulator, createCaptureNodeIdentity, signCaptureNodeRequest } from "./capture-node-simulator.ts";
-import { LocalWorkerHarness, quoteSql, readLocalAsset, writeLocalAsset, writeLocalDatabase } from "./capture-node-local-harness.ts";
+import { LocalWorkerHarness, readLocalAsset, writeLocalAsset, writeLocalDatabase } from "./capture-node-local-harness.ts";
 
 const PNG_320_BY_240 = Uint8Array.from(Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAUAAAADwAQAAAABZVoDGAAAAIElEQVR4nO3BgQAAAADDoPlTH+ECVQEAAAAAAAAAAMA3JnAAAUpU78EAAAAASUVORK5CYII=",
@@ -73,6 +73,7 @@ async function runCapture(harness: LocalWorkerHarness, captureID: string) {
 test("real Wrangler Worker + migrated local D1 + native Queue + local R2 exercise signed node lifecycle and fencing", async (t) => {
   const harness = await LocalWorkerHarness.start();
   t.after(async () => await harness.close());
+  assert.equal(harness.listenHost, "127.0.0.1", "the disposable Worker HTTPS listener is loopback-only");
   await writeLocalAsset(harness, "admin/capture-pending.png", PNG_319_BY_240);
 
   const first = await enrollAndApprove(harness, "qualification-a");
@@ -83,6 +84,10 @@ test("real Wrangler Worker + migrated local D1 + native Queue + local R2 exercis
   await assignProvider(harness, captureID, "qualification-a");
 
   const firstJobID = await runCapture(harness, captureID);
+  const hostileJobID = `${firstJobID}' OR 1=1 --`;
+  writeLocalDatabase(harness, "UPDATE capture_jobs SET status = 'failed' WHERE job_id = ?", hostileJobID);
+  assert.equal(harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", firstJobID)[0]?.status,
+    "running", "an ID-shaped SQL payload remains a bound value and cannot mutate the live job");
   const claim = await first.simulator.claim();
   assert.equal(claim.status, 200);
   const firstJob = claim.json<{ job: { job_id: string; generation: number; render: { viewport: { width: number; height: number } } } | null }>().job;
@@ -91,9 +96,14 @@ test("real Wrangler Worker + migrated local D1 + native Queue + local R2 exercis
   assert.equal(firstJob.render.viewport.width, 320);
   assert.equal(firstJob.render.viewport.height, 240);
 
-  const unknownIdentity = createCaptureNodeIdentity("qualification-display-role");
-  const unknown = new CaptureNodeSimulator(harness.baseURL, unknownIdentity, { ca: harness.ca });
-  assert.equal((await unknown.heartbeat(true)).status, 403, "a non-enrolled principal cannot use capture-node routes");
+  const displayIdentity = createCaptureNodeIdentity("qualification-enrolled-display-device");
+  const displayPublicKey = displayIdentity.publicKey;
+  writeLocalDatabase(harness,
+    "INSERT INTO devices (device_id, token_hash, public_key, enabled, created_at) VALUES (?, NULL, ?, 1, ?)",
+    displayIdentity.nodeID, displayPublicKey, Date.now());
+  const displayDevice = new CaptureNodeSimulator(harness.baseURL, displayIdentity, { ca: harness.ca });
+  assert.equal((await displayDevice.heartbeat(true)).status, 403,
+    "a real enrolled display-device public key cannot authenticate as a capture node");
 
   const heartbeatBody = Buffer.from(JSON.stringify({
     protocol_version: "v1", software_version: "qualification", available: true, active_job_id: firstJobID,
@@ -134,18 +144,23 @@ test("real Wrangler Worker + migrated local D1 + native Queue + local R2 exercis
   const firstState = harness.query<{
     job_status: string; target_sha256: string | null; history_sha256: string | null; provider: string; node_id: string;
     elapsed_ms: number; elapsed_source: string; browser_ms: number; slot_owner: string | null;
-    queue_attempts: number; dispatch_after: number | null; dispatch_lease: number | null;
+    queue_attempts: number; dispatch_after: number | null; dispatch_lease: number | null; history_count: number;
   }>(
     "SELECT j.status AS job_status, t.current_sha256 AS target_sha256, h.sha256 AS history_sha256, " +
     "h.capture_provider AS provider, h.capture_node_id AS node_id, h.provider_elapsed_ms AS elapsed_ms, " +
     "h.provider_elapsed_source AS elapsed_source, h.browser_ms, s.owner_id AS slot_owner, " +
     "j.queue_dispatch_attempts AS queue_attempts, j.queue_dispatch_after_at AS dispatch_after, " +
-    "j.queue_dispatch_lease_until AS dispatch_lease FROM capture_jobs j " +
+    "j.queue_dispatch_lease_until AS dispatch_lease, " +
+    "(SELECT COUNT(*) FROM capture_history all_history WHERE all_history.job_id = j.job_id) AS history_count " +
+    "FROM capture_jobs j " +
     "JOIN capture_targets t ON t.capture_id = j.capture_id JOIN capture_history h ON h.job_id = j.job_id " +
     "JOIN capture_execution_slot s ON s.singleton = 1 WHERE j.job_id = ?", firstJobID,
   )[0];
   assert.ok(firstState);
   assert.equal(firstState.job_status, "succeeded");
+  assert.equal(firstState.history_count, 1, "replaying completion creates exactly one durable capture history row");
+  assert.equal(harness.query<{ count: number }>("SELECT COUNT(*) AS count FROM capture_jobs WHERE capture_id = ?", captureID)[0]?.count, 1,
+    "duplicate completion does not relaunch or create another capture job");
   assert.equal(firstState.target_sha256, digest);
   assert.equal(firstState.history_sha256, digest);
   assert.equal(firstState.provider, "capture_node");
@@ -159,6 +174,8 @@ test("real Wrangler Worker + migrated local D1 + native Queue + local R2 exercis
   assert.ok(firstState.queue_attempts >= 1, "the real local Queue outbox recorded a publication attempt");
   const registeredAsset = harness.query<{ state: string }>("SELECT state FROM managed_assets WHERE sha256 = ?", digest)[0];
   assert.equal(registeredAsset?.state, "live");
+  assert.equal(harness.query<{ count: number }>("SELECT COUNT(*) AS count FROM managed_assets WHERE sha256 = ?", digest)[0]?.count, 1,
+    "duplicate completion does not register a duplicate asset");
   assert.deepEqual(await readLocalAsset(harness, `assets/${digest}`), Buffer.from(validPNG), "the local R2 object matches the captured PNG hash");
 
   const staleJobID = await runCapture(harness, captureID);
@@ -166,13 +183,13 @@ test("real Wrangler Worker + migrated local D1 + native Queue + local R2 exercis
   const staleInitialJob = staleInitialClaim.json<{ job: { generation: number } | null }>().job;
   assert.ok(staleInitialJob);
   assert.equal(staleInitialJob.generation, 2);
-  writeLocalDatabase(harness, `UPDATE capture_jobs SET lease_until = 0 WHERE job_id = ${quoteSql(staleJobID)};`);
+  writeLocalDatabase(harness, "UPDATE capture_jobs SET lease_until = 0 WHERE job_id = ?", staleJobID);
   const scheduledRecovery = await harness.request("/__scheduled?cron=*+*+*+*+*", { method: "GET" });
   assert.equal(scheduledRecovery.status, 200);
   assert.equal(harness.query<{ status: string; recovery_attempts: number }>(
     "SELECT status, recovery_attempts FROM capture_jobs WHERE job_id = ?", staleJobID)[0]?.recovery_attempts, 1,
   "expired work is staged through the actual scheduled recovery path");
-  writeLocalDatabase(harness, `UPDATE capture_jobs SET retry_after_at = 0 WHERE job_id = ${quoteSql(staleJobID)};`);
+  writeLocalDatabase(harness, "UPDATE capture_jobs SET retry_after_at = 0 WHERE job_id = ?", staleJobID);
   await assignProvider(harness, captureID, "qualification-b");
   const republished = await harness.request("/__scheduled?cron=*+*+*+*+*", { method: "GET" });
   assert.equal(republished.status, 200);

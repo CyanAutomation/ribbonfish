@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createPrivateKey, createPublicKey, randomUUID, verify, type KeyObject } from "node:crypto";
-import { connect as netConnect } from "node:net";
+import { connect as netConnect, isIPv4 } from "node:net";
 import { createServer as createHTTPSServer, type Server as HTTPSServer } from "node:https";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -15,11 +15,11 @@ import { CaptureNodeSimulator, createCaptureNodeIdentity } from "./capture-node-
 import {
   LocalWorkerHarness,
   makeQualificationCertificate,
-  quoteSql,
   readLocalAsset,
   writeLocalAsset,
   writeLocalDatabase,
 } from "./capture-node-local-harness.ts";
+import { canBindEmulatorIdentity, independentPNGDimensions } from "./capture-node-emulator-fixtures.ts";
 
 const DEVICE_SYNC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPOSITORY_ROOT = resolve(DEVICE_SYNC_ROOT, "../..");
@@ -61,14 +61,16 @@ function run(command: string, args: string[], options: { cwd?: string; timeout?:
   return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
-async function listen(server: HTTPSServer | ReturnType<typeof createRestrictedConnectProxy>) {
-  server.listen(0, "0.0.0.0");
+async function listen(server: HTTPSServer | ReturnType<typeof createRestrictedConnectProxy>, host: string) {
+  if (!isIPv4(host) || host === "0.0.0.0") throw new Error("qualification_listener_requires_specific_ipv4_address");
+  server.listen(0, host);
   await new Promise<void>((resolveListen, reject) => {
     server.once("listening", resolveListen);
     server.once("error", reject);
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
+  assert.equal(address.address, host, "fixture listeners must bind only to their explicitly selected interface");
   return address.port;
 }
 
@@ -136,12 +138,37 @@ function verifyIndependentRequest(request: import("node:http").IncomingMessage, 
   return { nodeID, timestamp, nonce, signature: encodedSignature, publicKey, body };
 }
 
-function independentPNGDimensions(bytes: Uint8Array) {
-  if (bytes.byteLength < 45 || !Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
-      Buffer.from(bytes.subarray(12, 16)).toString("ascii") !== "IHDR" ||
-      Buffer.from(bytes.subarray(bytes.byteLength - 8, bytes.byteLength - 4)).toString("ascii") !== "IEND") return null;
-  return { width: bytes[16]! * 2 ** 24 + bytes[17]! * 2 ** 16 + bytes[18]! * 2 ** 8 + bytes[19]!,
-    height: bytes[20]! * 2 ** 24 + bytes[21]! * 2 ** 16 + bytes[22]! * 2 ** 8 + bytes[23]! };
+function parseEnrollmentIdentity(body: Buffer): { nodeID: string; publicKey: string } | null {
+  try {
+    const value = JSON.parse(body.toString("utf8")) as { node_id?: unknown; public_key?: unknown };
+    if (typeof value.node_id !== "string" || !value.node_id || typeof value.public_key !== "string" || !value.public_key) return null;
+    return { nodeID: value.node_id, publicKey: value.public_key };
+  } catch {
+    return null;
+  }
+}
+
+function parseEnrollmentKey(encoded: string): KeyObject | null {
+  try { return rawPublicKey(encoded); }
+  catch { return null; }
+}
+
+function verifyEnrollmentProof(
+  request: import("node:http").IncomingMessage,
+  body: Buffer,
+  nodeID: string,
+  candidate: KeyObject,
+  seenNonces: Set<string>,
+) {
+  const proof = verifyIndependentRequest(request, body, candidate);
+  if (!proof || proof.nodeID !== nodeID || seenNonces.has(`${proof.nodeID}:${proof.nonce}`)) return null;
+  return proof;
+}
+
+function respondToEnrollment(response: import("node:http").ServerResponse, nodeID: string, approved: boolean) {
+  const status = approved ? "approved" : "pending";
+  return responseJSON(response, approved ? 200 : 202,
+    { protocol_version: "v1", status, requestID: `emulator-${nodeID}`, expiresAt: Date.now() + 86_400_000 });
 }
 
 interface EmulatorJob {
@@ -215,25 +242,33 @@ class IndependentControlPlaneEmulator {
     response: import("node:http").ServerResponse,
     body: Buffer,
   ) {
-    let enrollment: { node_id?: string; public_key?: string };
-    try { enrollment = JSON.parse(body.toString("utf8")) as { node_id?: string; public_key?: string }; }
-    catch { return responseJSON(response, 400, { error: "invalid enrollment JSON" }); }
-    if (!enrollment.node_id || !enrollment.public_key) return responseJSON(response, 400, { error: "invalid enrollment identity" });
-    let candidate: KeyObject;
-    try { candidate = rawPublicKey(enrollment.public_key); }
-    catch { return responseJSON(response, 400, { error: "invalid public key" }); }
-    const proof = verifyIndependentRequest(request, body, candidate);
-    if (!proof || proof.nodeID !== enrollment.node_id || this.seenNonces.has(`${proof.nodeID}:${proof.nonce}`)) {
+    const enrollment = parseEnrollmentIdentity(body);
+    if (!enrollment) return responseJSON(response, 400, { error: "invalid enrollment identity" });
+    const candidate = parseEnrollmentKey(enrollment.publicKey);
+    if (!candidate) return responseJSON(response, 400, { error: "invalid public key" });
+    const proof = verifyEnrollmentProof(request, body, enrollment.nodeID, candidate, this.seenNonces);
+    if (!proof) {
       this.violations.push("enrollment signature rejected");
       return responseJSON(response, 401, { error: "independent enrollment proof rejected" });
     }
+    const currentIdentity = this.publicKey && this.nodeID ? {
+      nodeID: this.nodeID,
+      publicKey: Buffer.from(this.publicKey.export({ format: "der", type: "spki" })),
+    } : null;
+    const proposedIdentity = {
+      nodeID: enrollment.nodeID,
+      publicKey: Buffer.from(candidate.export({ format: "der", type: "spki" })),
+    };
+    if (!canBindEmulatorIdentity(currentIdentity, proposedIdentity)) {
+      return responseJSON(response, 409, { error: "emulator enrollment identity is already bound" });
+    }
     this.seenNonces.add(`${proof.nodeID}:${proof.nonce}`);
-    this.publicKey = candidate;
-    this.nodeID = enrollment.node_id;
-    this.enrollmentIDs.add(enrollment.node_id);
-    const status = this.approved ? "approved" : "pending";
-    return responseJSON(response, status === "pending" ? 202 : 200,
-      { protocol_version: "v1", status, requestID: `emulator-${enrollment.node_id}`, expiresAt: Date.now() + 86_400_000 });
+    if (!this.publicKey) {
+      this.publicKey = candidate;
+      this.nodeID = enrollment.nodeID;
+    }
+    this.enrollmentIDs.add(enrollment.nodeID);
+    return respondToEnrollment(response, enrollment.nodeID, this.approved);
   }
 
   private authenticateRequest(
@@ -392,7 +427,7 @@ function createFixtureOrigin(certificate: { leafCert: string; leafKey: string })
   return { server, get pageRequests() { return pageRequests; }, failNext() { failNextNavigation = true; } };
 }
 
-function createFixtureProxy(ports: Record<string, number>) {
+function createFixtureProxy(ports: Record<string, number>, connectHost: string) {
   const connects: string[] = [];
   const proxy = createRestrictedConnectProxy({
     allowedHosts: [CONTROL_HOST, CAPTURE_HOST],
@@ -403,8 +438,8 @@ function createFixtureProxy(ports: Record<string, number>) {
       const destination = host === "8.8.8.8" ? CONTROL_HOST : host === "1.1.1.1" ? CAPTURE_HOST : "unknown";
       connects.push(destination);
       const port = ports[destination];
-      if (!port) return netConnect({ host: "127.0.0.1", port: 1 });
-      return netConnect({ host: "127.0.0.1", port });
+      if (!port) return netConnect({ host: connectHost, port: 1 });
+      return netConnect({ host: connectHost, port });
     }) as typeof netConnect,
   });
   return { server: proxy, connects };
@@ -427,7 +462,11 @@ async function buildTrustedTestImage(root: string, baseImage: string, caCert: Bu
 async function createAgentNetwork() {
   const name = `ribbonfish-qualification-${randomUUID().slice(0, 12)}`;
   run("docker", ["network", "create", "--internal", "--driver", "bridge", name]);
-  return name;
+  const gateway = run("docker", ["network", "inspect", name, "--format", "{{(index .IPAM.Config 0).Gateway}}"]).stdout.trim();
+  if (!isIPv4(gateway)) throw new Error("qualification_network_gateway_ipv4_missing");
+  const networkDetails = run("docker", ["network", "inspect", name, "--format", "{{.Driver}} {{.Internal}}"]).stdout.trim();
+  assert.equal(networkDetails, "bridge true", "qualification proxy must use a dedicated internal bridge");
+  return { name, gateway };
 }
 
 async function writeEphemeralKey(path: string) {
@@ -437,11 +476,11 @@ async function writeEphemeralKey(path: string) {
 }
 
 function startAgent(image: string, network: string, options: {
-  name: string; keyPath: string; nodeID: string; proxyPort: number; allowedHosts?: string;
+  name: string; keyPath: string; nodeID: string; proxyPort: number; hostGateway: string; allowedHosts?: string;
 }) {
   const seccompPath = SECcomp_PROFILE;
   const args = ["run", "--detach", "--name", options.name, "--init", "--network", network,
-    "--add-host=host.docker.internal:host-gateway", "--read-only", "--cap-drop", "ALL",
+    `--add-host=host.docker.internal:${options.hostGateway}`, "--read-only", "--cap-drop", "ALL",
     "--security-opt", "no-new-privileges:true", "--security-opt", `seccomp=${seccompPath}`,
     "--memory", "2g", "--cpus", "2", "--pids-limit", "128",
     "--tmpfs", "/tmp:rw,nosuid,size=128m", "--tmpfs", "/dev/shm:rw,nosuid,nodev,size=256m",
@@ -509,38 +548,46 @@ function baseTestImage() {
   return value;
 }
 
-function startWorkerProxy(harness: LocalWorkerHarness, originPort: number) {
-  const fixture = createFixtureProxy({ [CONTROL_HOST]: Number(harness.baseURL.port), [CAPTURE_HOST]: originPort });
+function startWorkerProxy(harness: LocalWorkerHarness, originPort: number, connectHost: string) {
+  const fixture = createFixtureProxy({ [CONTROL_HOST]: Number(harness.baseURL.port), [CAPTURE_HOST]: originPort }, connectHost);
   return fixture;
 }
 
 test("real Archerfish main/client/Chromium runs against an independently verified fault-injecting control-plane emulator", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "ribbonfish-archerfish-emulator-"));
+  const network = await createAgentNetwork();
+  const hostGateway = network.gateway;
   const certificate = await makeQualificationCertificate(root);
   const baseImage = baseTestImage();
-  const image = await buildTrustedTestImage(root, baseImage, await readFile(certificate.caCert));
-  const network = await createAgentNetwork();
+  const ca = await readFile(certificate.caCert);
+  const image = await buildTrustedTestImage(root, baseImage, ca);
   const emulator = new IndependentControlPlaneEmulator(await readFile(certificate.leafKey), await readFile(certificate.leafCert));
   const origin = createFixtureOrigin(certificate);
-  const emulatorPort = await listen(emulator.server);
-  const originPort = await listen(origin.server);
-  const proxy = createFixtureProxy({ [CONTROL_HOST]: emulatorPort, [CAPTURE_HOST]: originPort });
-  const proxyPort = await listen(proxy.server);
+  const emulatorPort = await listen(emulator.server, "127.0.0.1");
+  const originPort = await listen(origin.server, "127.0.0.1");
+  const proxy = createFixtureProxy({ [CONTROL_HOST]: emulatorPort, [CAPTURE_HOST]: originPort }, "127.0.0.1");
+  const proxyPort = await listen(proxy.server, hostGateway);
   const nodeID = `qualification-${randomUUID().slice(0, 8)}`;
   const keyPath = join(root, "ephemeral-node-key.pem");
-  await writeFile(keyPath, createCaptureNodeIdentity(nodeID).privateKey.export({ format: "pem", type: "pkcs8" }),
+  const identity = createCaptureNodeIdentity(nodeID);
+  await writeFile(keyPath, identity.privateKey.export({ format: "pem", type: "pkcs8" }),
     { mode: 0o600, flag: "wx" });
   const containerName = agentContainerName("agent");
   let container: string | null = null;
   registerAgentCleanup(t, () => container, async () => (await readFile(keyPath)).toString("utf8"), async () => {
     await closeFixtureServers(proxy.server, origin.server, emulator.server);
-    run("docker", ["network", "rm", network], { allowFailure: true });
+    run("docker", ["network", "rm", network.name], { allowFailure: true });
     run("docker", ["image", "rm", "--force", image], { allowFailure: true });
     await rm(root, { recursive: true, force: true });
   });
-  container = startAgent(image, network, { name: containerName, keyPath, nodeID, proxyPort });
+  container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
 
   await waitFor(() => emulator.pendingEnrollments > 0, "Archerfish did not create a pending enrollment");
+  const emulatorProbe = new CaptureNodeSimulator(`https://127.0.0.1:${emulatorPort}`, identity, { ca });
+  assert.equal((await emulatorProbe.enroll()).status, 202, "same-key enrollment retry remains idempotently pending");
+  const secondIdentity = createCaptureNodeIdentity(`qualification-other-${randomUUID().slice(0, 6)}`);
+  assert.equal((await new CaptureNodeSimulator(`https://127.0.0.1:${emulatorPort}`, secondIdentity, { ca }).enroll()).status, 409,
+    "a different identity cannot replace the emulator's enrolled key");
   emulator.approve();
   await waitFor(() => emulator.completedReplay && emulator.timeoutFailed && emulator.unauthorizedFailed,
     "Archerfish did not complete emulator faults, expired-lease fencing, replay, timeout, and egress rejection");
@@ -561,8 +608,8 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   assert.match(logs, /"status":429/, "the emulator's rate limit reached the actual client");
   assert.match(logs, /"event":"capture_node_job_failed"/, "selector timeout and denied egress were reported by the real entry point");
   const heartbeatCount = emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length;
-  container = startAgent(image, network, { name: agentContainerName("agent-restart"),
-    keyPath, nodeID, proxyPort });
+  container = startAgent(image, network.name, { name: agentContainerName("agent-restart"),
+    keyPath, nodeID, proxyPort, hostGateway });
   await waitFor(() => emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length > heartbeatCount,
     "restarted agent did not resume its approved heartbeat");
   const restartLogs = stopAgent(container, (await readFile(keyPath)).toString("utf8"));
@@ -571,26 +618,28 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
 });
 
 test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, replay, and clean up locally", async (t) => {
+  const network = await createAgentNetwork();
+  const hostGateway = network.gateway;
   const harness = await LocalWorkerHarness.start({ captureAllowedHosts: CAPTURE_HOST });
+  assert.equal(harness.listenHost, "127.0.0.1", "the real disposable Worker is not exposed on host interfaces");
   await writeLocalAsset(harness, "admin/capture-pending.png", PNG_PLACEHOLDER_319_BY_240);
   const baseImage = baseTestImage();
   const image = await buildTrustedTestImage(harness.root, baseImage, harness.ca);
-  const network = await createAgentNetwork();
   const origin = createFixtureOrigin(harness.certificate);
-  const originPort = await listen(origin.server);
-  const proxy = startWorkerProxy(harness, originPort);
-  const proxyPort = await listen(proxy.server);
+  const originPort = await listen(origin.server, "127.0.0.1");
+  const proxy = startWorkerProxy(harness, originPort, "127.0.0.1");
+  const proxyPort = await listen(proxy.server, hostGateway);
   const keyPath = join(harness.root, "ephemeral-e2e-node-key.pem");
   const nodeID = await writeEphemeralKey(keyPath);
   const containerName = agentContainerName("e2e-agent");
   let container: string | null = null;
   registerAgentCleanup(t, () => container, async () => (await readFile(keyPath)).toString("utf8"), async () => {
     await closeFixtureServers(proxy.server, origin.server);
-    run("docker", ["network", "rm", network], { allowFailure: true });
+    run("docker", ["network", "rm", network.name], { allowFailure: true });
     run("docker", ["image", "rm", "--force", image], { allowFailure: true });
     await harness.close();
   });
-  container = startAgent(image, network, { name: containerName, keyPath, nodeID, proxyPort });
+  container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
 
   await waitFor(async () => {
     const response = await harness.request("/admin/api/capture-nodes/enrollment-requests");
@@ -658,7 +707,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
     "SELECT current_sha256 FROM capture_targets WHERE capture_id = ?", captureID)[0]?.current_sha256, normal.sha256,
   "a failed capture must keep the last good object");
 
-  writeLocalDatabase(harness, `UPDATE capture_jobs SET retry_after_at = 0 WHERE job_id = ${quoteSql(failedJobID)};`);
+  writeLocalDatabase(harness, "UPDATE capture_jobs SET retry_after_at = 0 WHERE job_id = ?", failedJobID);
   const recovery = await harness.request("/__scheduled?cron=*+*+*+*+*", { method: "GET" });
   assert.equal(recovery.status, 200);
   await harness.waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", failedJobID)
@@ -682,7 +731,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(logs.includes(secret), false);
   await closeServer(proxy.server);
   await closeServer(origin.server);
-  run("docker", ["network", "rm", network]);
+  run("docker", ["network", "rm", network.name]);
   assert.ok(harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID).length > 0);
   await harness.close();
 });

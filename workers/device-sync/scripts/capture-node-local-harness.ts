@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer as createHTTPSServer, request as httpsRequest, type RequestOptions } from "node:https";
 import { DatabaseSync } from "node:sqlite";
+import { isIPv4 } from "node:net";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -18,6 +19,7 @@ const LEGACY_BOOTSTRAP = join(DEVICE_SYNC_ROOT, "scripts/fixtures/capture-node-l
 interface LocalWorkerHarnessOptions {
   captureAllowedHosts?: string;
   captureNodeEnabled?: boolean;
+  listenHost?: string;
   port?: number;
 }
 
@@ -61,9 +63,9 @@ function wrapperEnvironment(tempRoot: string): NodeJS.ProcessEnv {
   return localEnvironment(join(tempRoot, "xdg"));
 }
 
-async function freePort() {
+async function freePort(host: string) {
   const server = (await import("node:net")).createServer();
-  server.listen(0, "127.0.0.1");
+  server.listen(0, host);
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
@@ -72,7 +74,8 @@ async function freePort() {
   return port;
 }
 
-export async function makeQualificationCertificate(directory: string) {
+export async function makeQualificationCertificate(directory: string, serverIP = "127.0.0.1") {
+  if (!isIPv4(serverIP)) throw new Error("qualification_certificate_requires_ipv4_listener");
   const caKey = join(directory, "test-root-ca.key");
   const caCert = join(directory, "test-root-ca.crt");
   const leafKey = join(directory, "test-leaf.key");
@@ -84,7 +87,8 @@ export async function makeQualificationCertificate(directory: string) {
     "-addext", "keyUsage=critical,keyCertSign,cRLSign"]);
   run("openssl", ["req", "-newkey", "rsa:2048", "-sha256", "-nodes", "-keyout", leafKey, "-out", leafCSR,
     "-subj", "/CN=control.synthetic.example"]);
-  await writeFile(extensions, "subjectAltName=DNS:control.synthetic.example,DNS:capture.synthetic.example,IP:127.0.0.1\n" +
+  const listenerSAN = serverIP === "127.0.0.1" ? "" : `,IP:${serverIP}`;
+  await writeFile(extensions, `subjectAltName=DNS:control.synthetic.example,DNS:capture.synthetic.example,IP:127.0.0.1${listenerSAN}\n` +
     "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n");
   run("openssl", ["x509", "-req", "-sha256", "-days", "2", "-in", leafCSR, "-CA", caCert, "-CAkey", caKey,
     "-CAcreateserial", "-out", leafCert, "-extfile", extensions]);
@@ -98,6 +102,7 @@ export class LocalWorkerHarness {
   readonly databaseName: string;
   readonly bucketName: string;
   readonly queueName: string;
+  readonly listenHost: string;
   readonly baseURL: URL;
   readonly ca: Buffer;
   readonly certificate: { caCert: string; leafCert: string; leafKey: string };
@@ -111,6 +116,7 @@ export class LocalWorkerHarness {
   private constructor(
     root: string,
     port: number,
+    listenHost: string,
     ca: Buffer,
     certificate: { caCert: string; leafCert: string; leafKey: string },
     options: LocalWorkerHarnessOptions,
@@ -122,7 +128,8 @@ export class LocalWorkerHarness {
     this.bucketName = `ribbonfish-capture-qualification-${suffix}`;
     this.queueName = `ribbonfish-capture-qualification-${suffix}`;
     this.config = join(root, "wrangler.local.toml");
-    this.baseURL = new URL(`https://127.0.0.1:${port}`);
+    this.listenHost = listenHost;
+    this.baseURL = new URL(`https://${listenHost}:${port}`);
     this.ca = ca;
     this.certificate = certificate;
     this.environment = wrapperEnvironment(root);
@@ -185,9 +192,10 @@ export class LocalWorkerHarness {
 
   static async start(options: LocalWorkerHarnessOptions = {}) {
     const root = await mkdtemp(join(tmpdir(), "ribbonfish-capture-qualification-"));
-    const certificate = await makeQualificationCertificate(root);
-    const port = options.port ?? await freePort();
-    const harness = new LocalWorkerHarness(root, port, await readFile(certificate.caCert), certificate, options);
+    const listenHost = options.listenHost ?? "127.0.0.1";
+    const certificate = await makeQualificationCertificate(root, listenHost);
+    const port = options.port ?? await freePort(listenHost);
+    const harness = new LocalWorkerHarness(root, port, listenHost, await readFile(certificate.caCert), certificate, options);
     try {
       await harness.initialize();
       return harness;
@@ -214,7 +222,7 @@ export class LocalWorkerHarness {
     assert.equal(migrations.at(-1)?.name, "0033_capture_node_failure_witness.sql");
 
     const args = ["dev", "--local", "--test-scheduled", "--config", this.config, "--persist-to", this.persist,
-      "--port", String(new URL(this.baseURL).port), "--ip", "127.0.0.1", "--local-protocol", "https",
+      "--port", String(new URL(this.baseURL).port), "--ip", this.listenHost, "--local-protocol", "https",
       "--https-key-path", this.certificate.leafKey, "--https-cert-path", this.certificate.leafCert, "--log-level", "warn"];
     this.worker = spawn(process.execPath, [WRANGLER_ENTRY, ...args], { cwd: DEVICE_SYNC_ROOT, env: this.environment,
       stdio: ["ignore", "pipe", "pipe"] });
@@ -267,10 +275,15 @@ export class LocalWorkerHarness {
     }
   }
 
-  write(sql: string) {
-    const localArgs = ["--local", "--persist-to", this.persist, "--config", this.config];
-    run(process.execPath, [WRANGLER_ENTRY, "d1", "execute", this.databaseName, ...localArgs, "--command", sql],
-      { cwd: DEVICE_SYNC_ROOT, env: this.environment });
+  write(sql: string, ...values: (string | number | null)[]) {
+    assert.ok(this.dbPath, "local D1 must be initialized before writes");
+    const db = new DatabaseSync(this.dbPath);
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+      db.prepare(sql).run(...values);
+    } finally {
+      db.close();
+    }
   }
 
   async readR2(key: string) {
@@ -318,8 +331,8 @@ export class LocalWorkerHarness {
   }
 }
 
-export function writeLocalDatabase(harness: LocalWorkerHarness, sql: string) {
-  harness.write(sql);
+export function writeLocalDatabase(harness: LocalWorkerHarness, sql: string, ...values: (string | number | null)[]) {
+  harness.write(sql, ...values);
 }
 
 export function readLocalAsset(harness: LocalWorkerHarness, key: string) {
@@ -328,8 +341,4 @@ export function readLocalAsset(harness: LocalWorkerHarness, key: string) {
 
 export function writeLocalAsset(harness: LocalWorkerHarness, key: string, bytes: Uint8Array) {
   return harness.writeR2(key, bytes);
-}
-
-export function quoteSql(value: string) {
-  return `'${value.replaceAll("'", "''")}'`;
 }
