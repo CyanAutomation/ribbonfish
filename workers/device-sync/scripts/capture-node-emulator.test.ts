@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createRestrictedConnectProxy } from "../../capture-node/src/egress-proxy.ts";
 import {
+  assertQualificationDockerResourceRemoved,
   canBindEmulatorIdentity,
   closeQualificationServer,
   independentPNGDimensions,
@@ -76,6 +77,16 @@ test("qualification diagnostics redact complete and wrapped private key material
   assert.equal(redacted.includes(secret), false);
   assert.equal(redacted.includes("YWJjZGVmZ2hpamts"), false);
   assert.match(redacted, /\[redacted private key\]/);
+});
+
+test("Docker fixture cleanup fails if a scoped resource remains after removal", () => {
+  assert.throws(
+    () => assertQualificationDockerResourceRemoved("network", "ribbonfish-qualification-test", 1,
+      ["ribbonfish-qualification-test"]),
+    /qualification_docker_cleanup_failed:network:ribbonfish-qualification-test:rm_status=1:resource_still_exists/,
+  );
+  assert.doesNotThrow(() => assertQualificationDockerResourceRemoved(
+    "container", "ribbonfish-agent-test", 1, []), "a failed remove is harmless after absence is verified");
 });
 
 test("qualification entrypoint trusts only the fixture CA before starting Archerfish and fails closed", async () => {

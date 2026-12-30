@@ -20,6 +20,7 @@ import {
   writeLocalDatabase,
 } from "./capture-node-local-harness.ts";
 import {
+  assertQualificationDockerResourceRemoved,
   canBindEmulatorIdentity,
   closeQualificationServer,
   createQualificationCleanup,
@@ -519,7 +520,7 @@ async function buildTrustedTestImage(root: string, baseImage: string, caCert: Bu
     "USER 1000:1000\n");
   const image = `ribbonfish-archerfish-qualification:${randomUUID().slice(0, 12)}`;
   cleanup.defer(`remove trusted fixture image ${image}`, () => {
-    run("docker", ["image", "rm", "--force", image], { timeout: 10_000, allowFailure: true });
+    removeQualificationDockerResource("image", image);
   });
   run("docker", ["build", "--pull=false", "--tag", image, "--file", join(context, "Dockerfile"), context], { timeout: 300_000 });
   return image;
@@ -528,7 +529,7 @@ async function buildTrustedTestImage(root: string, baseImage: string, caCert: Bu
 async function createAgentNetwork(cleanup: QualificationCleanup) {
   const name = `ribbonfish-qualification-${randomUUID().slice(0, 12)}`;
   cleanup.defer(`remove network ${name}`, () => {
-    run("docker", ["network", "rm", name], { timeout: 10_000, allowFailure: true });
+    removeQualificationDockerResource("network", name);
   });
   run("docker", ["network", "create", "--internal", "--driver", "bridge", name]);
   const gateway = run("docker", ["network", "inspect", name, "--format", "{{(index .IPAM.Config 0).Gateway}}"]).stdout.trim();
@@ -549,7 +550,7 @@ function prepareAgentKeyForContainer(image: string, keyPath: string, cleanup: Qu
   const path = "/run/secrets/capture-node.key";
   const helperName = agentContainerName("key-owner");
   cleanup.defer(`remove key ownership helper ${helperName}`, () => {
-    run("docker", ["rm", "--force", helperName], { timeout: 10_000, allowFailure: true });
+    removeQualificationDockerResource("container", helperName);
   });
   const setup = run("docker", ["run", "--rm", "--name", helperName, "--network", "none", "--read-only", "--user", "0:0",
     "--mount", `type=bind,src=${keyPath},dst=${path}`, "--entrypoint", "node", image, "-e",
@@ -654,7 +655,7 @@ function stopAgent(container: string, secret: string) {
   const state = run("docker", ["inspect", "--format={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}} finished={{.State.FinishedAt}}", container],
     { timeout: 5_000, allowFailure: true });
   const status = run("docker", ["inspect", "--format={{.State.ExitCode}}", container], { timeout: 5_000, allowFailure: true });
-  run("docker", ["rm", "--force", container], { allowFailure: true });
+  removeQualificationDockerResource("container", container);
   assert.equal(status.stdout.trim(), "0", `SIGTERM should shut down the Archerfish main loop cleanly; ` +
     `state=${state.stdout.trim()} stop_status=${stopResult.status} stop_failure=${stopFailure} ` +
     `processes=${processes.stdout.trim()}\nlogs: ${logs}`);
@@ -664,8 +665,29 @@ function stopAgent(container: string, secret: string) {
 
 function deferContainerCleanup(cleanup: QualificationCleanup, name: string) {
   cleanup.defer(`remove Archerfish container ${name}`, () => {
-    run("docker", ["rm", "--force", name], { timeout: 10_000, allowFailure: true });
+    removeQualificationDockerResource("container", name);
   });
+}
+
+function removeQualificationDockerResource(kind: "container" | "image" | "network", name: string) {
+  const commands = {
+    container: {
+      remove: ["container", "rm", "--force", name],
+      list: ["container", "ls", "--all", "--filter", `name=^/${name}$`, "--format", "{{.Names}}"],
+    },
+    image: {
+      remove: ["image", "rm", "--force", name],
+      list: ["image", "ls", "--filter", `reference=${name}`, "--format", "{{.Repository}}:{{.Tag}}"],
+    },
+    network: {
+      remove: ["network", "rm", name],
+      list: ["network", "ls", "--filter", `name=^${name}$`, "--format", "{{.Name}}"],
+    },
+  }[kind];
+  const removal = run("docker", commands.remove, { timeout: 10_000, allowFailure: true });
+  const remaining = run("docker", commands.list, { timeout: 5_000 }).stdout.split(/\r?\n/)
+    .map((entry) => entry.trim()).filter(Boolean);
+  assertQualificationDockerResourceRemoved(kind, name, removal.status, remaining);
 }
 
 function agentContainerName(kind: string) {

@@ -73,6 +73,17 @@ export function redactQualificationSecret(logs: string, secret: string) {
   return redacted.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, marker);
 }
 
+export function assertQualificationDockerResourceRemoved(
+  kind: string,
+  name: string,
+  removalStatus: number,
+  remainingNames: readonly string[],
+) {
+  if (remainingNames.includes(name)) {
+    throw new Error(`qualification_docker_cleanup_failed:${kind}:${name}:rm_status=${removalStatus}:resource_still_exists`);
+  }
+}
+
 export async function closeQualificationServer(server: QualificationServer) {
   const sockets = qualificationServerSockets.get(server) ?? new Set<Socket>();
   const destroySockets = () => {
