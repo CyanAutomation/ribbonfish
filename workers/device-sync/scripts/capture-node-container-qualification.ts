@@ -504,6 +504,7 @@ function startAgent(image: string, network: string, options: {
     "--memory", "2g", "--cpus", "2", "--pids-limit", "128",
     "--tmpfs", "/tmp:rw,nosuid,size=128m", "--tmpfs", "/dev/shm:rw,nosuid,nodev,size=256m",
     "--env", "HOME=/tmp/archerfish-home", "--env", "CAPTURE_NODE_ENABLED=true",
+    "--env", "NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/ribbonfish-qualification-ca.crt",
     "--env", `CAPTURE_NODE_ID=${options.nodeID}`, "--env", `RIBBONFISH_API_BASE_URL=https://${CONTROL_HOST}`,
     "--env", "CAPTURE_NODE_PRIVATE_KEY_FILE=/run/secrets/capture-node.key",
     "--env", `CAPTURE_NODE_EGRESS_PROXY=http://host.docker.internal:${options.proxyPort}`,
