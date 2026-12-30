@@ -496,9 +496,13 @@ async function writeEphemeralKey(path: string) {
   return { identity, privateKeyPEM };
 }
 
-function prepareAgentKeyForContainer(image: string, keyPath: string) {
+function prepareAgentKeyForContainer(image: string, keyPath: string, cleanup: QualificationCleanup) {
   const path = "/run/secrets/capture-node.key";
-  const setup = run("docker", ["run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
+  const helperName = agentContainerName("key-owner");
+  cleanup.defer(`remove key ownership helper ${helperName}`, () => {
+    run("docker", ["rm", "--force", helperName], { timeout: 10_000, allowFailure: true });
+  });
+  const setup = run("docker", ["run", "--rm", "--name", helperName, "--network", "none", "--read-only", "--user", "0:0",
     "--mount", `type=bind,src=${keyPath},dst=${path}`, "--entrypoint", "node", image, "-e",
     `const fs = require("node:fs"); fs.chownSync(${JSON.stringify(path)}, 1000, 1000); ` +
     `const stat = fs.statSync(${JSON.stringify(path)}); ` +
@@ -635,7 +639,7 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   const privateKeyPEM = identity.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
   await writeFile(keyPath, privateKeyPEM,
     { mode: 0o600, flag: "wx" });
-  prepareAgentKeyForContainer(image, keyPath);
+  prepareAgentKeyForContainer(image, keyPath, cleanup);
   const containerName = agentContainerName("agent");
   deferContainerCleanup(cleanup, containerName);
   const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
@@ -696,7 +700,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   const keyPath = join(harness.root, "ephemeral-e2e-node-key.pem");
   const { identity, privateKeyPEM } = await writeEphemeralKey(keyPath);
   const nodeID = identity.nodeID;
-  prepareAgentKeyForContainer(image, keyPath);
+  prepareAgentKeyForContainer(image, keyPath, cleanup);
   const containerName = agentContainerName("e2e-agent");
   deferContainerCleanup(cleanup, containerName);
   const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
