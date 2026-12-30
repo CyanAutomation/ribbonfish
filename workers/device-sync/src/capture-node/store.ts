@@ -90,7 +90,8 @@ function captureNodeFailureStatements(
       "WHERE j.job_id = capture_node_job_leases.job_id AND j.status = 'running' " +
       "AND j.execution_generation = capture_node_job_leases.generation AND j.lease_until > ? " +
       "AND n.status = 'approved' AND t.capture_provider = 'capture_node' AND t.capture_node_id = capture_node_job_leases.node_id " +
-      "AND s.owner_type = 'capture_node' AND s.owner_id = j.job_id AND s.generation = j.execution_generation AND s.lease_until > ?)",
+      "AND s.owner_type = 'capture_node' AND s.owner_id = j.job_id AND s.generation = j.execution_generation AND s.lease_until > ?) " +
+      "RETURNING job_id",
     ).bind(committedAt, request.code, failureAttemptID, jobID, nodeID, request.generation,
       committedAt, committedAt, committedAt),
     db.prepare(
@@ -103,7 +104,7 @@ function captureNodeFailureStatements(
       "AND l.status = 'failed' AND l.failure_attempt_id = ? AND l.failure_code = ? AND l.finished_at = ? " +
       "AND l.lease_until > ? AND n.status = 'approved' " +
       "AND s.owner_type = 'capture_node' AND s.owner_id = capture_jobs.job_id AND s.generation = capture_jobs.execution_generation " +
-      "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id)",
+      "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id) RETURNING job_id",
     ).bind(plan.status, plan.finishedAt, plan.retryAfterAt, error,
       jobID, request.generation, committedAt, nodeID, failureAttemptID, request.code, committedAt,
       committedAt, committedAt),
@@ -113,14 +114,25 @@ function captureNodeFailureStatements(
       "WHERE capture_id = ? AND EXISTS (SELECT 1 FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id " +
       "WHERE j.job_id = ? AND j.status = ? AND j.execution_generation = ? AND j.error = ? " +
       "AND l.node_id = ? AND l.generation = j.execution_generation AND l.status = 'failed' " +
-      "AND l.failure_attempt_id = ? AND l.failure_code = ? AND l.finished_at = ?)",
+      "AND l.failure_attempt_id = ? AND l.failure_code = ? AND l.finished_at = ?) RETURNING capture_id",
     ).bind(committedAt, error, plan.failureCountDelta, plan.retry ? 1 : 0, plan.nextDueAt,
       active.capture_id, jobID, plan.status, request.generation, error, nodeID, failureAttemptID, request.code, committedAt),
   ];
 }
 
-function captureNodeFailureCommitSucceeded(results: Array<{ meta?: { changes?: number } }>) {
-  return results[0]?.meta?.changes === 1 && results[1]?.meta?.changes === 1 && results[2]?.meta?.changes === 1;
+function returnedIDMatches(result: { results?: unknown[] } | undefined, field: string, expected: string) {
+  const row = result?.results?.[0] as Record<string, unknown> | undefined;
+  return row?.[field] === expected;
+}
+
+function captureNodeFailureCommitSucceeded(results: Array<{ results?: unknown[] }>, jobID: string, captureID: string) {
+  // These RETURNING rows are direct-row CAS witnesses. The job witness is fenced by
+  // the one-shot failure_attempt_id written by the lease statement; the target witness
+  // confirms the planned retry/terminal bookkeeping also committed. D1 meta.changes
+  // includes trigger writes and cannot prove any one of these row transitions.
+  return returnedIDMatches(results[0], "job_id", jobID) &&
+    returnedIDMatches(results[1], "job_id", jobID) &&
+    returnedIDMatches(results[2], "capture_id", captureID);
 }
 
 export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManagementStore {
@@ -238,7 +250,7 @@ export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManag
     const result = await this.env.DB.batch(captureNodeFailureStatements(this.env.DB, {
       jobID, nodeID, request, active, committedAt, error, failureAttemptID, plan,
     }));
-    return captureNodeFailureCommitSucceeded(result) ? "recorded" as const : "stale" as const;
+    return captureNodeFailureCommitSucceeded(result, jobID, active.capture_id) ? "recorded" as const : "stale" as const;
   }
 
   async listNodes(now: number): Promise<CaptureNodeManagementSummary[]> {
@@ -301,9 +313,9 @@ export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManag
     const update = await this.env.DB.prepare(
       "UPDATE capture_nodes SET status = ?, available = 0, active_job_id = NULL, " +
       "revoked_at = CASE WHEN ? = 'revoked' THEN ? ELSE revoked_at END, " +
-      "revoked_by = CASE WHEN ? = 'revoked' THEN ? ELSE revoked_by END WHERE node_id = ? AND status = ?",
-    ).bind(next, next, now, next, actorID, nodeID, row.status).run();
-    if (update.meta?.changes !== 1) return "invalid_transition" as const;
+      "revoked_by = CASE WHEN ? = 'revoked' THEN ? ELSE revoked_by END WHERE node_id = ? AND status = ? RETURNING node_id",
+    ).bind(next, next, now, next, actorID, nodeID, row.status).all<{ node_id: string }>();
+    if (update.results?.length !== 1 || update.results[0]?.node_id !== nodeID) return "invalid_transition" as const;
     await this.audit(actorID, `capture_node.${action}`, "capture_node", nodeID, { status: next }, now);
     return "updated" as const;
   }
