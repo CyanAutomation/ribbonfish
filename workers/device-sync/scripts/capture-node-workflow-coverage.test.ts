@@ -33,6 +33,7 @@ interface PinnedCompose {
     security_opt?: string[];
     networks?: string[];
     environment?: Record<string, string>;
+    tmpfs?: string[];
     ports?: unknown[];
     expose?: unknown[];
   }>;
@@ -108,6 +109,8 @@ test("the Linux install package requires an immutable image pin and preserves th
   assert.deepEqual(agent.cap_drop, ["ALL"]);
   assert.ok(agent.security_opt?.includes("no-new-privileges:true"));
   assert.ok(agent.security_opt?.includes("seccomp:./archerfish-seccomp-profile.json"));
+  assert.ok(agent.tmpfs?.some((mount) => mount.startsWith("/tmp:rw,noexec,nosuid,")),
+    "the agent's writable temporary storage must not be executable");
   assert.deepEqual(agent.networks, ["capture_internal"]);
   assert.deepEqual(proxy.networks, ["capture_internal", "capture_outbound"]);
   assert.equal(compose.networks.capture_internal?.internal, true);

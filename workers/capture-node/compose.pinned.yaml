@@ -46,7 +46,7 @@ services:
     cpus: 2.0
     pids_limit: 128
     shm_size: 256m
-    tmpfs: ["/tmp:rw,nosuid,size=256m"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=256m"]
     secrets:
       - source: capture_node_key
         target: capture-node-ed25519
