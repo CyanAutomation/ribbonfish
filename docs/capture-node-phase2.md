@@ -56,7 +56,7 @@ ARCHERFISH_TEST_IMAGE=cyanautomation/archerfish:ci-amd64 \
 
 The workflow substitutes its matrix architecture for `amd64`. The command runs ten top-level named tests across the contract, simulator, emulator, Worker, and container paths. One of those tests launches a child test that deliberately fails after opening a CONNECT tunnel, then asserts prompt cleanup and a nonzero child exit. The two container tests require the real sandboxed image. It has no conditional skips; a missing image, Docker engine, local D1/R2 capability, or sandbox support is a test failure. For a local run, build the unmodified Archerfish Dockerfile first and set `ARCHERFISH_TEST_IMAGE` to that local tag. No generated test image is published.
 
-The qualification runner uses TAP output and a 300-second limit per test; the hosted qualification step is limited to 20 minutes and each architecture job to 50 minutes. Container wait failures include bounded Docker state and recent agent logs after private-key redaction. Cleanup actions have individual deadlines, and the deliberate-failure child test verifies that assertion failures still exit nonzero after closing an active tunnel.
+The qualification runner uses TAP output and a 300-second limit per test; the hosted qualification step is limited to 20 minutes and each architecture job to 50 minutes. Container wait failures include bounded Docker state, recent agent logs, proxy/origin counters, and Wrangler logs after private-key redaction. Cleanup actions have individual deadlines, and the deliberate-failure child test verifies that assertion failures still exit nonzero after closing an active tunnel.
 
 For manual protocol probes against a disposable local HTTPS Worker, the simulator CLI is:
 
