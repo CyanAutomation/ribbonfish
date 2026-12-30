@@ -2998,7 +2998,7 @@ test("Archerfish failure rechecks ownership and expiry at the final write", asyn
     env.DB.batch = async (statements) => {
       if (!expiredBeforeCommit) {
         expiredBeforeCommit = true;
-        const past = Date.now() - 1;
+        const past = 0;
         sqlite.prepare("UPDATE capture_jobs SET lease_until = ? WHERE job_id = ?").run(past, jobID);
         sqlite.prepare("UPDATE capture_node_job_leases SET lease_until = ? WHERE job_id = ?").run(past, jobID);
         sqlite.prepare("UPDATE capture_execution_slot SET lease_until = ? WHERE owner_id = ?").run(past, jobID);
