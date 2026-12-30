@@ -600,9 +600,22 @@ function workerAgentDiagnostics(
   origin: ReturnType<typeof createFixtureOrigin>,
   jobID?: string,
 ) {
-  const workerState = jobID ? `job_state=${JSON.stringify(harness.query<{ status: string; execution_generation: number }>(
-    "SELECT status, execution_generation FROM capture_jobs WHERE job_id = ?", jobID))}\nlease_state=${JSON.stringify(
-    harness.query<{ status: string }>("SELECT status FROM capture_node_job_leases WHERE job_id = ?", jobID))}` : "";
+  const workerState = jobID ? [
+    `job_state=${JSON.stringify(harness.query<{ status: string; execution_generation: number; retry_after_at: number | null;
+      queue_dispatch_attempts: number; queue_dispatch_after_at: number | null; queue_dispatch_lease_until: number | null }>(
+      "SELECT status, execution_generation, retry_after_at, queue_dispatch_attempts, queue_dispatch_after_at, " +
+      "queue_dispatch_lease_until FROM capture_jobs WHERE job_id = ?", jobID))}`,
+    `lease_state=${JSON.stringify(harness.query<{ generation: number; status: string; lease_until: number }>(
+      "SELECT generation, status, lease_until FROM capture_node_job_leases WHERE job_id = ?", jobID))}`,
+    `slot_state=${JSON.stringify(harness.query<{ owner_type: string | null; owner_id: string | null;
+      generation: number; lease_until: number | null }>(
+      "SELECT owner_type, owner_id, generation, lease_until FROM capture_execution_slot WHERE singleton = 1"))}`,
+    `node_state=${JSON.stringify(harness.query<{ status: string; available: number; active_job_id: string | null;
+      last_heartbeat_at: number | null }>("SELECT status, available, active_job_id, last_heartbeat_at " +
+      "FROM capture_nodes WHERE node_id = ?", harness.query<{ node_id: string }>(
+        "SELECT capture_node_id AS node_id FROM capture_targets WHERE capture_id = (SELECT capture_id FROM capture_jobs WHERE job_id = ?)",
+        jobID)[0]?.node_id ?? ""))}`,
+  ].join("\n") : "";
   const workerLogs = redactQualificationSecret(harness.logs.join(""), secret).slice(-8_000);
   return [agentDiagnostics(container, secret), `proxy_destinations=${proxy.connects.join(",")}`,
     `proxy_connect_failures=${proxy.connectFailures.join(",")}`, `synthetic_origin_secure_connections=${origin.secureConnections}`,
@@ -844,6 +857,12 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(harness.query<{ current_sha256: string }>(
     "SELECT current_sha256 FROM capture_targets WHERE capture_id = ?", captureID)[0]?.current_sha256, normal.sha256,
   "a failed capture must keep the last good object");
+
+  await waitFor(() => harness.query<{ available: number; active_job_id: string | null }>(
+    "SELECT available, active_job_id FROM capture_nodes WHERE node_id = ?", nodeID)
+    .some((node) => node.available === 1 && node.active_job_id === null),
+  "real Archerfish did not return to an available state after the failed capture", 20_000,
+  { diagnostics: () => workerAgentDiagnostics(harness, container, privateKeyPEM, proxy, origin, failedJobID) });
 
   writeLocalDatabase(harness, "UPDATE capture_jobs SET retry_after_at = 0 WHERE job_id = ?", failedJobID);
   const recovery = await harness.request("/__scheduled?cron=*+*+*+*+*", { method: "GET" });
