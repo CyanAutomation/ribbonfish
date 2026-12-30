@@ -7,6 +7,7 @@
   },
   "scripts": {
     "test": "node --test",
+    "test:capture-node-qualification": "node --test --test-concurrency=1 scripts/capture-node-contract.test.ts scripts/capture-node-simulator.test.ts scripts/capture-node-worker-qualification.test.ts scripts/capture-node-container-qualification.ts",
     "fallow:audit": "fallow audit",
     "build:admin": "node scripts/build-admin.ts",
     "render:api-dashboard-samples": "node scripts/render-api-dashboard-samples.ts",

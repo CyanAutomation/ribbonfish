@@ -28,54 +28,60 @@ The container uses Node `26.15.1-bookworm-slim`, Playwright `1.66.0`, and the ma
 
 The native smoke checks that the outer process cannot chroot and that a temporary process with namespace-local CAP_SYS_ADMIN still cannot mount under the CAP_SYS_ADMIN-gated seccomp rule. It then launches Chromium through the production helper, checks the live process argv for sandbox-disabling flags, creates an offline renderer, and reads the renderer's kernel state from `/proc`: no-new-privileges is enabled, its seccomp filter count exceeds the outer container's, and its user, PID, and network namespaces differ from Archerfish's. The headless browser build rejects navigation to `chrome://sandbox/`, so the smoke uses these kernel-visible checks and fails closed if any are missing. It also captures an offline PNG. Hosted native AMD64 and ARM64 smoke checks passed; this does not qualify Raspberry Pi hosts, which require later physical testing.
 
-The Dockerfile copies only the shared capture protocol/runtime modules needed by the Archerfish package. The sample Compose file uses `cyanautomation/archerfish:local`, has no published port, and bounds agent and proxy resources. The future manual publisher is main-only, defaults to a dry run, requires the explicit `publish` input, and is protected by the `archerfish-docker-hub` GitHub environment. Before publication, repository administrators must require Marc's approval in that environment and enable Docker Hub tag immutability for `sha-*` tags. The workflow builds on native AMD64 and ARM64 runners, runs the production launch helper under the exact container policy, checks process arguments and renderer namespace/seccomp state, captures an offline PNG, then transfers those exact smoke-tested image archives for promotion. It has no QEMU rebuild or mutable `latest` tag. It reuses the existing `DOCKERHUB_USERNAME` variable and `DOCKERHUB_TOKEN` secret without printing or changing either value. This workspace has no Docker host or physical ARM host; no real agent has been enrolled here.
+The Dockerfile copies only the shared capture protocol/runtime modules needed by the Archerfish package. The sample Compose file uses `cyanautomation/archerfish:local`, has no published port, and bounds agent and proxy resources. The future manual publisher is main-only, defaults to a dry run, requires the explicit `publish` input, and is protected by the `archerfish-docker-hub` GitHub environment. The qualification workflow builds on native AMD64 and ARM64 runners with `push: false`, runs the sandbox smoke, then runs both emulators and the local Worker/agent workflow against that local image. Those jobs do not use the publisher or registry credentials. This does not qualify Raspberry Pi hosts; no physical node has been enrolled.
+
+## Qualification paths
+
+The three paths use separate fixtures and share only small transport, certificate, and local-resource helpers:
+
+1. `capture-node-contract.test.ts` checks the versioned OpenAPI v1 paths and PNG/signed-body contract; `capture-node-simulator.test.ts` checks independent Ed25519 signature construction. `capture-node-worker-qualification.test.ts` starts the real Worker through Wrangler with disposable D1, native Queue emulation, and local R2. It bootstraps the historical pre-migration tables, applies every checked-in migration, and checks the migration ledger before using the actual HTTPS API. It covers pending enrollment and approval, heartbeat, two approved identities, explicit assignment and reassignment, wrong role, modified signature, altered body digest, nonce replay, wrong PNG dimensions, cross-node and duplicate completion, expiry recovery, generation fencing, pause and revoke, queue dispatch state, slot release, provider timing/accounting, the last-good object, capture history, and the R2 bytes/hash.
+2. `capture-node-container-qualification.ts` runs the production `workers/capture-node/src/main.ts`, client, renderer, and restricted CONNECT proxy with a real sandboxed Chromium container. Its independent HTTPS control-plane emulator validates the signed protocol itself and injects pending/approved enrollment, heartbeat, claim, malformed responses, 5xx, 429, lost completion acknowledgements, an expired lease, duplicate upload, selector timeout, and an unallowlisted target. It checks restart/shutdown, output hashes, signed PNG bytes, and that no key material appears in the agent log.
+3. The same container qualification script also runs the real Ribbonfish Worker and real Archerfish against a generated CA, an allowlisted synthetic HTTPS page, a disposable D1/R2/Queue configuration, and an internal Docker network. It checks a normal capture and signed replay, a failed page navigation with the previous asset retained, and scheduled/outbox retry recovery into a newer fenced generation. It verifies D1 state and R2 bytes, then stops the agent and removes the temporary network and state.
+
+The fixture resolver returns public test addresses to the real proxy policy and redirects those TCP connections only to local HTTPS fixture servers. The agent container uses an internal network, no published port, no production credentials, a read-only root filesystem, the production seccomp profile, dropped capabilities, and the same sandbox settings as the image smoke. The allowed host list is exact. No production proxy rule, signature check, or localhost exception is changed. The synthetic origin has no external scripts or customer data.
+
+Run the simulator/Worker integration in the full Device Sync suite with Node 26:
+
+```sh
+npm ci --prefix workers/device-sync
+npm --prefix workers/device-sync test
+```
+
+The qualification workflow additionally builds the existing image locally on each native architecture, installs only the Worker test dependencies, and runs:
+
+```sh
+ARCHERFISH_TEST_IMAGE=cyanautomation/archerfish:ci-amd64 \
+  npm --prefix workers/device-sync run test:capture-node-qualification
+```
+
+The workflow substitutes its matrix architecture for `amd64`. The command has two named container tests and no conditional skips; a missing image, Docker engine, local D1/R2 capability, or sandbox support is a test failure. For a local run, build the unmodified Archerfish Dockerfile first and set `ARCHERFISH_TEST_IMAGE` to that local tag. No generated test image is published.
+
+For manual protocol probes against a disposable local HTTPS Worker, the simulator CLI is:
+
+Run these commands from `workers/device-sync` and replace the public-key placeholder with the value printed by `generate`.
+
+```sh
+node scripts/capture-node-simulator.ts help
+node scripts/capture-node-simulator.ts generate --node-id qualification-a --key-file /tmp/qualification-a.key
+PUBLIC_KEY='replace-with-printed-public-key'
+node scripts/capture-node-simulator.ts enroll --base-url https://127.0.0.1:8792 --node-id qualification-a --key-file /tmp/qualification-a.key --public-key "$PUBLIC_KEY" --ca /tmp/qualification-test-ca.crt
+node scripts/capture-node-simulator.ts heartbeat --base-url https://127.0.0.1:8792 --node-id qualification-a --key-file /tmp/qualification-a.key --public-key "$PUBLIC_KEY" --ca /tmp/qualification-test-ca.crt
+node scripts/capture-node-simulator.ts claim --base-url https://127.0.0.1:8792 --node-id qualification-a --key-file /tmp/qualification-a.key --public-key "$PUBLIC_KEY" --ca /tmp/qualification-test-ca.crt
+```
+
+Use a disposable local CA and Worker port. The CLI only accepts HTTPS loopback or `.test` test hosts and writes its private key with mode 0600.
 
 ## Migration and rollout
 
-The merged maintenance prerequisite owns `0030_capture_admission_hold.sql`. This PR adds the unapplied, additive migrations `0031_capture_nodes.sql`, `0032_capture_node_completion_witness.sql`, and `0033_capture_node_failure_witness.sql`. Existing target and history rows default to `cloudflare` and `cloudflare-browser-run/v1`; target constraints prevent an Archerfish provider scope from crossing node identity. `capture_execution_slot` starts free, and provider selection defaults unchanged. Local provider timings stay in separate provider columns and Cloudflare history guards reject local measurements. Migration 0032 adds a one-shot completion witness. Migration 0033 adds a one-shot failure witness. Both are cleared only when a new durable generation is assigned. `schema.sql` mirrors the complete current schema for fresh local databases.
+The additive migrations `0031_capture_nodes.sql`, `0032_capture_node_completion_witness.sql`, and `0033_capture_node_failure_witness.sql` are part of the current schema and were applied in the earlier default-off release. The initial capture-admission hold migration `0030_capture_admission_hold.sql` remains in place. Existing target and history rows default to `cloudflare` and `cloudflare-browser-run/v1`; target constraints prevent an Archerfish provider scope from crossing node identity. `capture_execution_slot` starts free, and provider selection defaults unchanged. Local provider timings stay in separate provider columns and Cloudflare history guards reject local measurements. Migration 0032 adds a one-shot completion witness. Migration 0033 adds a one-shot failure witness. Both are cleared only when a new durable generation is assigned. `schema.sql` mirrors the complete current schema for fresh local databases.
 
 The lease table references `capture_jobs`, `capture_targets`, and `capture_nodes` without cascading deletes. Existing retention removes old `capture_history` rows and unreferenced managed assets; it does not delete capture jobs or target rows. The current “remove site” operation disables capture and preserves saved references. There is no job purge or target hard-delete API. A direct delete after a capture lease exists is rejected by SQLite foreign keys. Any future archival or deletion policy must explicitly handle this durable identity before changing those relationships. A local D1 migration test preserves an old Cloudflare target/history row, recovers a paused Archerfish lease into a new generation, completes a screenshot, and checks retention and delete constraints.
 
-### Operator rollout procedure
+### Current release state and future gates
 
-This is a future procedure. The PR work did not activate a hold, apply a migration, deploy code, publish an image, or enroll a node. A fresh approval is required before the operator starts the procedure.
+The repaired main branch is `74a88881ec285379fe07d9fce2621465b098c233` (`#227`). It restored normal capture transitions by checking direct-row D1 witnesses because SQLite trigger writes contribute to `meta.changes`. The Archerfish migrations are already applied. Production `CAPTURE_NODE_ENABLED` remains `false`, so the signed node API and management routes remain unavailable there; existing Cloudflare captures remain the default. This qualification change does not apply schema, alter Cloudflare configuration, enroll agents, or change the feature flag.
 
-1. Confirm the reviewed commit and inspect the read-only migration ledger. Expect `0030_capture_admission_hold.sql` exactly once and no `0031`–`0033` Archerfish migrations. Verify the capture-admission endpoint is currently open. Stop if the ledger or code head differs.
-
-```sh
-./node_modules/.bin/wrangler d1 migrations list ribbonfish-devices --remote --config wrangler.management.toml
-./node_modules/.bin/wrangler d1 execute ribbonfish-devices --remote --config wrangler.management.toml --command "SELECT name FROM d1_migrations ORDER BY id;"
-```
-
-2. After separate approval, use an allowlisted Cloudflare Access administrator session to PATCH `/admin/api/capture-admission` with `{ "paused": true }`. GET the same endpoint and require `paused: true`. If the PATCH result is indeterminate, GET the state before deciding whether to retry; do not blindly retry. The durable D1 hold survives Worker deployment and rollback.
-
-3. Keep the scheduled Worker and both native Queue consumers running while accepted work drains. Do not pause Queue delivery, alter Queue settings, purge messages, or change the DLQ. The hold fences new manual, scheduled, and playlist-triggered inserts while the current outbox, retries, queue deliveries, recovery, and running jobs continue. From `workers/device-sync`, sample these read-only counts after each of two distinct scheduled dispatch ticks:
-
-```sh
-./node_modules/.bin/wrangler d1 execute ribbonfish-devices --remote --config wrangler.management.toml --command "SELECT (SELECT COUNT(*) FROM capture_jobs WHERE status = 'running') AS running_jobs, (SELECT COUNT(*) FROM capture_jobs WHERE status = 'queued') AS queued_jobs, (SELECT COUNT(*) FROM capture_jobs WHERE status = 'queued' AND retry_after_at IS NOT NULL) AS retry_jobs, (SELECT COUNT(*) FROM capture_jobs WHERE status = 'queued' AND queue_dispatch_after_at IS NOT NULL) AS outbox_retry_or_republish_jobs, (SELECT COUNT(*) FROM capture_jobs WHERE status = 'queued' AND queue_dispatch_lease_until IS NOT NULL) AS outbox_leased_jobs;"
-```
-
-Every count must be zero on both samples. Also confirm the `ribbonfish-captures` and `ribbonfish-capture-dead-letter` queues show zero pending and in-flight messages in Cloudflare, and the scheduled Worker and both consumers remain healthy. If any D1 or Queue count is nonzero, keep the hold active and let normal consumers drain; do not proceed on a single zero sample or if Queue state cannot be verified.
-
-4. After the second zero sample, capture the `meta.bookmark` returned by a read-only D1 query and record it outside the database with the approved change record. Check available recovery points with `d1 time-travel info`. Re-read the migration ledger and verify the expected predecessor state. Stop if there is no usable recovery point, if the queue and D1 observations are inconsistent, or if any migration is already recorded unexpectedly.
-
-```sh
-./node_modules/.bin/wrangler d1 execute ribbonfish-devices --remote --config wrangler.management.toml --command "SELECT 1 AS recovery_bookmark_checkpoint;" --json
-./node_modules/.bin/wrangler d1 time-travel info ribbonfish-devices --json --config wrangler.management.toml
-```
-
-5. Apply each additive migration separately, in this exact order, through Wrangler's D1 migration runner. Wrangler applies every file present in its configured `migrations_dir`, so the operator config for each invocation must point at a temporary migration directory containing only the one reviewed file for that step. Keep the same existing D1 database binding/name/ID and existing approved Wrangler authorization. Do not edit `d1_migrations` with SQL and do not use `npm run migrate:management` for this window, because that command applies all pending files. After each invocation, read back `SELECT name FROM d1_migrations ORDER BY id` and verify the new file appears exactly once before placing the next file in the temporary directory. Stop on any failure, mismatch, or uncertain command outcome; never retry an uncertain write. The local D1 migration test exercises this same one-file Wrangler sequence and verifies each ledger checkpoint.
-
-```sh
-./node_modules/.bin/wrangler d1 migrations apply ribbonfish-devices --remote --config /tmp/archerfish-migration-step/wrangler.toml
-./node_modules/.bin/wrangler d1 execute ribbonfish-devices --remote --config wrangler.management.toml --command "SELECT name FROM d1_migrations ORDER BY id;"
-```
-
-The temporary config contains one `[[d1_databases]]` binding named `DB`, `database_name = "ribbonfish-devices"`, the same nonsecret `database_id` as the approved management config, and `migrations_dir = "migrations"`. Its migrations folder contains exactly one of `0031_capture_nodes.sql`, `0032_capture_node_completion_witness.sql`, or `0033_capture_node_failure_witness.sql` for that invocation. Read back after 0031, then 0032, then 0033. The `0030_capture_admission_hold.sql` migration was already applied by the separately reviewed prerequisite and must not be rerun.
-
-6. Keep `CAPTURE_NODE_ENABLED=false`. Merge-triggered deployment is blocked by `scripts/migration-readiness.ts` while any repository migration is unapplied; it checks the D1 ledger and does not apply migrations. Once the three Archerfish migrations are recorded, deploy the reviewed Worker/admin code through the normal protected workflow. If the migration or deployment fails, stop immediately and keep the hold active. Do not run later migrations after a failure. Preserve the recovery bookmark and follow the approved D1 recovery process; do not remove the admission triggers or singleton as a rollback shortcut.
-
-7. With the hold still active and the feature flag false, verify both Worker health checks, existing Cloudflare screenshot routing, Cloudflare history/budget accounting, display reads, and both Queue consumers. Then, after separate approval to resume admission, PATCH `/admin/api/capture-admission` with `{ "paused": false }`, GET the state back, and verify a natural Cloudflare capture completes. The first release remains Cloudflare-default; enrollment and explicit site assignment are later, separately authorized actions.
+Activation remains a separate reviewed operation. Before a future activation, verify the migration ledger contains 0030–0033 exactly once, confirm the repaired Worker and existing Cloudflare accounting/Queue behavior, and complete the physical host qualification for the actual deployment hardware. Keep the feature flag false until those gates and a distinct activation approval are complete. Do not reapply migrations 0031–0033; the schema is already applied. No automatic node-pool failover is part of this phase.
 
 To roll back provider use after a future activation, first return every Archerfish-assigned site to Cloudflare through the Access-protected management API while `CAPTURE_NODE_ENABLED=true`. Verify assignments and Cloudflare readiness, then disable the feature flag. Leave additive schema in place. If an application rollback occurs while the hold is still active, keep the hold active and restore a hold-capable Worker before resuming admission; older Workers' job inserts are still fenced by the database trigger. Do not run a destructive down migration.
 
@@ -83,4 +89,4 @@ Image publication is separate and requires its own main/environment approval. Ph
 
 ## Validation boundary
 
-Unit and local D1 tests cover roles, signatures, replay, registration, provider routing, multiple approved agents, explicit assignment, shared-slot ownership, lease generations, completion fencing, PNG validation, and migration defaults. Worker and admin tests use synthetic fixtures and mocks; public-site network and physical Chromium behavior are not represented by those tests. Hosted multi-architecture image build and later Agentlab/macOS/physical-ARM qualification are separate checks.
+Unit tests, the local Wrangler Worker simulator path, the independent control-plane emulator, and the real local Worker/Archerfish workflow use disposable state and synthetic HTTPS pages. They do not test a public capture site, production credentials/resources, a physical Agentlab/Mac mini, or Raspberry Pi kernel and Chromium support. Hosted native AMD64/ARM64 sandbox qualification does not replace those physical-host checks.

@@ -1,0 +1,688 @@
+import assert from "node:assert/strict";
+import { createHash, createPrivateKey, createPublicKey, randomUUID, verify, type KeyObject } from "node:crypto";
+import { connect as netConnect } from "node:net";
+import { createServer as createHTTPSServer, type Server as HTTPSServer } from "node:https";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { createRestrictedConnectProxy } from "../../capture-node/src/egress-proxy.ts";
+import { CaptureNodeSimulator, createCaptureNodeIdentity } from "./capture-node-simulator.ts";
+import {
+  LocalWorkerHarness,
+  makeQualificationCertificate,
+  quoteSql,
+  readLocalAsset,
+  writeLocalAsset,
+  writeLocalDatabase,
+} from "./capture-node-local-harness.ts";
+
+const DEVICE_SYNC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const REPOSITORY_ROOT = resolve(DEVICE_SYNC_ROOT, "../..");
+const SECcomp_PROFILE = join(REPOSITORY_ROOT, "workers/capture-node/archerfish-seccomp-profile.json");
+const CONTROL_HOST = "control.synthetic.example";
+const CAPTURE_HOST = "capture.synthetic.example";
+const PNG_320_BY_240 = Uint8Array.from(Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAUAAAADwAQAAAABZVoDGAAAAIElEQVR4nO3BgQAAAADDoPlTH+ECVQEAAAAAAAAAAMA3JnAAAUpU78EAAAAASUVORK5CYII=",
+  "base64",
+));
+const PNG_PLACEHOLDER_319_BY_240 = Uint8Array.from(Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAT8AAADwAQAAAABeFF7TAAAAIElEQVR4nO3BgQAAAADDoPlTH+ECVQEAAAAAAAAAAMA3JnAAAUpU78EAAAAASUVORK5CYII=",
+  "base64",
+));
+
+function safeEnvironment(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    TMPDIR: process.env.TMPDIR ?? tmpdir(),
+    TZ: "UTC",
+    CI: "true",
+    DOCKER_CONFIG: join(tmpdir(), "ribbonfish-qualification-docker-config"),
+  };
+}
+
+function run(command: string, args: string[], options: { cwd?: string; timeout?: number; allowFailure?: boolean } = {}) {
+  const result = spawnSync(command, args, {
+    cwd: options.cwd ?? REPOSITORY_ROOT,
+    env: safeEnvironment(),
+    encoding: "utf8",
+    timeout: options.timeout ?? 120_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error) throw result.error;
+  if (!options.allowFailure && result.status !== 0) {
+    throw new Error(`${command} ${args[0] ?? ""} exited ${String(result.status)}: ` +
+      `${result.stderr ?? ""}\n${result.stdout ?? ""}`.trim().slice(-8000));
+  }
+  return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+async function listen(server: HTTPSServer | ReturnType<typeof createRestrictedConnectProxy>) {
+  server.listen(0, "0.0.0.0");
+  await new Promise<void>((resolveListen, reject) => {
+    server.once("listening", resolveListen);
+    server.once("error", reject);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return address.port;
+}
+
+async function closeServer(server: HTTPSServer | ReturnType<typeof createRestrictedConnectProxy>) {
+  if (!server.listening) return;
+  await new Promise<void>((resolveClose, reject) => server.close((error) => error ? reject(error) : resolveClose()));
+}
+
+async function closeFixtureServers(...servers: Array<Parameters<typeof closeServer>[0]>) {
+  for (const server of servers) await closeServer(server);
+}
+
+function readRequestBody(request: import("node:http").IncomingMessage) {
+  return new Promise<Buffer>((resolveBody, reject) => {
+    const chunks: Buffer[] = [];
+    let length = 0;
+    request.on("data", (chunk: Buffer | string) => {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      length += bytes.byteLength;
+      if (length > 32 * 1024 * 1024) {
+        request.destroy(new Error("qualification request too large"));
+        return;
+      }
+      chunks.push(bytes);
+    });
+    request.on("end", () => resolveBody(Buffer.concat(chunks)));
+    request.on("error", reject);
+  });
+}
+
+function responseJSON(response: import("node:http").ServerResponse, status: number, body: unknown) {
+  const bytes = Buffer.from(JSON.stringify(body));
+  response.writeHead(status, { "Content-Type": "application/json", "Content-Length": String(bytes.byteLength), Connection: "close" });
+  response.end(bytes);
+}
+
+function rawPublicKey(encoded: string) {
+  const raw = Buffer.from(encoded, "base64url");
+  return createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw]), format: "der", type: "spki" });
+}
+
+interface IndependentSignedRequest {
+  nodeID: string;
+  timestamp: string;
+  nonce: string;
+  signature: string;
+  publicKey: KeyObject;
+  body: Buffer;
+}
+
+function verifyIndependentRequest(request: import("node:http").IncomingMessage, body: Buffer, publicKey: KeyObject): IndependentSignedRequest | null {
+  const nodeID = request.headers["x-ribbonfish-node-id"];
+  const timestamp = request.headers["x-ribbonfish-timestamp"];
+  const nonce = request.headers["x-ribbonfish-nonce"];
+  const encodedSignature = request.headers["x-ribbonfish-signature"];
+  if (typeof nodeID !== "string" || typeof timestamp !== "string" || typeof nonce !== "string" ||
+      typeof encodedSignature !== "string" || !request.method || !request.url || !/^\d{13}$/.test(timestamp) ||
+      Math.abs(Date.now() - Number(timestamp)) > 300_000 || !/^[A-Za-z0-9_-]{22,64}$/.test(nonce)) return null;
+  const digest = createHash("sha256").update(body).digest("hex");
+  const canonical = ["ribbonfish-capture-node-v1", request.method.toUpperCase(), request.url, nodeID,
+    timestamp, nonce, digest].join("\n");
+  let signature: Buffer;
+  try { signature = Buffer.from(encodedSignature, "base64url"); } catch { return null; }
+  if (!verify(null, Buffer.from(canonical), publicKey, signature)) return null;
+  return { nodeID, timestamp, nonce, signature: encodedSignature, publicKey, body };
+}
+
+function independentPNGDimensions(bytes: Uint8Array) {
+  if (bytes.byteLength < 45 || !Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
+      Buffer.from(bytes.subarray(12, 16)).toString("ascii") !== "IHDR" ||
+      Buffer.from(bytes.subarray(bytes.byteLength - 8, bytes.byteLength - 4)).toString("ascii") !== "IEND") return null;
+  return { width: bytes[16]! * 2 ** 24 + bytes[17]! * 2 ** 16 + bytes[18]! * 2 ** 8 + bytes[19]!,
+    height: bytes[20]! * 2 ** 24 + bytes[21]! * 2 ** 16 + bytes[22]! * 2 ** 8 + bytes[23]! };
+}
+
+interface EmulatorJob {
+  protocol_version: "v1";
+  job_id: string;
+  capture_id: string;
+  generation: number;
+  lease_until: number;
+  provider_scope: string;
+  render: { url: string; allowed_hosts: string[]; viewport: { width: number; height: number }; wait_for_selector: string | null; timeout_ms: number };
+}
+
+class IndependentControlPlaneEmulator {
+  readonly server: HTTPSServer;
+  readonly seenNonces = new Set<string>();
+  readonly requests: string[] = [];
+  readonly failures: string[] = [];
+  readonly uploadedDigests: string[] = [];
+  readonly violations: string[] = [];
+  readonly jobID = "qualification-replay-job";
+  readonly captureID = "qualification-capture";
+  readonly timeoutJobID = "qualification-timeout-job";
+  private publicKey: KeyObject | null = null;
+  private nodeID: string | null = null;
+  private approved = false;
+  private expiredGenerationIssued = false;
+  private expiredCompletionRejected = false;
+  private replayUploadStored = false;
+  private replayAckLost = false;
+  private replayCompleted = false;
+  private timeoutFailureRecorded = false;
+  private unauthorizedFailureRecorded = false;
+  private readonly heartbeatFaults = ["503", "429", "malformed"];
+  private readonly claimFaults = ["429", "malformed", "drop"];
+  private readonly enrollmentIDs = new Set<string>();
+
+  constructor(key: Buffer, cert: Buffer) {
+    this.server = createHTTPSServer({ key, cert }, (request, response) => {
+      void this.handle(request, response).catch(() => response.destroy());
+    });
+  }
+
+  approve() { this.approved = true; }
+  get pendingEnrollments() { return this.enrollmentIDs.size; }
+  get completedReplay() { return this.replayCompleted; }
+  get expiredRejected() { return this.expiredCompletionRejected; }
+  get timeoutFailed() { return this.timeoutFailureRecorded; }
+  get unauthorizedFailed() { return this.unauthorizedFailureRecorded; }
+  get replayCount() { return this.uploadedDigests.length; }
+
+  private async handle(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse) {
+    const body = await readRequestBody(request);
+    const path = request.url ?? "";
+    this.requests.push(`${request.method ?? ""} ${path}`);
+    if (path === "/v1/capture-nodes/enrollment-requests" && request.method === "POST") {
+      return this.handleEnrollment(request, response, body);
+    }
+    if (!this.authenticateRequest(request, response, body)) return;
+    if (request.method !== "POST") return responseJSON(response, 404, { error: "not found" });
+    if (path === "/v1/capture-nodes/heartbeat") return this.handleHeartbeat(response);
+    if (path === "/v1/capture-nodes/jobs/claim") return this.handleClaim(response);
+    const completion = path.match(/^\/v1\/capture-nodes\/jobs\/([^/]+)\/complete\/(\d+)\/(\d+)$/);
+    if (completion) return this.handleCompletion(response, body, completion);
+    const failure = path.match(/^\/v1\/capture-nodes\/jobs\/([^/]+)\/failure$/);
+    if (failure) return this.handleFailure(response, body, failure[1]!);
+    return responseJSON(response, 404, { error: "not found" });
+  }
+
+  private handleEnrollment(
+    request: import("node:http").IncomingMessage,
+    response: import("node:http").ServerResponse,
+    body: Buffer,
+  ) {
+    let enrollment: { node_id?: string; public_key?: string };
+    try { enrollment = JSON.parse(body.toString("utf8")) as { node_id?: string; public_key?: string }; }
+    catch { return responseJSON(response, 400, { error: "invalid enrollment JSON" }); }
+    if (!enrollment.node_id || !enrollment.public_key) return responseJSON(response, 400, { error: "invalid enrollment identity" });
+    let candidate: KeyObject;
+    try { candidate = rawPublicKey(enrollment.public_key); }
+    catch { return responseJSON(response, 400, { error: "invalid public key" }); }
+    const proof = verifyIndependentRequest(request, body, candidate);
+    if (!proof || proof.nodeID !== enrollment.node_id || this.seenNonces.has(`${proof.nodeID}:${proof.nonce}`)) {
+      this.violations.push("enrollment signature rejected");
+      return responseJSON(response, 401, { error: "independent enrollment proof rejected" });
+    }
+    this.seenNonces.add(`${proof.nodeID}:${proof.nonce}`);
+    this.publicKey = candidate;
+    this.nodeID = enrollment.node_id;
+    this.enrollmentIDs.add(enrollment.node_id);
+    const status = this.approved ? "approved" : "pending";
+    return responseJSON(response, status === "pending" ? 202 : 200,
+      { protocol_version: "v1", status, requestID: `emulator-${enrollment.node_id}`, expiresAt: Date.now() + 86_400_000 });
+  }
+
+  private authenticateRequest(
+    request: import("node:http").IncomingMessage,
+    response: import("node:http").ServerResponse,
+    body: Buffer,
+  ) {
+    if (!this.publicKey || !this.nodeID) {
+      responseJSON(response, 401, { error: "not enrolled" });
+      return false;
+    }
+    const proof = verifyIndependentRequest(request, body, this.publicKey);
+    if (!proof || proof.nodeID !== this.nodeID || this.seenNonces.has(`${proof.nodeID}:${proof.nonce}`)) {
+      this.violations.push("signed request rejected");
+      responseJSON(response, 401, { error: "independent request proof rejected" });
+      return false;
+    }
+    this.seenNonces.add(`${proof.nodeID}:${proof.nonce}`);
+    return true;
+  }
+
+  private handleHeartbeat(response: import("node:http").ServerResponse) {
+    if (!this.approved) return responseJSON(response, 403, { error: "pending approval" });
+    const fault = this.heartbeatFaults.shift();
+    if (fault === "503" || fault === "429") return responseJSON(response, Number(fault), { error: "injected transient response" });
+    if (fault === "malformed") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end("{");
+      return;
+    }
+    return responseJSON(response, 200, { protocol_version: "v1", server_time: Date.now(), lease_seconds: 90, node_status: "approved" });
+  }
+
+  private handleClaim(response: import("node:http").ServerResponse) {
+    if (!this.approved) return responseJSON(response, 403, { error: "pending approval" });
+    const fault = this.claimFaults.shift();
+    if (fault === "429") return responseJSON(response, 429, { error: "injected rate limit" });
+    if (fault === "malformed") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end("{\"protocol_version\":");
+      return;
+    }
+    if (fault === "drop") {
+      response.socket?.destroy();
+      return;
+    }
+    return responseJSON(response, 200, { protocol_version: "v1", server_time: Date.now(), job: this.nextJob() });
+  }
+
+  private handleCompletion(
+    response: import("node:http").ServerResponse,
+    body: Buffer,
+    completion: RegExpMatchArray,
+  ) {
+    const jobID = completion[1]!;
+    const generation = Number(completion[2]);
+    const elapsedMs = Number(completion[3]);
+    if (!this.approved || elapsedMs > 120_000) return responseJSON(response, 400, { error: "invalid completion" });
+    if (jobID === this.jobID && generation === 1 && !this.expiredCompletionRejected) {
+      this.expiredCompletionRejected = true;
+      return responseJSON(response, 409, { error: "expired lease" });
+    }
+    if (jobID === this.jobID && generation !== 2) return responseJSON(response, 409, { error: "stale generation" });
+    if (jobID !== this.jobID) return responseJSON(response, 409, { error: "unknown job" });
+    const dimensions = independentPNGDimensions(body);
+    if (!dimensions || dimensions.width !== 320 || dimensions.height !== 240) return responseJSON(response, 400, { error: "invalid PNG" });
+    this.uploadedDigests.push(createHash("sha256").update(body).digest("hex"));
+    if (this.replayUploadStored) {
+      this.replayCompleted = true;
+      this.replayAckLost = false;
+      return responseJSON(response, 200, { status: "published" });
+    }
+    this.replayUploadStored = true;
+    this.replayAckLost = true;
+    response.socket?.destroy();
+  }
+
+  private handleFailure(
+    response: import("node:http").ServerResponse,
+    body: Buffer,
+    jobID: string,
+  ) {
+    let bodyJSON: { generation?: number; code?: string };
+    try { bodyJSON = JSON.parse(body.toString("utf8")) as { generation?: number; code?: string }; }
+    catch { return responseJSON(response, 400, { error: "invalid failure JSON" }); }
+    if (jobID === this.jobID && bodyJSON.generation === 1 && bodyJSON.code === "internal_error") {
+      return responseJSON(response, 409, { error: "old generation is already fenced" });
+    }
+    if (jobID === this.timeoutJobID && bodyJSON.code === "selector_timeout") {
+      this.timeoutFailureRecorded = true;
+      return responseJSON(response, 200, { status: "recorded" });
+    }
+    if (jobID === "qualification-unauthorized-job" && bodyJSON.code === "egress_denied") {
+      this.unauthorizedFailureRecorded = true;
+      return responseJSON(response, 200, { status: "recorded" });
+    }
+    return responseJSON(response, 409, { error: "unknown or fenced failure" });
+  }
+
+  private nextJob(): EmulatorJob | null {
+    const common = {
+      protocol_version: "v1" as const,
+      capture_id: this.captureID,
+      provider_scope: `capture-node/${this.nodeID}/v1`,
+    };
+    if (!this.expiredGenerationIssued) {
+      this.expiredGenerationIssued = true;
+      return { ...common, job_id: this.jobID, generation: 1, lease_until: Date.now() - 1,
+        render: { url: `https://${CAPTURE_HOST}/fixture`, allowed_hosts: [CAPTURE_HOST], viewport: { width: 320, height: 240 },
+          wait_for_selector: "#ready", timeout_ms: 5000 } };
+    }
+    if (!this.replayCompleted) {
+      return { ...common, job_id: this.jobID, generation: 2, lease_until: Date.now() + 90_000,
+        render: { url: `https://${CAPTURE_HOST}/fixture`, allowed_hosts: [CAPTURE_HOST], viewport: { width: 320, height: 240 },
+          wait_for_selector: "#ready", timeout_ms: 5000 } };
+    }
+    if (!this.timeoutFailureRecorded) {
+      return { ...common, job_id: this.timeoutJobID, generation: 1, lease_until: Date.now() + 90_000,
+        render: { url: `https://${CAPTURE_HOST}/fixture`, allowed_hosts: [CAPTURE_HOST], viewport: { width: 320, height: 240 },
+          wait_for_selector: "#never-visible", timeout_ms: 1000 } };
+    }
+    if (!this.unauthorizedFailureRecorded) {
+      return { ...common, job_id: "qualification-unauthorized-job", generation: 1, lease_until: Date.now() + 90_000,
+        render: { url: "https://not-allowlisted.synthetic.example/should-not-egress", allowed_hosts: ["not-allowlisted.synthetic.example"],
+          viewport: { width: 320, height: 240 }, wait_for_selector: null, timeout_ms: 1000 } };
+    }
+    return null;
+  }
+}
+
+function createFixtureOrigin(certificate: { leafCert: string; leafKey: string }) {
+  let failNextNavigation = false;
+  let pageRequests = 0;
+  const server = createHTTPSServer({ key: readFileSync(certificate.leafKey), cert: readFileSync(certificate.leafCert) }, (request, response) => {
+    if (request.url === "/fixture") {
+      pageRequests += 1;
+      if (failNextNavigation) {
+        failNextNavigation = false;
+        request.socket.destroy();
+        return;
+      }
+      const html = "<!doctype html><meta charset='utf-8'><title>Qualification fixture</title>" +
+        "<style>body{margin:0;background:#163047;color:#fff;font:24px sans-serif}main{padding:24px}</style>" +
+        "<main id='ready'>Ribbonfish synthetic qualification page</main><img alt='pixel' src='/pixel.png'>";
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      response.end(html);
+      return;
+    }
+    if (request.url === "/pixel.png") {
+      response.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
+      response.end(PNG_320_BY_240);
+      return;
+    }
+    response.writeHead(404, { "Content-Length": "0" }).end();
+  });
+  return { server, get pageRequests() { return pageRequests; }, failNext() { failNextNavigation = true; } };
+}
+
+function createFixtureProxy(ports: Record<string, number>) {
+  const connects: string[] = [];
+  const proxy = createRestrictedConnectProxy({
+    allowedHosts: [CONTROL_HOST, CAPTURE_HOST],
+    resolve: async (hostname) => hostname === CONTROL_HOST ? [{ address: "8.8.8.8", family: 4 }] :
+      hostname === CAPTURE_HOST ? [{ address: "1.1.1.1", family: 4 }] : [],
+    connect: ((options: { host?: string }) => {
+      const host = options.host ?? "";
+      const destination = host === "8.8.8.8" ? CONTROL_HOST : host === "1.1.1.1" ? CAPTURE_HOST : "unknown";
+      connects.push(destination);
+      const port = ports[destination];
+      if (!port) return netConnect({ host: "127.0.0.1", port: 1 });
+      return netConnect({ host: "127.0.0.1", port });
+    }) as typeof netConnect,
+  });
+  return { server: proxy, connects };
+}
+
+async function buildTrustedTestImage(root: string, baseImage: string, caCert: Buffer) {
+  await (await import("node:fs/promises")).mkdir(join(tmpdir(), "ribbonfish-qualification-docker-config"),
+    { recursive: true, mode: 0o700 });
+  const context = join(root, "trusted-test-image");
+  await (await import("node:fs/promises")).mkdir(context, { recursive: true });
+  await writeFile(join(context, "ribbonfish-qualification-ca.crt"), caCert, { mode: 0o644 });
+  await writeFile(join(context, "Dockerfile"), `FROM ${baseImage}\nUSER root\n` +
+    "COPY ribbonfish-qualification-ca.crt /usr/local/share/ca-certificates/ribbonfish-qualification-ca.crt\n" +
+    "RUN update-ca-certificates && install -d -o node -g node /run/secrets\nUSER 1000:1000\n");
+  const image = `ribbonfish-archerfish-qualification:${randomUUID().slice(0, 12)}`;
+  run("docker", ["build", "--pull=false", "--tag", image, "--file", join(context, "Dockerfile"), context], { timeout: 300_000 });
+  return image;
+}
+
+async function createAgentNetwork() {
+  const name = `ribbonfish-qualification-${randomUUID().slice(0, 12)}`;
+  run("docker", ["network", "create", "--internal", "--driver", "bridge", name]);
+  return name;
+}
+
+async function writeEphemeralKey(path: string) {
+  const identity = createCaptureNodeIdentity(`qualification-${randomUUID().slice(0, 8)}`);
+  await writeFile(path, identity.privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600, flag: "wx" });
+  return identity.nodeID;
+}
+
+function startAgent(image: string, network: string, options: {
+  name: string; keyPath: string; nodeID: string; proxyPort: number; allowedHosts?: string;
+}) {
+  const seccompPath = SECcomp_PROFILE;
+  const args = ["run", "--detach", "--name", options.name, "--init", "--network", network,
+    "--add-host=host.docker.internal:host-gateway", "--read-only", "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges:true", "--security-opt", `seccomp=${seccompPath}`,
+    "--memory", "2g", "--cpus", "2", "--pids-limit", "128",
+    "--tmpfs", "/tmp:rw,nosuid,size=128m", "--tmpfs", "/dev/shm:rw,nosuid,nodev,size=256m",
+    "--env", "HOME=/tmp/archerfish-home", "--env", "CAPTURE_NODE_ENABLED=true",
+    "--env", `CAPTURE_NODE_ID=${options.nodeID}`, "--env", `RIBBONFISH_API_BASE_URL=https://${CONTROL_HOST}`,
+    "--env", "CAPTURE_NODE_PRIVATE_KEY_FILE=/run/secrets/capture-node.key",
+    "--env", `CAPTURE_NODE_EGRESS_PROXY=http://host.docker.internal:${options.proxyPort}`,
+    "--env", `CAPTURE_NODE_ALLOWED_HOSTS=${options.allowedHosts ?? `${CONTROL_HOST},${CAPTURE_HOST}`}`,
+    "--env", "CAPTURE_NODE_POLL_INTERVAL_MS=1000", "--mount", `type=bind,src=${options.keyPath},dst=/run/secrets/capture-node.key,readonly`,
+    "--entrypoint", "node", image, "src/main.ts"];
+  const result = run("docker", args);
+  const id = result.stdout.trim();
+  assert.match(id, /^[0-9a-f]{12,64}$/);
+  return id;
+}
+
+function dockerLogs(container: string) {
+  return run("docker", ["logs", container], { allowFailure: true }).stdout.slice(-40_000);
+}
+
+function stopAgent(container: string, secret: string) {
+  run("docker", ["stop", "--time", "10", container], { timeout: 15_000, allowFailure: true });
+  const logs = dockerLogs(container);
+  const status = run("docker", ["inspect", "--format={{.State.ExitCode}}", container], { allowFailure: true });
+  run("docker", ["rm", "--force", container], { allowFailure: true });
+  assert.equal(status.stdout.trim(), "0", `SIGTERM should shut down the Archerfish main loop cleanly; logs: ${logs}`);
+  assert.equal(logs.includes(secret), false, "ephemeral private key material must never appear in agent logs");
+  return logs;
+}
+
+function registerAgentCleanup(
+  t: { after(callback: () => void | Promise<void>): void },
+  getContainer: () => string | null,
+  readSecret: () => Promise<string>,
+  cleanup: () => Promise<void>,
+) {
+  t.after(async () => {
+    const active = getContainer();
+    try {
+      if (active) stopAgent(active, await readSecret());
+    } finally {
+      await cleanup();
+    }
+  });
+}
+
+function agentContainerName(kind: string) {
+  return `ribbonfish-${kind}-${randomUUID().slice(0, 12)}`;
+}
+
+async function waitFor(predicate: () => Promise<boolean> | boolean, message: string, timeoutMs = 120_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = "";
+  while (Date.now() < deadline) {
+    try { if (await predicate()) return; }
+    catch (error) { lastError = error instanceof Error ? error.message : String(error); }
+    await delay(200);
+  }
+  throw new Error(`${message}${lastError ? `: ${lastError}` : ""}`);
+}
+
+function baseTestImage() {
+  const value = process.env.ARCHERFISH_TEST_IMAGE ?? "cyanautomation/archerfish:ci-amd64";
+  if (!/^[a-zA-Z0-9._:/-]+$/.test(value)) throw new Error("qualification image name is invalid");
+  return value;
+}
+
+function startWorkerProxy(harness: LocalWorkerHarness, originPort: number) {
+  const fixture = createFixtureProxy({ [CONTROL_HOST]: Number(harness.baseURL.port), [CAPTURE_HOST]: originPort });
+  return fixture;
+}
+
+test("real Archerfish main/client/Chromium runs against an independently verified fault-injecting control-plane emulator", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "ribbonfish-archerfish-emulator-"));
+  const certificate = await makeQualificationCertificate(root);
+  const baseImage = baseTestImage();
+  const image = await buildTrustedTestImage(root, baseImage, await readFile(certificate.caCert));
+  const network = await createAgentNetwork();
+  const emulator = new IndependentControlPlaneEmulator(await readFile(certificate.leafKey), await readFile(certificate.leafCert));
+  const origin = createFixtureOrigin(certificate);
+  const emulatorPort = await listen(emulator.server);
+  const originPort = await listen(origin.server);
+  const proxy = createFixtureProxy({ [CONTROL_HOST]: emulatorPort, [CAPTURE_HOST]: originPort });
+  const proxyPort = await listen(proxy.server);
+  const nodeID = `qualification-${randomUUID().slice(0, 8)}`;
+  const keyPath = join(root, "ephemeral-node-key.pem");
+  await writeFile(keyPath, createCaptureNodeIdentity(nodeID).privateKey.export({ format: "pem", type: "pkcs8" }),
+    { mode: 0o600, flag: "wx" });
+  const containerName = agentContainerName("agent");
+  let container: string | null = null;
+  registerAgentCleanup(t, () => container, async () => (await readFile(keyPath)).toString("utf8"), async () => {
+    await closeFixtureServers(proxy.server, origin.server, emulator.server);
+    run("docker", ["network", "rm", network], { allowFailure: true });
+    run("docker", ["image", "rm", "--force", image], { allowFailure: true });
+    await rm(root, { recursive: true, force: true });
+  });
+  container = startAgent(image, network, { name: containerName, keyPath, nodeID, proxyPort });
+
+  await waitFor(() => emulator.pendingEnrollments > 0, "Archerfish did not create a pending enrollment");
+  emulator.approve();
+  await waitFor(() => emulator.completedReplay && emulator.timeoutFailed && emulator.unauthorizedFailed,
+    "Archerfish did not complete emulator faults, expired-lease fencing, replay, timeout, and egress rejection");
+
+  assert.equal(emulator.violations.length, 0, `independent signature verifier rejected no valid agent requests: ${emulator.violations.join(",")}`);
+  assert.equal(emulator.expiredRejected, true, "an expired first lease was rejected by the emulator");
+  assert.equal(emulator.replayCount, 2, "lost completion acknowledgement caused exactly one duplicate upload");
+  assert.equal(emulator.uploadedDigests[0], emulator.uploadedDigests[1], "replayed upload bytes have the same digest");
+  assert.ok(emulator.requests.some((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")));
+  assert.ok(emulator.requests.some((request) => request.startsWith("POST /v1/capture-nodes/jobs/claim")));
+  assert.ok(emulator.requests.some((request) => request.includes("/complete/")));
+  assert.equal(origin.pageRequests >= 3, true, "the actual Chromium process loaded the synthetic HTTPS origin");
+  assert.equal(proxy.connects.includes("unknown"), false, "the injected strict proxy never dialed an unknown public destination");
+  assert.ok(proxy.connects.every((host) => host === CONTROL_HOST || host === CAPTURE_HOST));
+  const logs = stopAgent(container, (await readFile(keyPath)).toString("utf8"));
+  container = null;
+  assert.match(logs, /"status":503/, "the emulator's transient 5xx response reached the actual client");
+  assert.match(logs, /"status":429/, "the emulator's rate limit reached the actual client");
+  assert.match(logs, /"event":"capture_node_job_failed"/, "selector timeout and denied egress were reported by the real entry point");
+  const heartbeatCount = emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length;
+  container = startAgent(image, network, { name: agentContainerName("agent-restart"),
+    keyPath, nodeID, proxyPort });
+  await waitFor(() => emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length > heartbeatCount,
+    "restarted agent did not resume its approved heartbeat");
+  const restartLogs = stopAgent(container, (await readFile(keyPath)).toString("utf8"));
+  container = null;
+  assert.equal(restartLogs.includes("capture_node_enrollment_rejected"), false);
+});
+
+test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, replay, and clean up locally", async (t) => {
+  const harness = await LocalWorkerHarness.start({ captureAllowedHosts: CAPTURE_HOST });
+  await writeLocalAsset(harness, "admin/capture-pending.png", PNG_PLACEHOLDER_319_BY_240);
+  const baseImage = baseTestImage();
+  const image = await buildTrustedTestImage(harness.root, baseImage, harness.ca);
+  const network = await createAgentNetwork();
+  const origin = createFixtureOrigin(harness.certificate);
+  const originPort = await listen(origin.server);
+  const proxy = startWorkerProxy(harness, originPort);
+  const proxyPort = await listen(proxy.server);
+  const keyPath = join(harness.root, "ephemeral-e2e-node-key.pem");
+  const nodeID = await writeEphemeralKey(keyPath);
+  const containerName = agentContainerName("e2e-agent");
+  let container: string | null = null;
+  registerAgentCleanup(t, () => container, async () => (await readFile(keyPath)).toString("utf8"), async () => {
+    await closeFixtureServers(proxy.server, origin.server);
+    run("docker", ["network", "rm", network], { allowFailure: true });
+    run("docker", ["image", "rm", "--force", image], { allowFailure: true });
+    await harness.close();
+  });
+  container = startAgent(image, network, { name: containerName, keyPath, nodeID, proxyPort });
+
+  await waitFor(async () => {
+    const response = await harness.request("/admin/api/capture-nodes/enrollment-requests");
+    return response.status === 200 && response.json<Array<{ node_id: string }>>().some((node) => node.node_id === nodeID);
+  }, "real agent enrollment did not reach the actual Ribbonfish control plane", 60_000);
+  const pendingResponse = await harness.request("/admin/api/capture-nodes/enrollment-requests");
+  const pending = pendingResponse.json<Array<{ request_id: string; node_id: string }>>().find((entry) => entry.node_id === nodeID);
+  assert.ok(pending);
+  const approval = await harness.request(`/admin/api/capture-nodes/enrollment-requests/${pending.request_id}/approve`, {
+    method: "POST", body: "{}", contentType: "application/json",
+  });
+  assert.equal(approval.status, 200, approval.text());
+  await waitFor(() => harness.query<{ available: number }>(
+    "SELECT available FROM capture_nodes WHERE node_id = ?", nodeID).some((row) => row.available === 1),
+  "real Archerfish did not heartbeat after approval", 30_000);
+
+  const siteResponse = await harness.request("/admin/api/capture-sites", {
+    method: "POST", body: JSON.stringify({ url: `https://${CAPTURE_HOST}/fixture`, viewport: { width: 320, height: 240 } }),
+    contentType: "application/json",
+  });
+  assert.equal(siteResponse.status, 201, siteResponse.text());
+  const captureID = siteResponse.json<{ capture_id: string }>().capture_id;
+  const provider = await harness.request(`/admin/api/captures/${captureID}/provider`, {
+    method: "PATCH", body: JSON.stringify({ provider: "capture_node", node_id: nodeID }), contentType: "application/json",
+  });
+  assert.equal(provider.status, 200, provider.text());
+
+  const normalRun = await harness.request(`/admin/api/captures/${captureID}/run`, {
+    method: "POST", body: "{}", contentType: "application/json",
+  });
+  assert.equal(normalRun.status, 202, normalRun.text());
+  const normalJobID = normalRun.json<{ job_id: string }>().job_id;
+  await waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID)
+    .some((job) => job.status === "succeeded"), "real Archerfish did not publish the normal capture", 90_000);
+  const normal = harness.query<{ sha256: string; history_sha256: string; size: number; browser_ms: number; provider_ms: number; generation: number }>(
+    "SELECT t.current_sha256 AS sha256, h.sha256 AS history_sha256, t.current_size AS size, h.browser_ms, " +
+    "h.provider_elapsed_ms AS provider_ms, j.execution_generation AS generation FROM capture_targets t " +
+    "JOIN capture_history h ON h.capture_id = t.capture_id JOIN capture_jobs j ON j.job_id = h.job_id " +
+    "WHERE h.job_id = ?", normalJobID)[0];
+  assert.ok(normal);
+  assert.equal(normal.sha256, normal.history_sha256);
+  assert.ok(normal.size > 45);
+  assert.equal(normal.browser_ms, 0);
+  assert.ok(normal.provider_ms >= 0);
+  const renderedAsset = await readLocalAsset(harness, `assets/${normal.sha256}`);
+  assert.equal(createHash("sha256").update(renderedAsset).digest("hex"), normal.sha256);
+  assert.equal((await new CaptureNodeSimulator(
+    harness.baseURL,
+    { nodeID, publicKey: harness.query<{ public_key: string }>("SELECT public_key FROM capture_nodes WHERE node_id = ?", nodeID)[0]!.public_key,
+      privateKey: createPrivateKey(await readFile(keyPath)) }, { ca: harness.ca,
+      timeoutMs: 10_000 }).complete(normalJobID, normal.generation, normal.provider_ms, renderedAsset)).status, 409,
+  "a signed replay through the real Worker cannot republish a completed job");
+
+  origin.failNext();
+  const failedRun = await harness.request(`/admin/api/captures/${captureID}/run`, {
+    method: "POST", body: "{}", contentType: "application/json",
+  });
+  assert.equal(failedRun.status, 202, failedRun.text());
+  const failedJobID = failedRun.json<{ job_id: string }>().job_id;
+  await waitFor(() => harness.query<{ status: string; lease_status: string }>(
+    "SELECT j.status, l.status AS lease_status FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id WHERE j.job_id = ?",
+    failedJobID).some((job) => job.status === "queued" && job.lease_status === "failed"),
+  "real Archerfish failure did not reach durable Worker failure/retry state", 60_000);
+  assert.equal(harness.query<{ current_sha256: string }>(
+    "SELECT current_sha256 FROM capture_targets WHERE capture_id = ?", captureID)[0]?.current_sha256, normal.sha256,
+  "a failed capture must keep the last good object");
+
+  writeLocalDatabase(harness, `UPDATE capture_jobs SET retry_after_at = 0 WHERE job_id = ${quoteSql(failedJobID)};`);
+  const recovery = await harness.request("/__scheduled?cron=*+*+*+*+*", { method: "GET" });
+  assert.equal(recovery.status, 200);
+  await harness.waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", failedJobID)
+    .some((job) => job.status === "succeeded"), 90_000, "real agent did not recover the retried durable job");
+  const recovered = harness.query<{ generation: number; history_count: number; sha256: string; slot_owner: string | null }>(
+    "SELECT j.execution_generation AS generation, (SELECT COUNT(*) FROM capture_history h WHERE h.capture_id = t.capture_id) AS history_count, " +
+    "t.current_sha256 AS sha256, s.owner_id AS slot_owner FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id " +
+    "JOIN capture_execution_slot s ON s.singleton = 1 WHERE j.job_id = ?", failedJobID)[0];
+  assert.ok(recovered);
+  assert.ok(recovered.generation > normal.generation);
+  assert.ok(recovered.history_count >= 2);
+  assert.equal(recovered.slot_owner, null);
+  assert.equal((await readLocalAsset(harness, `assets/${recovered.sha256}`)).byteLength > 45, true);
+  assert.ok(proxy.connects.includes(CONTROL_HOST));
+  assert.ok(proxy.connects.includes(CAPTURE_HOST));
+  assert.equal(proxy.connects.includes("unknown"), false);
+
+  const secret = (await readFile(keyPath)).toString("utf8");
+  const logs = stopAgent(container, secret);
+  container = null;
+  assert.equal(logs.includes(secret), false);
+  await closeServer(proxy.server);
+  await closeServer(origin.server);
+  run("docker", ["network", "rm", network]);
+  assert.ok(harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID).length > 0);
+  await harness.close();
+});

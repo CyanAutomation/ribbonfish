@@ -8,6 +8,9 @@ on:
       - "workers/device-sync/src/capture-provider.ts"
       - "workers/device-sync/src/crypto-primitives.ts"
       - "workers/device-sync/src/device-signature.ts"
+      - "workers/device-sync/scripts/capture-node-*.ts"
+      - "workers/device-sync/scripts/fixtures/capture-node-legacy-bootstrap.sql"
+      - "docs/capture-node-phase2.md"
       - ".github/workflows/capture-node-image.yml"
   push:
     branches: [main]
@@ -17,6 +20,9 @@ on:
       - "workers/device-sync/src/capture-provider.ts"
       - "workers/device-sync/src/crypto-primitives.ts"
       - "workers/device-sync/src/device-signature.ts"
+      - "workers/device-sync/scripts/capture-node-*.ts"
+      - "workers/device-sync/scripts/fixtures/capture-node-legacy-bootstrap.sql"
+      - "docs/capture-node-phase2.md"
       - ".github/workflows/capture-node-image.yml"
 
 permissions:
@@ -58,3 +64,12 @@ jobs:
             --env HOME=/tmp/archerfish-home \
             --entrypoint node cyanautomation/archerfish:ci-${{ matrix.architecture }} \
             scripts/chromium-sandbox-smoke.ts
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Install local Worker test dependencies
+        run: npm ci --prefix workers/device-sync
+      - name: Run simulator, emulator, and Worker sandbox qualification
+        env:
+          ARCHERFISH_TEST_IMAGE: cyanautomation/archerfish:ci-${{ matrix.architecture }}
+        run: npm --prefix workers/device-sync run test:capture-node-qualification
