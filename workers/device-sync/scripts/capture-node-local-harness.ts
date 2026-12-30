@@ -80,8 +80,14 @@ function signalWorker(worker: ChildProcess, signal: NodeJS.Signals) {
   worker.kill(signal);
 }
 
-function waitForWorkerExit(worker: ChildProcess, timeoutMs: number) {
-  if (worker.exitCode !== null || worker.signalCode !== null) return Promise.resolve(true);
+function workerHasClosed(worker: ChildProcess) {
+  const exited = worker.exitCode !== null || worker.signalCode !== null;
+  const streamsClosed = [worker.stdin, worker.stdout, worker.stderr].every((stream) => !stream || stream.destroyed);
+  return exited && streamsClosed;
+}
+
+function waitForWorkerClose(worker: ChildProcess, timeoutMs: number) {
+  if (workerHasClosed(worker)) return Promise.resolve(true);
   return new Promise<boolean>((resolveExit) => {
     const onClose = () => {
       clearTimeout(timer);
@@ -355,13 +361,16 @@ export class LocalWorkerHarness {
     if (this.closed) return;
     this.closed = true;
     try {
-      if (this.worker && this.worker.exitCode === null && this.worker.signalCode === null) {
+      if (this.worker && !workerHasClosed(this.worker)) {
         // Let Wrangler handle SIGTERM first so it can stop and reap workerd.
         signalWorker(this.worker, "SIGTERM");
-        if (!await waitForWorkerExit(this.worker, 5_000)) {
-          // If Wrangler did not exit, terminate its isolated process group as a bounded fallback.
-          signalWorkerTree(this.worker, "SIGKILL");
-          if (!await waitForWorkerExit(this.worker, 2_000)) {
+        if (!await waitForWorkerClose(this.worker, 5_000)) {
+          // If Wrangler or a descendant still holds a pipe, terminate the isolated group.
+          signalWorkerTree(this.worker, "SIGTERM");
+          if (!await waitForWorkerClose(this.worker, 1_000)) {
+            signalWorkerTree(this.worker, "SIGKILL");
+          }
+          if (!await waitForWorkerClose(this.worker, 2_000)) {
             throw new Error("local qualification Wrangler/workerd process tree did not stop");
           }
         }

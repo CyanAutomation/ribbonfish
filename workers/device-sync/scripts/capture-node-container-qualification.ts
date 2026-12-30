@@ -464,7 +464,9 @@ async function buildTrustedTestImage(root: string, baseImage: string, caCert: Bu
   await writeFile(join(context, "ribbonfish-qualification-ca.crt"), caCert, { mode: 0o644 });
   await writeFile(join(context, "Dockerfile"), `FROM ${baseImage}\nUSER root\n` +
     "COPY ribbonfish-qualification-ca.crt /usr/local/share/ca-certificates/ribbonfish-qualification-ca.crt\n" +
-    "RUN update-ca-certificates && install -d -o node -g node /run/secrets\nUSER 1000:1000\n");
+    "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && " +
+    "update-ca-certificates && install -d -o node -g node /run/secrets && rm -rf /var/lib/apt/lists/*\n" +
+    "USER 1000:1000\n");
   const image = `ribbonfish-archerfish-qualification:${randomUUID().slice(0, 12)}`;
   cleanup.defer(`remove trusted fixture image ${image}`, () => {
     run("docker", ["image", "rm", "--force", image], { timeout: 10_000, allowFailure: true });
