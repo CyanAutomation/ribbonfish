@@ -59,6 +59,20 @@ export function canBindEmulatorIdentity(
   return current.nodeID === candidate.nodeID && Buffer.from(current.publicKey).equals(Buffer.from(candidate.publicKey));
 }
 
+export function redactQualificationSecret(logs: string, secret: string) {
+  const marker = "[redacted private key]";
+  let redacted = logs;
+  const normalizedSecret = secret.trim();
+  if (normalizedSecret) redacted = redacted.split(normalizedSecret).join(marker);
+  const keyBlocks = normalizedSecret.matchAll(/-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----([\s\S]*?)-----END \1-----/g);
+  for (const match of keyBlocks) {
+    redacted = redacted.split(match[0]).join(marker);
+    const encodedKey = match[2]?.replace(/\s+/g, "") ?? "";
+    if (encodedKey) redacted = redacted.split(encodedKey).join(marker);
+  }
+  return redacted.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, marker);
+}
+
 export async function closeQualificationServer(server: QualificationServer) {
   const sockets = qualificationServerSockets.get(server) ?? new Set<Socket>();
   const destroySockets = () => {

@@ -24,6 +24,7 @@ import {
   closeQualificationServer,
   createQualificationCleanup,
   independentPNGDimensions,
+  redactQualificationSecret,
   trackQualificationServer,
   type QualificationCleanup,
 } from "./capture-node-emulator-fixtures.ts";
@@ -518,16 +519,42 @@ function startAgent(image: string, network: string, options: {
 }
 
 function dockerLogs(container: string) {
-  return run("docker", ["logs", container], { allowFailure: true }).stdout.slice(-40_000);
+  const result = run("docker", ["logs", "--tail", "200", container], { timeout: 10_000, allowFailure: true });
+  return `${result.stdout}\n${result.stderr}`.slice(-40_000);
+}
+
+function agentDiagnostics(container: string, keyPath: string) {
+  let state = "container state unavailable";
+  try {
+    const status = run("docker", ["inspect", "--format={{.State.Status}} exit={{.State.ExitCode}}", container],
+      { timeout: 5_000, allowFailure: true });
+    state = status.stdout.trim() || status.stderr.trim() || state;
+  } catch {
+    // Preserve the original wait failure if the daemon cannot return state.
+  }
+  let output = "container logs unavailable";
+  try {
+    const logs = run("docker", ["logs", "--tail", "200", container], { timeout: 8_000, allowFailure: true });
+    output = `${logs.stdout}\n${logs.stderr}`.trim() || "[no container output]";
+  } catch (error) {
+    output = `docker logs failed: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  let secret = "";
+  try { secret = readFileSync(keyPath, "utf8"); }
+  catch { /* The key may already have been removed during cleanup. */ }
+  const safeOutput = redactQualificationSecret(output, secret).slice(-12_000);
+  return `container=${container} state=${state}\n${safeOutput}`;
 }
 
 function stopAgent(container: string, secret: string) {
   run("docker", ["stop", "--time", "10", container], { timeout: 15_000, allowFailure: true });
-  const logs = dockerLogs(container);
+  const rawLogs = dockerLogs(container);
+  const logs = redactQualificationSecret(rawLogs, secret);
+  const secretLeaked = logs !== rawLogs;
   const status = run("docker", ["inspect", "--format={{.State.ExitCode}}", container], { allowFailure: true });
   run("docker", ["rm", "--force", container], { allowFailure: true });
   assert.equal(status.stdout.trim(), "0", `SIGTERM should shut down the Archerfish main loop cleanly; logs: ${logs}`);
-  assert.equal(logs.includes(secret), false, "ephemeral private key material must never appear in agent logs");
+  assert.equal(secretLeaked, false, "ephemeral private key material must never appear in agent logs");
   return logs;
 }
 
@@ -541,7 +568,12 @@ function agentContainerName(kind: string) {
   return `ribbonfish-${kind}-${randomUUID().slice(0, 12)}`;
 }
 
-async function waitFor(predicate: () => Promise<boolean> | boolean, message: string, timeoutMs = 120_000) {
+async function waitFor(
+  predicate: () => Promise<boolean> | boolean,
+  message: string,
+  timeoutMs = 120_000,
+  options: { diagnostics?: () => string } = {},
+) {
   const deadline = Date.now() + timeoutMs;
   let lastError = "";
   while (Date.now() < deadline) {
@@ -549,7 +581,14 @@ async function waitFor(predicate: () => Promise<boolean> | boolean, message: str
     catch (error) { lastError = error instanceof Error ? error.message : String(error); }
     await delay(200);
   }
-  throw new Error(`${message}${lastError ? `: ${lastError}` : ""}`);
+  const diagnostics = qualificationWaitDiagnostics(options.diagnostics);
+  throw new Error(`${message}${lastError ? `: ${lastError}` : ""}${diagnostics ? `\n${diagnostics}` : ""}`);
+}
+
+function qualificationWaitDiagnostics(diagnostics: (() => string) | undefined) {
+  if (!diagnostics) return "";
+  try { return diagnostics(); }
+  catch (error) { return `qualification diagnostics failed: ${error instanceof Error ? error.message : String(error)}`; }
 }
 
 function baseTestImage() {
@@ -591,7 +630,8 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   deferContainerCleanup(cleanup, containerName);
   const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
 
-  await waitFor(() => emulator.pendingEnrollments > 0, "Archerfish did not create a pending enrollment");
+  const diagnostics = () => agentDiagnostics(container, keyPath);
+  await waitFor(() => emulator.pendingEnrollments > 0, "Archerfish did not create a pending enrollment", 30_000, { diagnostics });
   const emulatorProbe = new CaptureNodeSimulator(`https://127.0.0.1:${emulatorPort}`, identity, { ca });
   assert.equal((await emulatorProbe.enroll()).status, 202, "same-key enrollment retry remains idempotently pending");
   const secondIdentity = createCaptureNodeIdentity(`qualification-other-${randomUUID().slice(0, 6)}`);
@@ -599,7 +639,8 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
     "a different identity cannot replace the emulator's enrolled key");
   emulator.approve();
   await waitFor(() => emulator.completedReplay && emulator.timeoutFailed && emulator.unauthorizedFailed,
-    "Archerfish did not complete emulator faults, expired-lease fencing, replay, timeout, and egress rejection");
+    "Archerfish did not complete emulator faults, expired-lease fencing, replay, timeout, and egress rejection", 120_000,
+    { diagnostics });
 
   assert.equal(emulator.violations.length, 0, `independent signature verifier rejected no valid agent requests: ${emulator.violations.join(",")}`);
   assert.equal(emulator.expiredRejected, true, "an expired first lease was rejected by the emulator");
@@ -621,7 +662,7 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   const restartContainer = startAgent(image, network.name, { name: restartName,
     keyPath, nodeID, proxyPort, hostGateway });
   await waitFor(() => emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length > heartbeatCount,
-    "restarted agent did not resume its approved heartbeat");
+    "restarted agent did not resume its approved heartbeat", 30_000, { diagnostics: () => agentDiagnostics(restartContainer, keyPath) });
   const restartLogs = stopAgent(restartContainer, (await readFile(keyPath)).toString("utf8"));
   assert.equal(restartLogs.includes("capture_node_enrollment_rejected"), false);
 });
@@ -651,7 +692,8 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   await waitFor(async () => {
     const response = await harness.request("/admin/api/capture-nodes/enrollment-requests");
     return response.status === 200 && response.json<Array<{ node_id: string }>>().some((node) => node.node_id === nodeID);
-  }, "real agent enrollment did not reach the actual Ribbonfish control plane", 60_000);
+  }, "real agent enrollment did not reach the actual Ribbonfish control plane", 30_000,
+  { diagnostics: () => agentDiagnostics(container, keyPath) });
   const pendingResponse = await harness.request("/admin/api/capture-nodes/enrollment-requests");
   const pending = pendingResponse.json<Array<{ request_id: string; node_id: string }>>().find((entry) => entry.node_id === nodeID);
   assert.ok(pending);
@@ -661,7 +703,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(approval.status, 200, approval.text());
   await waitFor(() => harness.query<{ available: number }>(
     "SELECT available FROM capture_nodes WHERE node_id = ?", nodeID).some((row) => row.available === 1),
-  "real Archerfish did not heartbeat after approval", 30_000);
+  "real Archerfish did not heartbeat after approval", 30_000, { diagnostics: () => agentDiagnostics(container, keyPath) });
 
   const siteResponse = await harness.request("/admin/api/capture-sites", {
     method: "POST", body: JSON.stringify({ url: `https://${CAPTURE_HOST}/fixture`, viewport: { width: 320, height: 240 } }),
@@ -680,7 +722,8 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(normalRun.status, 202, normalRun.text());
   const normalJobID = normalRun.json<{ job_id: string }>().job_id;
   await waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID)
-    .some((job) => job.status === "succeeded"), "real Archerfish did not publish the normal capture", 90_000);
+    .some((job) => job.status === "succeeded"), "real Archerfish did not publish the normal capture", 90_000,
+  { diagnostics: () => agentDiagnostics(container, keyPath) });
   const normal = harness.query<{ sha256: string; history_sha256: string; size: number; browser_ms: number; provider_ms: number; generation: number }>(
     "SELECT t.current_sha256 AS sha256, h.sha256 AS history_sha256, t.current_size AS size, h.browser_ms, " +
     "h.provider_elapsed_ms AS provider_ms, j.execution_generation AS generation FROM capture_targets t " +
@@ -709,7 +752,8 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   await waitFor(() => harness.query<{ status: string; lease_status: string }>(
     "SELECT j.status, l.status AS lease_status FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id WHERE j.job_id = ?",
     failedJobID).some((job) => job.status === "queued" && job.lease_status === "failed"),
-  "real Archerfish failure did not reach durable Worker failure/retry state", 60_000);
+  "real Archerfish failure did not reach durable Worker failure/retry state", 60_000,
+  { diagnostics: () => agentDiagnostics(container, keyPath) });
   assert.equal(harness.query<{ current_sha256: string }>(
     "SELECT current_sha256 FROM capture_targets WHERE capture_id = ?", captureID)[0]?.current_sha256, normal.sha256,
   "a failed capture must keep the last good object");
@@ -717,8 +761,9 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   writeLocalDatabase(harness, "UPDATE capture_jobs SET retry_after_at = 0 WHERE job_id = ?", failedJobID);
   const recovery = await harness.request("/__scheduled?cron=*+*+*+*+*", { method: "GET" });
   assert.equal(recovery.status, 200);
-  await harness.waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", failedJobID)
-    .some((job) => job.status === "succeeded"), 90_000, "real agent did not recover the retried durable job");
+  await waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", failedJobID)
+    .some((job) => job.status === "succeeded"), "real agent did not recover the retried durable job", 90_000,
+  { diagnostics: () => agentDiagnostics(container, keyPath) });
   const recovered = harness.query<{ generation: number; history_count: number; sha256: string; slot_owner: string | null }>(
     "SELECT j.execution_generation AS generation, (SELECT COUNT(*) FROM capture_history h WHERE h.capture_id = t.capture_id) AS history_count, " +
     "t.current_sha256 AS sha256, s.owner_id AS slot_owner FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id " +

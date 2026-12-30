@@ -12,6 +12,7 @@ import {
   canBindEmulatorIdentity,
   closeQualificationServer,
   independentPNGDimensions,
+  redactQualificationSecret,
   trackQualificationServer,
 } from "./capture-node-emulator-fixtures.ts";
 
@@ -65,6 +66,15 @@ test("qualification cleanup closes an HTTP fixture with an active tunnel", async
   await closeQualificationServer(server);
   client.destroy();
   assert.equal(server.listening, false);
+});
+
+test("qualification diagnostics redact complete and wrapped private key material", () => {
+  const secret = "-----BEGIN PRIVATE KEY-----\nYWJjZGVmZ2hpamts\n-----END PRIVATE KEY-----\n";
+  const logs = `raw=${secret} compact=YWJjZGVmZ2hpamts`;
+  const redacted = redactQualificationSecret(logs, secret);
+  assert.equal(redacted.includes(secret), false);
+  assert.equal(redacted.includes("YWJjZGVmZ2hpamts"), false);
+  assert.match(redacted, /\[redacted private key\]/);
 });
 
 test("an intentional qualification failure closes an active CONNECT tunnel promptly and keeps a nonzero exit", async () => {
