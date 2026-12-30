@@ -37,7 +37,11 @@ function sqliteD1(sqlite) {
       async all() { return { results: sqlite.prepare(sql).all(...values) }; },
       async run() {
         if (/^\s*SELECT\b/i.test(sql)) return { results: sqlite.prepare(sql).all(...values), meta: { changes: 0 } };
-        return { meta: { changes: Number(sqlite.prepare(sql).run(...values).changes) } };
+        const before = Number(sqlite.prepare("SELECT total_changes() AS changes").get().changes);
+        const rows = /\bRETURNING\b/i.test(sql) ? sqlite.prepare(sql).all(...values) : undefined;
+        if (!rows) sqlite.prepare(sql).run(...values);
+        const after = Number(sqlite.prepare("SELECT total_changes() AS changes").get().changes);
+        return { ...(rows ? { results: rows } : {}), meta: { changes: after - before } };
       },
       sql,
       values,

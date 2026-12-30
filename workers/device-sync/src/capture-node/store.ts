@@ -103,7 +103,7 @@ function captureNodeFailureStatements(
       "AND l.status = 'failed' AND l.failure_attempt_id = ? AND l.failure_code = ? AND l.finished_at = ? " +
       "AND l.lease_until > ? AND n.status = 'approved' " +
       "AND s.owner_type = 'capture_node' AND s.owner_id = capture_jobs.job_id AND s.generation = capture_jobs.execution_generation " +
-      "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id)",
+      "AND s.lease_until > ? AND t.capture_provider = 'capture_node' AND t.capture_node_id = l.node_id) RETURNING job_id",
     ).bind(plan.status, plan.finishedAt, plan.retryAfterAt, error,
       jobID, request.generation, committedAt, nodeID, failureAttemptID, request.code, committedAt,
       committedAt, committedAt),
@@ -119,8 +119,9 @@ function captureNodeFailureStatements(
   ];
 }
 
-function captureNodeFailureCommitSucceeded(results: Array<{ meta?: { changes?: number } }>) {
-  return results[0]?.meta?.changes === 1 && results[1]?.meta?.changes === 1 && results[2]?.meta?.changes === 1;
+function captureNodeFailureCommitSucceeded(results: Array<{ results?: unknown[] }>, jobID: string) {
+  const row = results[1]?.results?.[0] as { job_id?: unknown } | undefined;
+  return row?.job_id === jobID;
 }
 
 export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManagementStore {
@@ -238,7 +239,7 @@ export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManag
     const result = await this.env.DB.batch(captureNodeFailureStatements(this.env.DB, {
       jobID, nodeID, request, active, committedAt, error, failureAttemptID, plan,
     }));
-    return captureNodeFailureCommitSucceeded(result) ? "recorded" as const : "stale" as const;
+    return captureNodeFailureCommitSucceeded(result, jobID) ? "recorded" as const : "stale" as const;
   }
 
   async listNodes(now: number): Promise<CaptureNodeManagementSummary[]> {
@@ -301,9 +302,9 @@ export class D1CaptureNodeStore implements CaptureNodeApiStore, CaptureNodeManag
     const update = await this.env.DB.prepare(
       "UPDATE capture_nodes SET status = ?, available = 0, active_job_id = NULL, " +
       "revoked_at = CASE WHEN ? = 'revoked' THEN ? ELSE revoked_at END, " +
-      "revoked_by = CASE WHEN ? = 'revoked' THEN ? ELSE revoked_by END WHERE node_id = ? AND status = ?",
-    ).bind(next, next, now, next, actorID, nodeID, row.status).run();
-    if (update.meta?.changes !== 1) return "invalid_transition" as const;
+      "revoked_by = CASE WHEN ? = 'revoked' THEN ? ELSE revoked_by END WHERE node_id = ? AND status = ? RETURNING node_id",
+    ).bind(next, next, now, next, actorID, nodeID, row.status).all<{ node_id: string }>();
+    if (update.results?.length !== 1 || update.results[0]?.node_id !== nodeID) return "invalid_transition" as const;
     await this.audit(actorID, `capture_node.${action}`, "capture_node", nodeID, { status: next }, now);
     return "updated" as const;
   }

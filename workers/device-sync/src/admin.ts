@@ -1395,7 +1395,8 @@ async function createCaptureTarget(
     markAssetLiveStatement(env.DB, placeholderAsset.sha256, placeholderAsset.size, now),
     env.DB.prepare(
       "INSERT OR IGNORE INTO capture_targets (capture_id, variant_key, url, capture_interval_seconds, viewport_width, viewport_height, " +
-      "placeholder_sha256, placeholder_size, created_at, next_due_at, schedule_reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+      "placeholder_sha256, placeholder_size, created_at, next_due_at, schedule_reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) " +
+      "RETURNING capture_id",
     ).bind(captureID, variantKey, url, settings.capture_interval_seconds, settings.viewport_width, settings.viewport_height,
       placeholderAsset.sha256, placeholderAsset.size, now, now),
     auditStatement(env, actorID, "capture.site_created", "capture", captureID, {
@@ -1408,7 +1409,9 @@ async function createCaptureTarget(
     "FROM capture_targets WHERE variant_key = ?",
   ).bind(variantKey).first();
   if (!target) throw new HTTPError(503, "The webpage capture could not be saved.");
-  return captureTargetResult(target, insertBatch[1]?.meta?.changes === 1, true);
+  const inserted = insertBatch[1]?.results?.[0] as { capture_id?: unknown } | undefined;
+  const created = inserted?.capture_id === captureID;
+  return captureTargetResult(target, created, true);
 }
 
 async function createCaptureSite(request: Request, env: WorkerEnvironment, actorID: string) {
