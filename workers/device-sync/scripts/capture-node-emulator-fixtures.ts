@@ -6,6 +6,14 @@ export function canBindEmulatorIdentity(
   return current.nodeID === candidate.nodeID && Buffer.from(current.publicKey).equals(Buffer.from(candidate.publicKey));
 }
 
+export async function closeQualificationServer(server: import("node:http").Server) {
+  if (!server.listening) return;
+  await new Promise<void>((resolveClose, reject) => {
+    server.close((error) => error ? reject(error) : resolveClose());
+    server.closeAllConnections();
+  });
+}
+
 export function independentPNGDimensions(bytes: Uint8Array) {
   const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   if (bytes.byteLength < signature.byteLength || !Buffer.from(bytes.subarray(0, 8)).equals(signature)) return null;

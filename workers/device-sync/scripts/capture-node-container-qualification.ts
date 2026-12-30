@@ -19,7 +19,11 @@ import {
   writeLocalAsset,
   writeLocalDatabase,
 } from "./capture-node-local-harness.ts";
-import { canBindEmulatorIdentity, independentPNGDimensions } from "./capture-node-emulator-fixtures.ts";
+import {
+  canBindEmulatorIdentity,
+  closeQualificationServer,
+  independentPNGDimensions,
+} from "./capture-node-emulator-fixtures.ts";
 
 const DEVICE_SYNC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPOSITORY_ROOT = resolve(DEVICE_SYNC_ROOT, "../..");
@@ -74,13 +78,8 @@ async function listen(server: HTTPSServer | ReturnType<typeof createRestrictedCo
   return address.port;
 }
 
-async function closeServer(server: HTTPSServer | ReturnType<typeof createRestrictedConnectProxy>) {
-  if (!server.listening) return;
-  await new Promise<void>((resolveClose, reject) => server.close((error) => error ? reject(error) : resolveClose()));
-}
-
-async function closeFixtureServers(...servers: Array<Parameters<typeof closeServer>[0]>) {
-  for (const server of servers) await closeServer(server);
+async function closeFixtureServers(...servers: Array<import("node:http").Server>) {
+  for (const server of servers) await closeQualificationServer(server);
 }
 
 function readRequestBody(request: import("node:http").IncomingMessage) {
@@ -729,8 +728,8 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   const logs = stopAgent(container, secret);
   container = null;
   assert.equal(logs.includes(secret), false);
-  await closeServer(proxy.server);
-  await closeServer(origin.server);
+  await closeQualificationServer(proxy.server);
+  await closeQualificationServer(origin.server);
   run("docker", ["network", "rm", network.name]);
   assert.ok(harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID).length > 0);
   await harness.close();

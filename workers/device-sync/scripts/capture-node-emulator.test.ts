@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { connect } from "node:net";
 import test from "node:test";
-import { canBindEmulatorIdentity, independentPNGDimensions } from "./capture-node-emulator-fixtures.ts";
+import {
+  canBindEmulatorIdentity,
+  closeQualificationServer,
+  independentPNGDimensions,
+} from "./capture-node-emulator-fixtures.ts";
 
 const PNG_320_BY_240 = Uint8Array.from(Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAUAAAADwAQAAAABZVoDGAAAAIElEQVR4nO3BgQAAAADDoPlTH+ECVQEAAAAAAAAAAMA3JnAAAUpU78EAAAAASUVORK5CYII=",
@@ -35,4 +42,20 @@ test("independent emulator validation pins enrollment keys and verifies PNG chun
   const zeroWidth = new Uint8Array(PNG_320_BY_240);
   new DataView(zeroWidth.buffer).setUint32(16, 0, false);
   assert.equal(independentPNGDimensions(zeroWidth), null, "zero-sized images are rejected");
+});
+
+test("qualification cleanup closes an HTTP fixture with an active tunnel", async () => {
+  const server = createServer(() => undefined);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const client = connect(address.port, "127.0.0.1");
+  await once(client, "connect");
+  const requestSeen = once(server, "request");
+  client.write("GET /held-open HTTP/1.1\r\nHost: loopback.test\r\nConnection: keep-alive\r\n\r\n");
+  await requestSeen;
+  await closeQualificationServer(server);
+  client.destroy();
+  assert.equal(server.listening, false);
 });
