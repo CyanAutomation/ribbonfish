@@ -217,6 +217,7 @@ class IndependentControlPlaneEmulator {
   private readonly claimFaults = ["429", "malformed", "drop"];
   private resetRetryBackoffOnNextEmptyClaim = false;
   private readonly enrollmentIDs = new Set<string>();
+  private readonly enrollmentBindingMismatches: string[] = [];
 
   constructor(key: Buffer, cert: Buffer) {
     this.server = createHTTPSServer({ key, cert }, (request, response) => {
@@ -232,6 +233,7 @@ class IndependentControlPlaneEmulator {
   get unauthorizedFailed() { return this.unauthorizedFailureRecorded; }
   get replayCount() { return this.uploadedDigests.length; }
   get transientFaultsDrained() { return this.heartbeatFaults.length === 0 && this.claimFaults.length === 0; }
+  get bindingMismatches() { return this.enrollmentBindingMismatches; }
 
   private async handle(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse) {
     const body = await readRequestBody(request);
@@ -274,6 +276,9 @@ class IndependentControlPlaneEmulator {
       publicKey: Buffer.from(candidate.export({ format: "der", type: "spki" })),
     };
     if (!canBindEmulatorIdentity(currentIdentity, proposedIdentity)) {
+      const fingerprint = (key: Uint8Array) => createHash("sha256").update(key).digest("hex").slice(0, 16);
+      this.enrollmentBindingMismatches.push(`${enrollment.nodeID}:${fingerprint(proposedIdentity.publicKey)}!=` +
+        `${currentIdentity ? `${currentIdentity.nodeID}:${fingerprint(currentIdentity.publicKey)}` : "unbound"}`);
       return responseJSON(response, 409, { error: "emulator enrollment identity is already bound" });
     }
     this.seenNonces.add(`${proof.nodeID}:${proof.nonce}`);
@@ -432,6 +437,8 @@ class IndependentControlPlaneEmulator {
 function createFixtureOrigin(certificate: { leafCert: string; leafKey: string }) {
   let failNextNavigation = false;
   let pageRequests = 0;
+  let secureConnections = 0;
+  const tlsErrors: string[] = [];
   const server = createHTTPSServer({ key: readFileSync(certificate.leafKey), cert: readFileSync(certificate.leafCert) }, (request, response) => {
     if (request.url === "/fixture") {
       pageRequests += 1;
@@ -454,11 +461,15 @@ function createFixtureOrigin(certificate: { leafCert: string; leafKey: string })
     }
     response.writeHead(404, { "Content-Length": "0" }).end();
   });
-  return { server, get pageRequests() { return pageRequests; }, failNext() { failNextNavigation = true; } };
+  server.on("secureConnection", () => { secureConnections += 1; });
+  server.on("tlsClientError", (error) => { tlsErrors.push((error as NodeJS.ErrnoException).code ?? error.name); });
+  return { server, get pageRequests() { return pageRequests; }, get secureConnections() { return secureConnections; },
+    get tlsErrors() { return tlsErrors; }, failNext() { failNextNavigation = true; } };
 }
 
 function createFixtureProxy(ports: Record<string, number>, connectHost: string) {
   const connects: string[] = [];
+  const connectFailures: string[] = [];
   const proxy = createRestrictedConnectProxy({
     allowedHosts: [CONTROL_HOST, CAPTURE_HOST],
     resolve: async (hostname) => hostname === CONTROL_HOST ? [{ address: "8.8.8.8", family: 4 }] :
@@ -468,11 +479,12 @@ function createFixtureProxy(ports: Record<string, number>, connectHost: string) 
       const destination = host === "8.8.8.8" ? CONTROL_HOST : host === "1.1.1.1" ? CAPTURE_HOST : "unknown";
       connects.push(destination);
       const port = ports[destination];
-      if (!port) return netConnect({ host: connectHost, port: 1 });
-      return netConnect({ host: connectHost, port });
+      const socket = port ? netConnect({ host: connectHost, port }) : netConnect({ host: connectHost, port: 1 });
+      socket.once("error", (error) => connectFailures.push(`${destination}:${(error as NodeJS.ErrnoException).code ?? error.name}`));
+      return socket;
     }) as typeof netConnect,
   });
-  return { server: proxy, connects };
+  return { server: proxy, connects, connectFailures };
 }
 
 async function buildTrustedTestImage(root: string, baseImage: string, caCert: Buffer, cleanup: QualificationCleanup) {
@@ -589,7 +601,9 @@ function workerAgentDiagnostics(
     harness.query<{ status: string }>("SELECT status FROM capture_node_job_leases WHERE job_id = ?", jobID))}` : "";
   const workerLogs = redactQualificationSecret(harness.logs.join(""), secret).slice(-8_000);
   return [agentDiagnostics(container, secret), `proxy_destinations=${proxy.connects.join(",")}`,
-    `synthetic_origin_page_requests=${origin.pageRequests}`, workerState, `wrangler_logs:\n${workerLogs}`]
+    `proxy_connect_failures=${proxy.connectFailures.join(",")}`, `synthetic_origin_secure_connections=${origin.secureConnections}`,
+    `synthetic_origin_tls_errors=${origin.tlsErrors.join(",")}`, `synthetic_origin_page_requests=${origin.pageRequests}`,
+    workerState, `wrangler_logs:\n${workerLogs}`]
     .filter(Boolean).join("\n");
 }
 
@@ -679,7 +693,10 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   deferContainerCleanup(cleanup, containerName);
   const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
 
-  const diagnostics = () => agentDiagnostics(container, privateKeyPEM);
+  const diagnostics = () => `${agentDiagnostics(container, privateKeyPEM)}\n` +
+    `proxy_destinations=${proxy.connects.join(",")}\nproxy_connect_failures=${proxy.connectFailures.join(",")}\n` +
+    `synthetic_origin_secure_connections=${origin.secureConnections}\n` +
+    `synthetic_origin_tls_errors=${origin.tlsErrors.join(",")}\nsynthetic_origin_page_requests=${origin.pageRequests}`;
   await waitFor(() => emulator.pendingEnrollments > 0, "Archerfish did not create a pending enrollment", 30_000, { diagnostics });
   const emulatorProbe = new CaptureNodeSimulator(`https://127.0.0.1:${emulatorPort}`, identity, { ca });
   assert.equal((await emulatorProbe.enroll()).status, 202, "same-key enrollment retry remains idempotently pending");
@@ -690,7 +707,8 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   await waitFor(() => emulator.completedReplay && emulator.timeoutFailed && emulator.unauthorizedFailed,
     "Archerfish did not complete emulator faults, expired-lease fencing, replay, timeout, and egress rejection", 90_000,
     { diagnostics: () => `${diagnostics()}\nemulator_requests=${JSON.stringify(emulator.requests)}\n` +
-      `emulator_faults_drained=${emulator.transientFaultsDrained}` });
+      `emulator_faults_drained=${emulator.transientFaultsDrained}\n` +
+      `emulator_binding_mismatches=${emulator.bindingMismatches.join(",")}` });
 
   assert.equal(emulator.violations.length, 0, `independent signature verifier rejected no valid agent requests: ${emulator.violations.join(",")}`);
   assert.equal(emulator.expiredRejected, true, "an expired first lease was rejected by the emulator");
