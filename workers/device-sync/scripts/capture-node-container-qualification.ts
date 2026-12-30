@@ -575,7 +575,7 @@ function dockerLogs(container: string) {
 function agentDiagnostics(container: string, secret: string) {
   let state = "container state unavailable";
   try {
-    const status = run("docker", ["inspect", "--format={{.State.Status}} exit={{.State.ExitCode}}", container],
+    const status = run("docker", ["inspect", "--format={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}} finished={{.State.FinishedAt}}", container],
       { timeout: 5_000, allowFailure: true });
     state = status.stdout.trim() || status.stderr.trim() || state;
   } catch {
@@ -612,13 +612,24 @@ function workerAgentDiagnostics(
 }
 
 function stopAgent(container: string, secret: string) {
-  run("docker", ["stop", "--time", "10", container], { timeout: 15_000, allowFailure: true });
+  const processes = run("docker", ["top", container], { timeout: 5_000, allowFailure: true });
+  let stopResult = { status: 1, stdout: "", stderr: "" };
+  let stopFailure = "";
+  try {
+    stopResult = run("docker", ["stop", "--time", "10", container], { timeout: 15_000, allowFailure: true });
+  } catch (error) {
+    stopFailure = error instanceof Error ? error.message : String(error);
+  }
   const rawLogs = dockerLogs(container);
   const logs = redactQualificationSecret(rawLogs, secret);
   const secretLeaked = logs !== rawLogs;
-  const status = run("docker", ["inspect", "--format={{.State.ExitCode}}", container], { allowFailure: true });
+  const state = run("docker", ["inspect", "--format={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}} finished={{.State.FinishedAt}}", container],
+    { timeout: 5_000, allowFailure: true });
+  const status = run("docker", ["inspect", "--format={{.State.ExitCode}}", container], { timeout: 5_000, allowFailure: true });
   run("docker", ["rm", "--force", container], { allowFailure: true });
-  assert.equal(status.stdout.trim(), "0", `SIGTERM should shut down the Archerfish main loop cleanly; logs: ${logs}`);
+  assert.equal(status.stdout.trim(), "0", `SIGTERM should shut down the Archerfish main loop cleanly; ` +
+    `state=${state.stdout.trim()} stop_status=${stopResult.status} stop_failure=${stopFailure} ` +
+    `processes=${processes.stdout.trim()}\nlogs: ${logs}`);
   assert.equal(secretLeaked, false, "ephemeral private key material must never appear in agent logs");
   return logs;
 }
@@ -849,6 +860,15 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.ok(recovered.history_count >= 2);
   assert.equal(recovered.slot_owner, null);
   assert.equal((await readLocalAsset(harness, `assets/${recovered.sha256}`)).byteLength > 45, true);
+  const lastHeartbeat = harness.query<{ last_heartbeat_at: number | null }>(
+    "SELECT last_heartbeat_at FROM capture_nodes WHERE node_id = ?", nodeID)[0]?.last_heartbeat_at;
+  assert.ok(lastHeartbeat !== undefined && lastHeartbeat !== null);
+  await waitFor(() => harness.query<{ last_heartbeat_at: number | null; available: number; active_job_id: string | null }>(
+    "SELECT last_heartbeat_at, available, active_job_id FROM capture_nodes WHERE node_id = ?", nodeID)
+    .some((node) => node.last_heartbeat_at !== null && node.last_heartbeat_at > lastHeartbeat &&
+      node.available === 1 && node.active_job_id === null),
+  "real Archerfish did not return to idle after the successful recovery before shutdown", 20_000,
+  { diagnostics: () => workerAgentDiagnostics(harness, container, privateKeyPEM, proxy, origin, failedJobID) });
   assert.ok(proxy.connects.includes(CONTROL_HOST));
   assert.ok(proxy.connects.includes(CAPTURE_HOST));
   assert.equal(proxy.connects.includes("unknown"), false);
