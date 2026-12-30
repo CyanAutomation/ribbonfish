@@ -1,3 +1,56 @@
+import type { Server } from "node:http";
+import type { Server as NetServer, Socket } from "node:net";
+
+type QualificationServer = Server | NetServer;
+const qualificationServerSockets = new WeakMap<QualificationServer, Set<Socket>>();
+
+export interface QualificationCleanup {
+  defer(label: string, cleanup: () => void | Promise<void>): void;
+}
+
+export function createQualificationCleanup(test: { after(callback: () => void | Promise<void>): void }): QualificationCleanup {
+  const actions: Array<{ label: string; cleanup: () => void | Promise<void> }> = [];
+  let completed = false;
+  test.after(async () => {
+    if (completed) return;
+    completed = true;
+    const failures: Error[] = [];
+    for (const action of actions.reverse()) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(action.cleanup),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`qualification_cleanup_timeout:${action.label}`)), 10_000);
+          }),
+        ]);
+      } catch (error) {
+        failures.push(new Error(`qualification_cleanup_failed:${action.label}`, { cause: error }));
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    if (failures.length > 0) throw new AggregateError(failures, "qualification cleanup did not complete cleanly");
+  });
+  return {
+    defer(label, cleanup) {
+      if (completed) throw new Error("qualification_cleanup_already_completed");
+      actions.push({ label, cleanup });
+    },
+  };
+}
+
+export function trackQualificationServer<T extends QualificationServer>(server: T): T {
+  if (qualificationServerSockets.has(server)) return server;
+  const sockets = new Set<Socket>();
+  qualificationServerSockets.set(server, sockets);
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  return server;
+}
+
 export function canBindEmulatorIdentity(
   current: { nodeID: string; publicKey: Uint8Array } | null,
   candidate: { nodeID: string; publicKey: Uint8Array },
@@ -6,11 +59,33 @@ export function canBindEmulatorIdentity(
   return current.nodeID === candidate.nodeID && Buffer.from(current.publicKey).equals(Buffer.from(candidate.publicKey));
 }
 
-export async function closeQualificationServer(server: import("node:http").Server) {
-  if (!server.listening) return;
+export async function closeQualificationServer(server: QualificationServer) {
+  const sockets = qualificationServerSockets.get(server) ?? new Set<Socket>();
+  const destroySockets = () => {
+    for (const socket of sockets) socket.destroy();
+  };
+  if (!server.listening) {
+    destroySockets();
+    return;
+  }
   await new Promise<void>((resolveClose, reject) => {
-    server.close((error) => error ? reject(error) : resolveClose());
-    server.closeAllConnections();
+    let settled = false;
+    const finish = (error?: Error | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolveClose();
+    };
+    const timer = setTimeout(() => {
+      destroySockets();
+      finish(new Error("qualification_server_close_timeout"));
+    }, 5_000);
+    server.close((error) => finish(error));
+    if ("closeAllConnections" in server && typeof server.closeAllConnections === "function") {
+      server.closeAllConnections();
+    }
+    destroySockets();
   });
 }
 

@@ -22,7 +22,10 @@ import {
 import {
   canBindEmulatorIdentity,
   closeQualificationServer,
+  createQualificationCleanup,
   independentPNGDimensions,
+  trackQualificationServer,
+  type QualificationCleanup,
 } from "./capture-node-emulator-fixtures.ts";
 
 const DEVICE_SYNC_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -67,19 +70,28 @@ function run(command: string, args: string[], options: { cwd?: string; timeout?:
 
 async function listen(server: HTTPSServer | ReturnType<typeof createRestrictedConnectProxy>, host: string) {
   if (!isIPv4(host) || host === "0.0.0.0") throw new Error("qualification_listener_requires_specific_ipv4_address");
-  server.listen(0, host);
+  trackQualificationServer(server);
   await new Promise<void>((resolveListen, reject) => {
-    server.once("listening", resolveListen);
-    server.once("error", reject);
+    const onListening = () => {
+      server.removeListener("error", onError);
+      resolveListen();
+    };
+    const onError = (error: Error) => {
+      server.removeListener("listening", onListening);
+      reject(error);
+    };
+    server.once("listening", onListening);
+    server.once("error", onError);
+    try {
+      server.listen(0, host);
+    } catch (error) {
+      onError(error instanceof Error ? error : new Error(String(error)));
+    }
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   assert.equal(address.address, host, "fixture listeners must bind only to their explicitly selected interface");
   return address.port;
-}
-
-async function closeFixtureServers(...servers: Array<import("node:http").Server>) {
-  for (const server of servers) await closeQualificationServer(server);
 }
 
 function readRequestBody(request: import("node:http").IncomingMessage) {
@@ -444,7 +456,7 @@ function createFixtureProxy(ports: Record<string, number>, connectHost: string) 
   return { server: proxy, connects };
 }
 
-async function buildTrustedTestImage(root: string, baseImage: string, caCert: Buffer) {
+async function buildTrustedTestImage(root: string, baseImage: string, caCert: Buffer, cleanup: QualificationCleanup) {
   await (await import("node:fs/promises")).mkdir(join(tmpdir(), "ribbonfish-qualification-docker-config"),
     { recursive: true, mode: 0o700 });
   const context = join(root, "trusted-test-image");
@@ -454,12 +466,18 @@ async function buildTrustedTestImage(root: string, baseImage: string, caCert: Bu
     "COPY ribbonfish-qualification-ca.crt /usr/local/share/ca-certificates/ribbonfish-qualification-ca.crt\n" +
     "RUN update-ca-certificates && install -d -o node -g node /run/secrets\nUSER 1000:1000\n");
   const image = `ribbonfish-archerfish-qualification:${randomUUID().slice(0, 12)}`;
+  cleanup.defer(`remove trusted fixture image ${image}`, () => {
+    run("docker", ["image", "rm", "--force", image], { timeout: 10_000, allowFailure: true });
+  });
   run("docker", ["build", "--pull=false", "--tag", image, "--file", join(context, "Dockerfile"), context], { timeout: 300_000 });
   return image;
 }
 
-async function createAgentNetwork() {
+async function createAgentNetwork(cleanup: QualificationCleanup) {
   const name = `ribbonfish-qualification-${randomUUID().slice(0, 12)}`;
+  cleanup.defer(`remove network ${name}`, () => {
+    run("docker", ["network", "rm", name], { timeout: 10_000, allowFailure: true });
+  });
   run("docker", ["network", "create", "--internal", "--driver", "bridge", name]);
   const gateway = run("docker", ["network", "inspect", name, "--format", "{{(index .IPAM.Config 0).Gateway}}"]).stdout.trim();
   if (!isIPv4(gateway)) throw new Error("qualification_network_gateway_ipv4_missing");
@@ -510,19 +528,9 @@ function stopAgent(container: string, secret: string) {
   return logs;
 }
 
-function registerAgentCleanup(
-  t: { after(callback: () => void | Promise<void>): void },
-  getContainer: () => string | null,
-  readSecret: () => Promise<string>,
-  cleanup: () => Promise<void>,
-) {
-  t.after(async () => {
-    const active = getContainer();
-    try {
-      if (active) stopAgent(active, await readSecret());
-    } finally {
-      await cleanup();
-    }
+function deferContainerCleanup(cleanup: QualificationCleanup, name: string) {
+  cleanup.defer(`remove Archerfish container ${name}`, () => {
+    run("docker", ["rm", "--force", name], { timeout: 10_000, allowFailure: true });
   });
 }
 
@@ -553,18 +561,23 @@ function startWorkerProxy(harness: LocalWorkerHarness, originPort: number, conne
 }
 
 test("real Archerfish main/client/Chromium runs against an independently verified fault-injecting control-plane emulator", async (t) => {
+  const cleanup = createQualificationCleanup(t);
   const root = await mkdtemp(join(tmpdir(), "ribbonfish-archerfish-emulator-"));
-  const network = await createAgentNetwork();
+  cleanup.defer("remove emulator fixture directory", () => rm(root, { recursive: true, force: true }));
+  const network = await createAgentNetwork(cleanup);
   const hostGateway = network.gateway;
   const certificate = await makeQualificationCertificate(root);
   const baseImage = baseTestImage();
   const ca = await readFile(certificate.caCert);
-  const image = await buildTrustedTestImage(root, baseImage, ca);
+  const image = await buildTrustedTestImage(root, baseImage, ca, cleanup);
   const emulator = new IndependentControlPlaneEmulator(await readFile(certificate.leafKey), await readFile(certificate.leafCert));
+  cleanup.defer("close control-plane emulator", () => closeQualificationServer(emulator.server));
   const origin = createFixtureOrigin(certificate);
+  cleanup.defer("close synthetic HTTPS origin", () => closeQualificationServer(origin.server));
   const emulatorPort = await listen(emulator.server, "127.0.0.1");
   const originPort = await listen(origin.server, "127.0.0.1");
   const proxy = createFixtureProxy({ [CONTROL_HOST]: emulatorPort, [CAPTURE_HOST]: originPort }, "127.0.0.1");
+  cleanup.defer("close restricted egress proxy", () => closeQualificationServer(proxy.server));
   const proxyPort = await listen(proxy.server, hostGateway);
   const nodeID = `qualification-${randomUUID().slice(0, 8)}`;
   const keyPath = join(root, "ephemeral-node-key.pem");
@@ -572,14 +585,8 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   await writeFile(keyPath, identity.privateKey.export({ format: "pem", type: "pkcs8" }),
     { mode: 0o600, flag: "wx" });
   const containerName = agentContainerName("agent");
-  let container: string | null = null;
-  registerAgentCleanup(t, () => container, async () => (await readFile(keyPath)).toString("utf8"), async () => {
-    await closeFixtureServers(proxy.server, origin.server, emulator.server);
-    run("docker", ["network", "rm", network.name], { allowFailure: true });
-    run("docker", ["image", "rm", "--force", image], { allowFailure: true });
-    await rm(root, { recursive: true, force: true });
-  });
-  container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
+  deferContainerCleanup(cleanup, containerName);
+  const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
 
   await waitFor(() => emulator.pendingEnrollments > 0, "Archerfish did not create a pending enrollment");
   const emulatorProbe = new CaptureNodeSimulator(`https://127.0.0.1:${emulatorPort}`, identity, { ca });
@@ -602,43 +609,41 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   assert.equal(proxy.connects.includes("unknown"), false, "the injected strict proxy never dialed an unknown public destination");
   assert.ok(proxy.connects.every((host) => host === CONTROL_HOST || host === CAPTURE_HOST));
   const logs = stopAgent(container, (await readFile(keyPath)).toString("utf8"));
-  container = null;
   assert.match(logs, /"status":503/, "the emulator's transient 5xx response reached the actual client");
   assert.match(logs, /"status":429/, "the emulator's rate limit reached the actual client");
   assert.match(logs, /"event":"capture_node_job_failed"/, "selector timeout and denied egress were reported by the real entry point");
   const heartbeatCount = emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length;
-  container = startAgent(image, network.name, { name: agentContainerName("agent-restart"),
+  const restartName = agentContainerName("agent-restart");
+  deferContainerCleanup(cleanup, restartName);
+  const restartContainer = startAgent(image, network.name, { name: restartName,
     keyPath, nodeID, proxyPort, hostGateway });
   await waitFor(() => emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length > heartbeatCount,
     "restarted agent did not resume its approved heartbeat");
-  const restartLogs = stopAgent(container, (await readFile(keyPath)).toString("utf8"));
-  container = null;
+  const restartLogs = stopAgent(restartContainer, (await readFile(keyPath)).toString("utf8"));
   assert.equal(restartLogs.includes("capture_node_enrollment_rejected"), false);
 });
 
 test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, replay, and clean up locally", async (t) => {
-  const network = await createAgentNetwork();
+  const cleanup = createQualificationCleanup(t);
+  const network = await createAgentNetwork(cleanup);
   const hostGateway = network.gateway;
   const harness = await LocalWorkerHarness.start({ captureAllowedHosts: CAPTURE_HOST });
+  cleanup.defer("stop disposable Worker and clean its D1/R2 state", () => harness.close());
   assert.equal(harness.listenHost, "127.0.0.1", "the real disposable Worker is not exposed on host interfaces");
   await writeLocalAsset(harness, "admin/capture-pending.png", PNG_PLACEHOLDER_319_BY_240);
   const baseImage = baseTestImage();
-  const image = await buildTrustedTestImage(harness.root, baseImage, harness.ca);
+  const image = await buildTrustedTestImage(harness.root, baseImage, harness.ca, cleanup);
   const origin = createFixtureOrigin(harness.certificate);
+  cleanup.defer("close synthetic HTTPS origin", () => closeQualificationServer(origin.server));
   const originPort = await listen(origin.server, "127.0.0.1");
   const proxy = startWorkerProxy(harness, originPort, "127.0.0.1");
+  cleanup.defer("close restricted egress proxy", () => closeQualificationServer(proxy.server));
   const proxyPort = await listen(proxy.server, hostGateway);
   const keyPath = join(harness.root, "ephemeral-e2e-node-key.pem");
   const nodeID = await writeEphemeralKey(keyPath);
   const containerName = agentContainerName("e2e-agent");
-  let container: string | null = null;
-  registerAgentCleanup(t, () => container, async () => (await readFile(keyPath)).toString("utf8"), async () => {
-    await closeFixtureServers(proxy.server, origin.server);
-    run("docker", ["network", "rm", network.name], { allowFailure: true });
-    run("docker", ["image", "rm", "--force", image], { allowFailure: true });
-    await harness.close();
-  });
-  container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
+  deferContainerCleanup(cleanup, containerName);
+  const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
 
   await waitFor(async () => {
     const response = await harness.request("/admin/api/capture-nodes/enrollment-requests");
@@ -726,11 +731,6 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
 
   const secret = (await readFile(keyPath)).toString("utf8");
   const logs = stopAgent(container, secret);
-  container = null;
   assert.equal(logs.includes(secret), false);
-  await closeQualificationServer(proxy.server);
-  await closeQualificationServer(origin.server);
-  run("docker", ["network", "rm", network.name]);
   assert.ok(harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID).length > 0);
-  await harness.close();
 });

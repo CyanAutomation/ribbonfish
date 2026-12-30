@@ -63,6 +63,38 @@ function wrapperEnvironment(tempRoot: string): NodeJS.ProcessEnv {
   return localEnvironment(join(tempRoot, "xdg"));
 }
 
+function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals) {
+  if (process.platform === "win32" || !worker.pid) {
+    if (worker.exitCode === null) worker.kill(signal);
+    return;
+  }
+  try {
+    process.kill(-worker.pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+function signalWorker(worker: ChildProcess, signal: NodeJS.Signals) {
+  if (worker.exitCode !== null || worker.signalCode !== null) return;
+  worker.kill(signal);
+}
+
+function waitForWorkerExit(worker: ChildProcess, timeoutMs: number) {
+  if (worker.exitCode !== null || worker.signalCode !== null) return Promise.resolve(true);
+  return new Promise<boolean>((resolveExit) => {
+    const onClose = () => {
+      clearTimeout(timer);
+      resolveExit(true);
+    };
+    const timer = setTimeout(() => {
+      worker.removeListener("close", onClose);
+      resolveExit(false);
+    }, timeoutMs);
+    worker.once("close", onClose);
+  });
+}
+
 async function freePort(host: string) {
   const server = (await import("node:net")).createServer();
   server.listen(0, host);
@@ -225,7 +257,7 @@ export class LocalWorkerHarness {
       "--port", String(new URL(this.baseURL).port), "--ip", this.listenHost, "--local-protocol", "https",
       "--https-key-path", this.certificate.leafKey, "--https-cert-path", this.certificate.leafCert, "--log-level", "warn"];
     this.worker = spawn(process.execPath, [WRANGLER_ENTRY, ...args], { cwd: DEVICE_SYNC_ROOT, env: this.environment,
-      stdio: ["ignore", "pipe", "pipe"] });
+      stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
     for (const stream of [this.worker.stdout, this.worker.stderr]) {
       stream?.on("data", (data: Buffer) => {
         this.logs.push(data.toString("utf8"));
@@ -322,12 +354,21 @@ export class LocalWorkerHarness {
   async close() {
     if (this.closed) return;
     this.closed = true;
-    if (this.worker && this.worker.exitCode === null) {
-      this.worker.kill("SIGTERM");
-      await Promise.race([once(this.worker, "exit"), new Promise((resolveWait) => setTimeout(resolveWait, 5_000))]);
-      if (this.worker.exitCode === null) this.worker.kill("SIGKILL");
+    try {
+      if (this.worker && this.worker.exitCode === null && this.worker.signalCode === null) {
+        // Let Wrangler handle SIGTERM first so it can stop and reap workerd.
+        signalWorker(this.worker, "SIGTERM");
+        if (!await waitForWorkerExit(this.worker, 5_000)) {
+          // If Wrangler did not exit, terminate its isolated process group as a bounded fallback.
+          signalWorkerTree(this.worker, "SIGKILL");
+          if (!await waitForWorkerExit(this.worker, 2_000)) {
+            throw new Error("local qualification Wrangler/workerd process tree did not stop");
+          }
+        }
+      }
+    } finally {
+      await rm(this.root, { recursive: true, force: true });
     }
-    await rm(this.root, { recursive: true, force: true });
   }
 }
 

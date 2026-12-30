@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createHTTPServer } from "node:http";
 import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { createRestrictedConnectProxy } from "../../capture-node/src/egress-proxy.ts";
 import {
   canBindEmulatorIdentity,
   closeQualificationServer,
   independentPNGDimensions,
+  trackQualificationServer,
 } from "./capture-node-emulator-fixtures.ts";
 
 const PNG_320_BY_240 = Uint8Array.from(Buffer.from(
@@ -45,7 +51,8 @@ test("independent emulator validation pins enrollment keys and verifies PNG chun
 });
 
 test("qualification cleanup closes an HTTP fixture with an active tunnel", async () => {
-  const server = createServer(() => undefined);
+  const server = createHTTPServer(() => undefined);
+  trackQualificationServer(server);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -58,4 +65,82 @@ test("qualification cleanup closes an HTTP fixture with an active tunnel", async
   await closeQualificationServer(server);
   client.destroy();
   assert.equal(server.listening, false);
+});
+
+test("an intentional qualification failure closes an active CONNECT tunnel promptly and keeps a nonzero exit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ribbonfish-cleanup-regression-"));
+  const fixturePath = join(root, "deliberate-failure.mjs");
+  const markerPath = join(root, "cleanup.marker");
+  const proxyURL = new URL("../../capture-node/src/egress-proxy.ts", import.meta.url).href;
+  const cleanupURL = new URL("./capture-node-emulator-fixtures.ts", import.meta.url).href;
+  const source = String.raw`
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { connect, createServer } from "node:net";
+import { writeFile } from "node:fs/promises";
+import test from "node:test";
+import { createRestrictedConnectProxy } from ${JSON.stringify(proxyURL)};
+import { closeQualificationServer, createQualificationCleanup, trackQualificationServer } from ${JSON.stringify(cleanupURL)};
+const markerPath = ${JSON.stringify(markerPath)};
+test("intentional failure after opening an HTTP CONNECT tunnel", async (t) => {
+  const cleanup = createQualificationCleanup(t);
+  cleanup.defer("record completed cleanup", () => writeFile(markerPath, "cleaned"));
+  const upstream = createServer(() => undefined);
+  trackQualificationServer(upstream);
+  cleanup.defer("close TCP tunnel destination", () => closeQualificationServer(upstream));
+  let proxy = null;
+  let client = null;
+  cleanup.defer("destroy CONNECT client", () => client?.destroy());
+  cleanup.defer("close CONNECT proxy", () => proxy ? closeQualificationServer(proxy) : undefined);
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const upstreamAddress = upstream.address();
+  assert.ok(upstreamAddress && typeof upstreamAddress !== "string");
+  proxy = createRestrictedConnectProxy({
+    allowedHosts: ["control.synthetic.example"],
+    resolve: async () => [{ address: "8.8.8.8", family: 4 }],
+    connect: () => connect({ host: "127.0.0.1", port: upstreamAddress.port }),
+  });
+  trackQualificationServer(proxy);
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const proxyAddress = proxy.address();
+  assert.ok(proxyAddress && typeof proxyAddress !== "string");
+  client = connect(proxyAddress.port, "127.0.0.1");
+  await once(client, "connect");
+  const handshake = new Promise((resolveHandshake, rejectHandshake) => {
+    let received = "";
+    client.on("data", (chunk) => {
+      received += chunk.toString("latin1");
+      if (received.includes("\r\n\r\n")) resolveHandshake(received);
+    });
+    client.on("error", rejectHandshake);
+  });
+  client.write("CONNECT control.synthetic.example:443 HTTP/1.1\r\nHost: control.synthetic.example:443\r\n\r\n");
+  assert.match(await handshake, /^HTTP\/1\.1 200 Connection Established/);
+  assert.fail("intentional cleanup sentinel: test failure must remain nonzero");
+});
+`;
+
+  try {
+    await writeFile(fixturePath, source);
+    const startedAt = Date.now();
+    const child = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "--test-timeout=3000", fixturePath], {
+      encoding: "utf8",
+      timeout: 8_000,
+      maxBuffer: 1024 * 1024,
+      env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin" },
+    });
+    const output = `${child.stdout ?? ""}\n${child.stderr ?? ""}`;
+    assert.equal(child.error, undefined, `deliberate child failure did not clean up promptly: ${output}`);
+    assert.notEqual(child.status, 0, "the deliberate failing assertion must preserve a nonzero child exit");
+    assert.match(output, /not ok 1 - intentional failure after opening an HTTP CONNECT tunnel/);
+    assert.match(output, /intentional cleanup sentinel/);
+    assert.doesNotMatch(output, /qualification_cleanup_failed|qualification_cleanup_timeout|qualification_server_close_timeout/);
+    const marker = await readFile(markerPath, "utf8").catch((error: NodeJS.ErrnoException) => `<missing:${error.code}>`);
+    assert.equal(marker, "cleaned", `the failing test's teardown completed; child output: ${output}`);
+    assert.ok(Date.now() - startedAt < 5_000, "cleanup should finish within the bounded failure window");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
