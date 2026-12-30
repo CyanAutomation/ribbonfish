@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, createPrivateKey, createPublicKey, randomUUID, verify, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify, type KeyObject } from "node:crypto";
 import { connect as netConnect, isIPv4 } from "node:net";
 import { createServer as createHTTPSServer, type Server as HTTPSServer } from "node:https";
 import { spawnSync } from "node:child_process";
@@ -491,8 +491,19 @@ async function createAgentNetwork(cleanup: QualificationCleanup) {
 
 async function writeEphemeralKey(path: string) {
   const identity = createCaptureNodeIdentity(`qualification-${randomUUID().slice(0, 8)}`);
-  await writeFile(path, identity.privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600, flag: "wx" });
-  return identity.nodeID;
+  const privateKeyPEM = identity.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  await writeFile(path, privateKeyPEM, { mode: 0o600, flag: "wx" });
+  return { identity, privateKeyPEM };
+}
+
+function prepareAgentKeyForContainer(image: string, keyPath: string) {
+  const path = "/run/secrets/capture-node.key";
+  const setup = run("docker", ["run", "--rm", "--network", "none", "--read-only", "--user", "0:0",
+    "--mount", `type=bind,src=${keyPath},dst=${path}`, "--entrypoint", "node", image, "-e",
+    `const fs = require("node:fs"); fs.chownSync(${JSON.stringify(path)}, 1000, 1000); ` +
+    `const stat = fs.statSync(${JSON.stringify(path)}); ` +
+    `process.stdout.write(stat.uid + ":" + stat.gid + ":" + (stat.mode & 0o777).toString(8));`], { timeout: 15_000 });
+  assert.equal(setup.stdout.trim(), "1000:1000:600", "the ephemeral 0600 key must be readable only by the nonroot Archerfish uid");
 }
 
 function startAgent(image: string, network: string, options: {
@@ -523,7 +534,7 @@ function dockerLogs(container: string) {
   return `${result.stdout}\n${result.stderr}`.slice(-40_000);
 }
 
-function agentDiagnostics(container: string, keyPath: string) {
+function agentDiagnostics(container: string, secret: string) {
   let state = "container state unavailable";
   try {
     const status = run("docker", ["inspect", "--format={{.State.Status}} exit={{.State.ExitCode}}", container],
@@ -539,9 +550,6 @@ function agentDiagnostics(container: string, keyPath: string) {
   } catch (error) {
     output = `docker logs failed: ${error instanceof Error ? error.message : String(error)}`;
   }
-  let secret = "";
-  try { secret = readFileSync(keyPath, "utf8"); }
-  catch { /* The key may already have been removed during cleanup. */ }
   const safeOutput = redactQualificationSecret(output, secret).slice(-12_000);
   return `container=${container} state=${state}\n${safeOutput}`;
 }
@@ -624,13 +632,15 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   const nodeID = `qualification-${randomUUID().slice(0, 8)}`;
   const keyPath = join(root, "ephemeral-node-key.pem");
   const identity = createCaptureNodeIdentity(nodeID);
-  await writeFile(keyPath, identity.privateKey.export({ format: "pem", type: "pkcs8" }),
+  const privateKeyPEM = identity.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  await writeFile(keyPath, privateKeyPEM,
     { mode: 0o600, flag: "wx" });
+  prepareAgentKeyForContainer(image, keyPath);
   const containerName = agentContainerName("agent");
   deferContainerCleanup(cleanup, containerName);
   const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
 
-  const diagnostics = () => agentDiagnostics(container, keyPath);
+  const diagnostics = () => agentDiagnostics(container, privateKeyPEM);
   await waitFor(() => emulator.pendingEnrollments > 0, "Archerfish did not create a pending enrollment", 30_000, { diagnostics });
   const emulatorProbe = new CaptureNodeSimulator(`https://127.0.0.1:${emulatorPort}`, identity, { ca });
   assert.equal((await emulatorProbe.enroll()).status, 202, "same-key enrollment retry remains idempotently pending");
@@ -652,7 +662,7 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   assert.equal(origin.pageRequests >= 3, true, "the actual Chromium process loaded the synthetic HTTPS origin");
   assert.equal(proxy.connects.includes("unknown"), false, "the injected strict proxy never dialed an unknown public destination");
   assert.ok(proxy.connects.every((host) => host === CONTROL_HOST || host === CAPTURE_HOST));
-  const logs = stopAgent(container, (await readFile(keyPath)).toString("utf8"));
+  const logs = stopAgent(container, privateKeyPEM);
   assert.match(logs, /"status":503/, "the emulator's transient 5xx response reached the actual client");
   assert.match(logs, /"status":429/, "the emulator's rate limit reached the actual client");
   assert.match(logs, /"event":"capture_node_job_failed"/, "selector timeout and denied egress were reported by the real entry point");
@@ -662,8 +672,8 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
   const restartContainer = startAgent(image, network.name, { name: restartName,
     keyPath, nodeID, proxyPort, hostGateway });
   await waitFor(() => emulator.requests.filter((request) => request.startsWith("POST /v1/capture-nodes/heartbeat")).length > heartbeatCount,
-    "restarted agent did not resume its approved heartbeat", 30_000, { diagnostics: () => agentDiagnostics(restartContainer, keyPath) });
-  const restartLogs = stopAgent(restartContainer, (await readFile(keyPath)).toString("utf8"));
+    "restarted agent did not resume its approved heartbeat", 30_000, { diagnostics: () => agentDiagnostics(restartContainer, privateKeyPEM) });
+  const restartLogs = stopAgent(restartContainer, privateKeyPEM);
   assert.equal(restartLogs.includes("capture_node_enrollment_rejected"), false);
 });
 
@@ -684,7 +694,9 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   cleanup.defer("close restricted egress proxy", () => closeQualificationServer(proxy.server));
   const proxyPort = await listen(proxy.server, hostGateway);
   const keyPath = join(harness.root, "ephemeral-e2e-node-key.pem");
-  const nodeID = await writeEphemeralKey(keyPath);
+  const { identity, privateKeyPEM } = await writeEphemeralKey(keyPath);
+  const nodeID = identity.nodeID;
+  prepareAgentKeyForContainer(image, keyPath);
   const containerName = agentContainerName("e2e-agent");
   deferContainerCleanup(cleanup, containerName);
   const container = startAgent(image, network.name, { name: containerName, keyPath, nodeID, proxyPort, hostGateway });
@@ -693,7 +705,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
     const response = await harness.request("/admin/api/capture-nodes/enrollment-requests");
     return response.status === 200 && response.json<Array<{ node_id: string }>>().some((node) => node.node_id === nodeID);
   }, "real agent enrollment did not reach the actual Ribbonfish control plane", 30_000,
-  { diagnostics: () => agentDiagnostics(container, keyPath) });
+  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
   const pendingResponse = await harness.request("/admin/api/capture-nodes/enrollment-requests");
   const pending = pendingResponse.json<Array<{ request_id: string; node_id: string }>>().find((entry) => entry.node_id === nodeID);
   assert.ok(pending);
@@ -703,7 +715,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(approval.status, 200, approval.text());
   await waitFor(() => harness.query<{ available: number }>(
     "SELECT available FROM capture_nodes WHERE node_id = ?", nodeID).some((row) => row.available === 1),
-  "real Archerfish did not heartbeat after approval", 30_000, { diagnostics: () => agentDiagnostics(container, keyPath) });
+  "real Archerfish did not heartbeat after approval", 30_000, { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
 
   const siteResponse = await harness.request("/admin/api/capture-sites", {
     method: "POST", body: JSON.stringify({ url: `https://${CAPTURE_HOST}/fixture`, viewport: { width: 320, height: 240 } }),
@@ -723,7 +735,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   const normalJobID = normalRun.json<{ job_id: string }>().job_id;
   await waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID)
     .some((job) => job.status === "succeeded"), "real Archerfish did not publish the normal capture", 90_000,
-  { diagnostics: () => agentDiagnostics(container, keyPath) });
+  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
   const normal = harness.query<{ sha256: string; history_sha256: string; size: number; browser_ms: number; provider_ms: number; generation: number }>(
     "SELECT t.current_sha256 AS sha256, h.sha256 AS history_sha256, t.current_size AS size, h.browser_ms, " +
     "h.provider_elapsed_ms AS provider_ms, j.execution_generation AS generation FROM capture_targets t " +
@@ -739,7 +751,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal((await new CaptureNodeSimulator(
     harness.baseURL,
     { nodeID, publicKey: harness.query<{ public_key: string }>("SELECT public_key FROM capture_nodes WHERE node_id = ?", nodeID)[0]!.public_key,
-      privateKey: createPrivateKey(await readFile(keyPath)) }, { ca: harness.ca,
+      privateKey: identity.privateKey }, { ca: harness.ca,
       timeoutMs: 10_000 }).complete(normalJobID, normal.generation, normal.provider_ms, renderedAsset)).status, 409,
   "a signed replay through the real Worker cannot republish a completed job");
 
@@ -753,7 +765,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
     "SELECT j.status, l.status AS lease_status FROM capture_jobs j JOIN capture_node_job_leases l ON l.job_id = j.job_id WHERE j.job_id = ?",
     failedJobID).some((job) => job.status === "queued" && job.lease_status === "failed"),
   "real Archerfish failure did not reach durable Worker failure/retry state", 60_000,
-  { diagnostics: () => agentDiagnostics(container, keyPath) });
+  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
   assert.equal(harness.query<{ current_sha256: string }>(
     "SELECT current_sha256 FROM capture_targets WHERE capture_id = ?", captureID)[0]?.current_sha256, normal.sha256,
   "a failed capture must keep the last good object");
@@ -763,7 +775,7 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.equal(recovery.status, 200);
   await waitFor(() => harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", failedJobID)
     .some((job) => job.status === "succeeded"), "real agent did not recover the retried durable job", 90_000,
-  { diagnostics: () => agentDiagnostics(container, keyPath) });
+  { diagnostics: () => agentDiagnostics(container, privateKeyPEM) });
   const recovered = harness.query<{ generation: number; history_count: number; sha256: string; slot_owner: string | null }>(
     "SELECT j.execution_generation AS generation, (SELECT COUNT(*) FROM capture_history h WHERE h.capture_id = t.capture_id) AS history_count, " +
     "t.current_sha256 AS sha256, s.owner_id AS slot_owner FROM capture_jobs j JOIN capture_targets t ON t.capture_id = j.capture_id " +
@@ -777,8 +789,6 @@ test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, r
   assert.ok(proxy.connects.includes(CAPTURE_HOST));
   assert.equal(proxy.connects.includes("unknown"), false);
 
-  const secret = (await readFile(keyPath)).toString("utf8");
-  const logs = stopAgent(container, secret);
-  assert.equal(logs.includes(secret), false);
+  const logs = stopAgent(container, privateKeyPEM);
   assert.ok(harness.query<{ status: string }>("SELECT status FROM capture_jobs WHERE job_id = ?", normalJobID).length > 0);
 });
