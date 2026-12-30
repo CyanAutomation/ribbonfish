@@ -218,6 +218,8 @@ class IndependentControlPlaneEmulator {
   private resetRetryBackoffOnNextEmptyClaim = false;
   private readonly enrollmentIDs = new Set<string>();
   private readonly enrollmentBindingMismatches: string[] = [];
+  private activeRequests = 0;
+  private emptyClaims = 0;
 
   constructor(key: Buffer, cert: Buffer) {
     this.server = createHTTPSServer({ key, cert }, (request, response) => {
@@ -234,8 +236,19 @@ class IndependentControlPlaneEmulator {
   get replayCount() { return this.uploadedDigests.length; }
   get transientFaultsDrained() { return this.heartbeatFaults.length === 0 && this.claimFaults.length === 0; }
   get bindingMismatches() { return this.enrollmentBindingMismatches; }
+  get inFlightRequests() { return this.activeRequests; }
+  get emptyClaimCount() { return this.emptyClaims; }
 
   private async handle(request: import("node:http").IncomingMessage, response: import("node:http").ServerResponse) {
+    this.activeRequests += 1;
+    let released = false;
+    const releaseRequest = () => {
+      if (released) return;
+      released = true;
+      this.activeRequests -= 1;
+    };
+    response.once("finish", releaseRequest);
+    response.once("close", releaseRequest);
     const body = await readRequestBody(request);
     const path = request.url ?? "";
     this.requests.push(`${request.method ?? ""} ${path}`);
@@ -350,7 +363,9 @@ class IndependentControlPlaneEmulator {
       response.socket?.destroy();
       return;
     }
-    return responseJSON(response, 200, { protocol_version: "v1", server_time: Date.now(), job: this.nextJob() });
+    const job = this.nextJob();
+    if (!job) this.emptyClaims += 1;
+    return responseJSON(response, 200, { protocol_version: "v1", server_time: Date.now(), job });
   }
 
   private handleCompletion(
@@ -737,6 +752,10 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
     { diagnostics: () => `${diagnostics()}\nemulator_requests=${JSON.stringify(emulator.requests)}\n` +
       `emulator_faults_drained=${emulator.transientFaultsDrained}\n` +
       `emulator_binding_mismatches=${emulator.bindingMismatches.join(",")}` });
+  await waitFor(() => emulator.emptyClaimCount >= 2 && emulator.inFlightRequests === 0,
+    "Archerfish did not return to an acknowledged idle poll boundary before shutdown", 10_000,
+    { diagnostics: () => `${diagnostics()}\nemulator_empty_claims=${emulator.emptyClaimCount}\n` +
+      `emulator_in_flight_requests=${emulator.inFlightRequests}` });
 
   assert.equal(emulator.violations.length, 0, `independent signature verifier rejected no valid agent requests: ${emulator.violations.join(",")}`);
   assert.equal(emulator.expiredRejected, true, "an expired first lease was rejected by the emulator");
@@ -762,6 +781,7 @@ test("real Archerfish main/client/Chromium runs against an independently verifie
     "restarted agent did not resume its approved heartbeat", 30_000, { diagnostics: () => agentDiagnostics(restartContainer, privateKeyPEM) });
   const restartLogs = stopAgent(restartContainer, privateKeyPEM);
   assert.equal(restartLogs.includes("capture_node_enrollment_rejected"), false);
+  assert.equal(emulator.replayCount, 2, "agent restart must not duplicate the completed replay publication");
 });
 
 test("real Ribbonfish Worker and sandboxed Archerfish complete, fail, recover, replay, and clean up locally", async (t) => {
