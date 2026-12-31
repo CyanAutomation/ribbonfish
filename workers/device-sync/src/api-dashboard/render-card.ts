@@ -14,6 +14,11 @@ import {
   svgSourceNoticeHeight,
   svgStatusLabel,
   svgHistoryAxis,
+  svgTextBaselineForGap,
+  svgTextInkBounds,
+  sourceAddressFontSize,
+  providerLabelFontSize,
+  wallboardTypographySpacing,
   svgText,
   truncateText,
   svgHealthOverflow,
@@ -61,10 +66,20 @@ type CardLayout = CardProps & {
   statusTextX: number;
   statusDotX: number;
   titleMaxChars: number;
-  fullHeaderMetrics?: FullCardHeaderMetrics;
+  headerMetrics: CardHeaderMetrics;
 };
 
-type FullCardHeaderMetrics = {
+type CardHeaderMetrics = {
+  titleY: number;
+  titleFontSize: number;
+  addressY?: number;
+  addressFontSize?: number;
+  providerY?: number;
+  providerFontSize?: number;
+  statusDotX?: number;
+  statusTextX?: number;
+  statusTextAnchor?: "start" | "end";
+  titleMaxWidth?: number;
   provider: string;
   freshnessX: number;
   stacked: boolean;
@@ -93,7 +108,7 @@ type CardRowsFitInput = Pick<CardProps, "source" | "width" | "height" | "scale">
   serviceRows: ServiceDisplayRow[];
   eventAreaHeight: number;
   hasDetails: boolean;
-  fullHeaderMetrics?: FullCardHeaderMetrics;
+  headerMetrics: CardHeaderMetrics;
 };
 
 function formatClock(value: string | null | undefined): string | undefined {
@@ -589,7 +604,21 @@ function rowsAtCardSpace(input: CardRowsFitInput, availableContentHeight: number
   const { source, width, scale, pad, services, serviceRows } = input;
   const minimumRowHeight = minimumServiceRowHeight(source, input.compact, scale);
   const lineHeight = Math.min(scale * (input.compact ? 48 : 78), Math.max(minimumRowHeight, rowSpace / Math.max(1, serviceRows.length)));
-  const rows = visibleRows(serviceRows, Math.floor(rowSpace / lineHeight));
+  const rowCapacity = Math.floor(rowSpace / lineHeight);
+  const exceptionRow = source.freshness === "fresh"
+    ? serviceRows.find((row) => row.kind === "service" && row.component.status !== "operational")
+    : undefined;
+  let rows = visibleRows(serviceRows, rowCapacity);
+  const exceptionIsVisible = rows.some((row) => row.kind === "service" && row.component.status !== "operational");
+  const exceptionGlyphSize = Math.max(18, scale * 28);
+  const exceptionGlyphBottom = -scale * 7 + exceptionGlyphSize / 2;
+  const compactExceptionRoom = input.compact
+    && availableContentHeight + scale * 12 - exceptionGlyphBottom >= Math.max(6, scale * 8);
+  const canKeepException = Boolean(exceptionRow) && (availableContentHeight >= minimumRowHeight || compactExceptionRoom);
+  if (rowCapacity === 0 && canKeepException && !exceptionIsVisible) {
+    const remaining = rows.filter((row) => row.kind !== "group");
+    rows = [exceptionRow!, ...remaining].slice(0, Math.max(1, rowCapacity));
+  }
   const hidden = hiddenComponents(services, rows);
   // A compact Statuspage card's source tally already counts every confirmed service state,
   // so row details can collapse without a second footer displacing the remaining exception rows.
@@ -603,7 +632,7 @@ function rowsAtCardSpace(input: CardRowsFitInput, availableContentHeight: number
 
 function fitCardRows(input: CardRowsFitInput): CardRowsFit {
   const { height, scale, eventAreaHeight, hasDetails } = input;
-  const contentOffset = input.fullHeaderMetrics?.contentOffset ?? cardContentOffset(input.source, input.width, scale, input.compact);
+  const contentOffset = input.headerMetrics.contentOffset;
   const availableContentHeight = height - scale * contentOffset - eventAreaHeight - scale * (hasDetails ? 20 : 8);
   let rowSpace = Math.max(0, availableContentHeight);
   let fit = rowsAtCardSpace(input, availableContentHeight, rowSpace);
@@ -632,8 +661,10 @@ function buildCardLayout(props: CardProps): CardLayout {
   const eventAreaHeight = visibleEvents.length && !compact ? s(18 + visibleEvents.length * 54) : 0;
   const hasDetails = serviceRows.some((row) => row.kind === "service" || row.kind === "empty" || row.kind === "summary");
   const sourceStatusLabel = cardSourceStatusLabel(source, compact);
-  const fullHeaderMetrics = compact ? undefined : fullCardHeaderMetrics({ source, x, y, width, scale, pad, sourceStatusLabel });
-  const fit = fitCardRows({ source, width, height, scale, pad, compact, services, serviceRows, eventAreaHeight, hasDetails, fullHeaderMetrics });
+  const headerMetrics = compact
+    ? compactCardHeaderMetrics({ source, x, y, width, scale, pad, sourceStatusLabel })
+    : fullCardHeaderMetrics({ source, x, y, width, scale, pad, sourceStatusLabel });
+  const fit = fitCardRows({ source, width, height, scale, pad, compact, services, serviceRows, eventAreaHeight, hasDetails, headerMetrics });
   const contentY = y + s(fit.contentOffset) + s(8);
   const statusDotRadius = sourceStatusGlyphRadius(source, scale);
   const statusGap = Math.max(6, s(6));
@@ -646,22 +677,23 @@ function buildCardLayout(props: CardProps): CardLayout {
   return { ...props, health, compact, pad, left, services, hasParentGroups, serviceRows, events, visibleEvents,
     eventAreaHeight, hasDetails, contentY, lineHeight: fit.lineHeight, visibleRows: fit.visibleRows,
     hiddenServices: fit.hiddenServices, hiddenGroups: fit.hiddenGroups, rowTextScale, overflowLines: fit.overflowLines, showIndividualHistory,
-    sourceStatusLabel, statusTextX, statusDotX, titleMaxChars, fullHeaderMetrics };
+    sourceStatusLabel, statusTextX, statusDotX, titleMaxChars, headerMetrics };
 }
 
 function sourceStatusGlyphRadius(source: DashboardSource, scale: number): number {
   return source.provider === "atlassian-statuspage" ? Math.max(7, scale * 9) : Math.max(4, scale * 7);
 }
 
-function fullCardHeaderBottom(input: { source: DashboardSource; y: number; scale: number; statusY: number; statusDotY: number; freshnessY: number }): number {
-  const { source, y, scale, statusY, statusDotY, freshnessY } = input;
-  const bottoms = [y + scale * (84 + 17 * 0.25)];
-  if (sourcePublicAddress(source)) bottoms.push(y + scale * 60 + Math.max(12, scale * 16) * 0.25);
+function fullCardHeaderBottom(input: { source: DashboardSource; scale: number; statusY: number; statusDotY: number; freshnessY: number;
+  providerY: number; addressY?: number; providerFontSize: number; addressFontSize?: number }): number {
+  const { source, scale, statusY, statusDotY, freshnessY, providerY, addressY, providerFontSize, addressFontSize } = input;
+  const bottoms = [svgTextInkBounds(providerY, providerFontSize).bottom];
+  if (addressY !== undefined && addressFontSize !== undefined) bottoms.push(svgTextInkBounds(addressY, addressFontSize).bottom);
   if (!(source.provider === "uptime-kuma" && source.freshness !== "fresh")) {
     const radius = sourceStatusGlyphRadius(source, scale);
     const fontSize = Math.max(13, scale * 16);
-    bottoms.push(Math.max(statusDotY + radius, statusY + fontSize * 0.25));
-    bottoms.push(Math.max(freshnessY + fontSize * 0.25, freshnessY + scale * 2.5));
+    bottoms.push(Math.max(statusDotY + radius, svgTextInkBounds(statusY, fontSize).bottom));
+    bottoms.push(svgTextInkBounds(freshnessY, fontSize).bottom);
   }
   return Math.max(...bottoms);
 }
@@ -683,16 +715,17 @@ function fullCardFirstRowRise(source: DashboardSource, scale: number): number {
   return Math.max(scale * 7 + glyphSize / 2, scale * 1.35 * 20 * 0.8);
 }
 
-function fullCardContentOffset(source: DashboardSource, width: number, y: number, scale: number, bottomAnchor: number, gap: number, firstRowRise: number): number {
+function cardContentOffsetFromHeader(source: DashboardSource, width: number, y: number, scale: number, compact: boolean,
+  bottomAnchor: number, gap: number, firstRowRise: number): number {
   const minimumContentOffset = (bottomAnchor + gap + firstRowRise - y) / scale - 8;
-  return Math.max(cardContentOffset(source, width, scale, false), minimumContentOffset);
+  return Math.max(cardContentOffset(source, width, scale, compact), minimumContentOffset);
 }
 
 function renderFullCardHeader(layout: CardLayout): string {
   const { source, y, scale, left, health, statusDotX } = layout;
-  const metrics = layout.fullHeaderMetrics!;
-  let svg = svgSourceAddress({ x: left, y: y + scale * 60, width: layout.width - layout.pad * 2, scale, source });
-  svg += svgProviderLabel(left, y + scale * 84, scale, metrics.provider);
+  const metrics = layout.headerMetrics;
+  let svg = svgSourceAddress({ x: left, y: metrics.addressY ?? metrics.titleY, width: layout.width - layout.pad * 2, scale, source });
+  svg += svgProviderLabel(left, metrics.providerY ?? y + scale * 84, scale, metrics.provider);
   if (source.provider === "uptime-kuma" && source.freshness !== "fresh") return svg;
   svg += svgFreshnessBadge(metrics.stacked ? left : metrics.freshnessX, metrics.freshnessY, scale, metrics.freshnessText, freshnessColor(source));
   const statusRadius = sourceStatusGlyphRadius(source, scale);
@@ -701,42 +734,89 @@ function renderFullCardHeader(layout: CardLayout): string {
   return svg;
 }
 
-function fullCardHeaderMetrics(input: Pick<CardProps, "source" | "x" | "y" | "width" | "scale"> & { pad: number; sourceStatusLabel: string }): FullCardHeaderMetrics {
+type HeaderMetricsInput = Pick<CardProps, "source" | "x" | "y" | "width" | "scale"> & { pad: number; sourceStatusLabel: string };
+
+function fullCardHeaderMetrics(input: HeaderMetricsInput): CardHeaderMetrics {
   const { source, x, y, width, scale, pad, sourceStatusLabel } = input;
   const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
+  const titleY = y + scale * 42;
+  const titleFontSize = scale * 32;
+  const addressFontSize = sourcePublicAddress(source) ? sourceAddressFontSize(scale) : undefined;
+  const addressY = addressFontSize === undefined ? undefined : svgTextBaselineForGap(titleY, titleFontSize, addressFontSize,
+    Math.max(7, scale * wallboardTypographySpacing.titleToAddress));
+  const providerFontSize = providerLabelFontSize(scale);
+  const providerFromY = addressY ?? titleY;
+  const providerFromSize = addressY === undefined ? titleFontSize : addressFontSize!;
+  const providerGap = addressY === undefined ? Math.max(7, scale * wallboardTypographySpacing.titleToAddress)
+    : Math.max(6, scale * wallboardTypographySpacing.addressToProvider);
+  const providerY = svgTextBaselineForGap(providerFromY, providerFromSize, providerFontSize, providerGap);
   const freshnessText = freshnessLabel(source);
   const freshnessTextWidth = freshnessText.length * Math.max(scale * 9, 7.5);
   const freshnessX = x + width - pad - freshnessTextWidth - scale * 12;
   const stacked = freshnessX - (x + pad) < scale * 230;
-  const freshnessY = y + scale * (stacked ? 104 : 84);
-  const statusY = y + scale * (stacked ? 128 : 108);
-  const statusDotY = y + scale * (stacked ? 122 : 102);
-  const headerBottom = fullCardHeaderBottom({ source, y, scale, statusY, statusDotY, freshnessY });
+  const detailFontSize = Math.max(13, scale * 16);
+  const detailGap = Math.max(5, scale * wallboardTypographySpacing.providerToDetails);
+  const freshnessY = stacked ? svgTextBaselineForGap(providerY, providerFontSize, detailFontSize, detailGap) : providerY;
+  const statusFromY = stacked ? freshnessY : providerY;
+  const statusFromSize = stacked ? detailFontSize : providerFontSize;
+  const statusY = svgTextBaselineForGap(statusFromY, statusFromSize, detailFontSize, detailGap);
+  const statusDotY = statusY - Math.max(6, scale * 6);
+  const headerBottom = fullCardHeaderBottom({ source, scale, statusY, statusDotY, freshnessY, providerY, addressY, providerFontSize, addressFontSize });
   const gap = Math.max(10, scale * 10);
   const notice = fullCardNoticeMetrics(source, sourceStatusLabel, y, scale, headerBottom, gap);
   const firstRowRise = fullCardFirstRowRise(source, scale);
-  const contentOffset = fullCardContentOffset(source, width, y, scale, notice.contentBottom, gap, firstRowRise);
+  const contentOffset = cardContentOffsetFromHeader(source, width, y, scale, false, notice.contentBottom, gap, firstRowRise);
   const { noticeY } = notice;
-  return { provider, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY, headerBottom, noticeY, contentOffset };
+  return { titleY, titleFontSize, addressY, addressFontSize, providerY, providerFontSize, provider, freshnessX, stacked,
+    freshnessText, freshnessY, statusY, statusDotY, headerBottom, noticeY, contentOffset };
+}
+
+function compactCardHeaderMetrics(input: HeaderMetricsInput): CardHeaderMetrics {
+  const { source, x, y, width, scale, pad, sourceStatusLabel } = input;
+  const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
+  const titleY = y + Math.max(scale * 25, 16);
+  const titleFontSize = Math.max(12, scale * 17);
+  const addressFontSize = sourcePublicAddress(source) ? sourceAddressFontSize(scale, true) : undefined;
+  const addressY = addressFontSize === undefined ? undefined : svgTextBaselineForGap(titleY, titleFontSize, addressFontSize,
+    Math.max(6, scale * wallboardTypographySpacing.titleToAddress));
+  const statusFontSize = Math.max(11, scale * 13);
+  const statusY = titleY;
+  const statusDotY = titleY - titleFontSize * 0.3;
+  const statusRadius = sourceStatusGlyphRadius(source, scale);
+  const textWidth = sourceStatusLabel.length * statusFontSize * 0.58;
+  const right = x + width - pad;
+  const statusGap = Math.max(6, scale * 8);
+  const statusTextX = right;
+  const statusDotX = right - textWidth - statusGap - statusRadius;
+  const titleMaxWidth = Math.max(8 * titleFontSize * 0.58, statusDotX - statusRadius - scale * 8 - (x + pad));
+  const bottomBounds = [svgTextInkBounds(titleY, titleFontSize).bottom, svgTextInkBounds(statusY, statusFontSize).bottom, statusDotY + statusRadius];
+  if (addressY !== undefined && addressFontSize !== undefined) bottomBounds.push(svgTextInkBounds(addressY, addressFontSize).bottom);
+  const headerBottom = Math.max(...bottomBounds);
+  const gap = Math.max(5, scale * wallboardTypographySpacing.compactHeaderToFirstRow);
+  const contentOffset = cardContentOffsetFromHeader(source, width, y, scale, true, headerBottom, gap, fullCardFirstRowRise(source, scale));
+  return { titleY, titleFontSize, addressY, addressFontSize, provider, freshnessX: x + pad, stacked: false, freshnessText: "",
+    freshnessY: statusY, statusY, statusDotY, statusDotX, statusTextX, statusTextAnchor: "end", titleMaxWidth, headerBottom, noticeY: y, contentOffset };
 }
 
 function renderCardHeader(layout: CardLayout): string {
-  const { source, x, y, width, scale, pad, left, health, compact, titleMaxChars, statusDotX, statusTextX } = layout;
+  const { source, x, y, width, scale, pad, left, health, compact, titleMaxChars, statusDotX } = layout;
   const s = (n: number) => n * scale;
-  const titleFontSize = compact ? Math.max(12, s(17)) : s(32);
+  const metrics = layout.headerMetrics;
+  const titleFontSize = metrics.titleFontSize;
   const innerWidth = width - pad * 2;
-  const compactTitleMaxChars = Math.max(8, Math.floor(innerWidth * 0.43 / (titleFontSize * 0.58)));
+  const compactTitleWidth = Math.min(metrics.titleMaxWidth ?? innerWidth, layout.visibleEvents[0] ? innerWidth * 0.43 : innerWidth);
+  const compactTitleMaxChars = Math.max(8, Math.floor(compactTitleWidth / (titleFontSize * 0.58)));
   const shownTitle = truncateText(shortRegionHeading(source.displayName), compact ? compactTitleMaxChars : titleMaxChars);
-  const titleY = y + (compact ? Math.max(s(25), 16) : s(42));
-  let svg = `<text x="${left}" y="${titleY}" fill="#f5f8fc" font-size="${titleFontSize}" font-weight="700">${svgText(shownTitle)}</text>`;
+  const titleY = metrics.titleY;
+  let svg = `<text data-card-heading="true" x="${left}" y="${titleY}" fill="#f5f8fc" font-size="${titleFontSize}" font-weight="700">${svgText(shownTitle)}</text>`;
   if (compact) {
-    const titleBaseline = titleY;
-    if (layout.visibleEvents[0]) svg += svgCompactIncidentBadge({ x: x + width - pad - s(176), y: titleBaseline, width: s(176), scale,
+    if (layout.visibleEvents[0]) svg += svgCompactIncidentBadge({ x: x + width - pad - s(176), y: titleY, width: s(176), scale,
       event: layout.visibleEvents[0] });
     const radius = sourceStatusGlyphRadius(source, scale);
-    svg += svgStatusLabel({ dotX: statusDotX, dotY: y + Math.max(s(37), 25), radius, gap: Math.max(6, s(6)),
-      y: y + Math.max(s(43), 29), color: colors[health], fontSize: Math.max(11, s(13)), label: layout.sourceStatusLabel, state: health });
-    svg += svgSourceAddress({ x: x + width - pad, y: titleY, width: innerWidth * 0.55, scale, source, compact: true, align: "end" });
+    svg += svgSourceAddress({ x: x + width - pad, y: metrics.addressY ?? titleY, width: innerWidth, scale, source, compact: true, align: "end" });
+    svg += svgStatusLabel({ dotX: metrics.statusDotX ?? statusDotX, dotY: metrics.statusDotY, radius, gap: Math.max(6, s(6)),
+      y: metrics.statusY, color: colors[health], fontSize: Math.max(11, s(13)), label: layout.sourceStatusLabel, state: health,
+      textX: metrics.statusTextX, textAnchor: metrics.statusTextAnchor });
     return svg;
   }
   return svg + renderFullCardHeader(layout);
@@ -906,13 +986,13 @@ function renderFreshnessContextNotice(layout: CardLayout): string | undefined {
 
 function renderUnavailableSourceNotice(layout: CardLayout): string {
   const details = unavailableNoticeDetails(layout.source, layout.sourceStatusLabel);
-  return svgSourceNotice({ x: layout.left, y: layout.fullHeaderMetrics?.noticeY ?? layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
+  return svgSourceNotice({ x: layout.left, y: layout.headerMetrics.noticeY ?? layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
     title: "Monitoring feed unavailable", detail: details, color: colors.stale, unavailable: true });
 }
 
 function renderStaleSourceNotice(layout: CardLayout): string {
   const details = staleNoticeDetails(layout.source, layout.sourceStatusLabel);
-  return svgSourceNotice({ x: layout.left, y: layout.fullHeaderMetrics?.noticeY ?? layout.y + layout.scale * 84, width: layout.width - layout.pad * 2, scale: layout.scale,
+  return svgSourceNotice({ x: layout.left, y: layout.headerMetrics.noticeY ?? layout.y + layout.scale * 84, width: layout.width - layout.pad * 2, scale: layout.scale,
     title: "Service data is stale; health unconfirmed", detail: details, color: colors.stale });
 }
 

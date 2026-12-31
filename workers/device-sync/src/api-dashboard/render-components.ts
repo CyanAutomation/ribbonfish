@@ -13,6 +13,22 @@ export const dashboardLayoutTokens = {
   subtle: "#95a1aa",
 } as const;
 
+export const wallboardTypographySpacing = {
+  titleToAddress: 14,
+  addressToProvider: 10,
+  providerToDetails: 10,
+  headerToFirstRow: 10,
+  compactHeaderToFirstRow: 8,
+} as const;
+
+export function svgTextInkBounds(baseline: number, fontSize: number): { top: number; bottom: number } {
+  return { top: baseline - fontSize * 0.8, bottom: baseline + fontSize * 0.25 };
+}
+
+export function svgTextBaselineForGap(previousBaseline: number, previousFontSize: number, nextFontSize: number, visibleGap: number): number {
+  return svgTextInkBounds(previousBaseline, previousFontSize).bottom + visibleGap + nextFontSize * 0.8;
+}
+
 export const dashboardLayoutMetrics = {
   safeInset: 48,
   summaryLabelBaseline: 64,
@@ -85,9 +101,12 @@ export function svgHealthGlyph(cx: number, cy: number, size: number, state: Glyp
   return `<g data-health-glyph="${normalized}" aria-hidden="true" transform="translate(${cx - size / 2} ${cy - size / 2}) scale(${size / 16})">${shape}</g>`;
 }
 
-export function svgStatusLabel(input: { dotX: number; dotY: number; radius: number; gap: number; y: number; color: string; fontSize: number; label: string; state?: string }): string {
+export function svgStatusLabel(input: { dotX: number; dotY: number; radius: number; gap: number; y: number; color: string; fontSize: number; label: string;
+  state?: string; textX?: number; textAnchor?: "start" | "end" }): string {
   const { dotX, dotY, radius, gap, y, color, fontSize, label } = input;
-  return `<g data-status-label="source" data-dot-gap="${gap}">${svgHealthGlyph(dotX, dotY, radius * 2, input.state ?? label)}<text x="${dotX + radius + gap}" y="${y}" fill="${svgText(color)}" font-size="${fontSize}" font-weight="700">${svgText(label)}</text></g>`;
+  const textX = input.textX ?? dotX + radius + gap;
+  const anchor = input.textAnchor ? ` text-anchor="${input.textAnchor}"` : "";
+  return `<g data-status-label="source" data-dot-gap="${gap}">${svgHealthGlyph(dotX, dotY, radius * 2, input.state ?? label)}<text x="${textX}" y="${y}"${anchor} fill="${svgText(color)}" font-size="${fontSize}" font-weight="700">${svgText(label)}</text></g>`;
 }
 
 export interface SvgHealthCount {
@@ -172,7 +191,11 @@ export function svgProviderIdentity(x: number, y: number, scale: number, provide
 
 /** Provider label for primary wallboard display, which keeps source hosts in metadata only. */
 export function svgProviderLabel(x: number, y: number, scale: number, provider: string): string {
-  return `<text x="${x}" y="${y}" fill="#f5f8fc" font-size="${17 * scale}" font-weight="700">${svgText(provider)}</text>`;
+  return `<text data-provider-label="true" x="${x}" y="${y}" fill="#f5f8fc" font-size="${providerLabelFontSize(scale)}" font-weight="700">${svgText(provider)}</text>`;
+}
+
+export function providerLabelFontSize(scale: number): number {
+  return Math.max(12, 17 * scale);
 }
 
 type PublicSourceIdentity = { provider: string; hostname?: string; slug?: string };
@@ -198,11 +221,15 @@ function fitSourceAddress(value: string, maxCharacters: number): string {
   return `${value.slice(0, head)}...${value.slice(value.length - (available - head))}`;
 }
 
+export function sourceAddressFontSize(scale: number, compact = false): number {
+  return compact ? Math.max(11, scale * 14) : Math.max(12, scale * 16);
+}
+
 /** Shared muted public source address used by cards and comparison columns. */
 export function svgSourceAddress(input: { x: number; y: number; width: number; scale: number; source: PublicSourceIdentity; compact?: boolean; align?: "start" | "end" }): string {
   const address = sourcePublicAddress(input.source);
   if (!address) return "";
-  const fontSize = input.compact ? Math.max(11, input.scale * 14) : Math.max(12, input.scale * 16);
+  const fontSize = sourceAddressFontSize(input.scale, input.compact);
   const maxCharacters = Math.max(8, Math.floor(input.width / (fontSize * 0.58)));
   const anchor = input.align ?? "start";
   return `<text data-source-address="true" aria-label="Public source address: ${svgText(address)}" x="${input.x}" y="${input.y}" text-anchor="${anchor}" fill="#b8c3cc" font-size="${fontSize}">${svgText(fitSourceAddress(address, maxCharacters))}</text>`;

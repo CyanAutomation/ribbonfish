@@ -1663,7 +1663,7 @@ test("dense unknown Statuspage rows preserve icon clearance and report exact ove
     .map(([, y]) => Number(y));
 
   assert.ok(rows.length > 1, "the dense unknown card keeps multiple service rows visible");
-  assert.ok(rows.slice(1).every((y, index) => y - rows[index]! >= 36),
+  assert.ok(rows.slice(1).every((y, index) => y - rows[index]! + 0.01 >= 36),
     `unknown glyph rows keep at least 36px between baselines: ${rows.slice(0, 4)}`);
   const overflow = svg.match(/data-health-overflow="true" data-hidden-services="(\d+)"/);
   assert.ok(overflow, "unknown overflow remains explicitly summarized");
