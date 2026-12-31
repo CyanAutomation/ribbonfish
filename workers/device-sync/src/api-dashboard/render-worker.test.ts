@@ -207,7 +207,7 @@ function assertWallboardCardTextFits(sources: DashboardSource[], width: number, 
     const x = Number(xText);
     const y = Number(yText);
     const fontSize = Number(fontText);
-    const text = decodeSvgTextOnce(labelText.replace(/<[^>]+>/g, ""));
+    const text = decodeSvgTextOnce(labelText);
     const estimatedRight = x + text.length * fontSize * 0.58;
     assert.ok(x >= 0 && estimatedRight <= width, `${width}x${height} service name “${text}” stays inside the viewport`);
     return { y, fontSize };

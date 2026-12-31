@@ -8,6 +8,16 @@ import (
 	"testing"
 )
 
+func TestNewPairingFaceFromFontRejectsNilFont(t *testing.T) {
+	face, closer, err := newPairingFaceFromFont(nil, 18)
+	if err == nil {
+		t.Fatal("newPairingFaceFromFont(nil) returned no error")
+	}
+	if face != nil || closer != nil {
+		t.Fatalf("newPairingFaceFromFont(nil) returned face %v and closer %v", face, closer)
+	}
+}
+
 func TestPairingScreenLayoutPreservesExactFingerprintAndSafeMargins(t *testing.T) {
 	const fingerprint = "a01b-2c3d-4e5f-6071-8293-a4b5-c6d7-e8f9"
 	for _, size := range []image.Point{{1920, 1080}, {1280, 720}, {800, 480}, {640, 360}, {320, 240}} {

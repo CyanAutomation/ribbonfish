@@ -443,6 +443,9 @@ func pairingFontFor(data []byte) *opentype.Font {
 }
 
 func newPairingFaceFromFont(parsed *opentype.Font, size int) (font.Face, io.Closer, error) {
+	if parsed == nil {
+		return nil, nil, errors.New("pairing font was not parsed")
+	}
 	if pairingFontError != nil {
 		return nil, nil, pairingFontError
 	}
