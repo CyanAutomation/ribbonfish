@@ -261,6 +261,58 @@ function glyphVerticalBounds(group: string): { top: number; bottom: number } {
   return { top, bottom: top + 16 * Number(transform[3]) };
 }
 
+function svgGroupHorizontalBounds(group: string): { left: number; right: number } {
+  const textBounds = [...group.matchAll(/<text\b([^>]*)>([^<]*)<\/text>/g)].map(([, attributes, content]) => {
+    const x = Number(/x="([\d.]+)"/.exec(attributes!)?.[1]);
+    const fontSize = Number(/font-size="([\d.]+)"/.exec(attributes!)?.[1]);
+    const text = decodeSvgTextOnce(content!);
+    const width = text.length * fontSize * 0.58;
+    return /text-anchor="end"/.test(attributes!) ? { left: x - width, right: x } : { left: x, right: x + width };
+  });
+  const glyphBounds = [...group.matchAll(/<g data-health-glyph="[^"]+" aria-hidden="true" transform="translate\(([\d.]+) ([\d.]+)\) scale\(([\d.]+)\)"/g)]
+    .map(([, xText, _yText, scaleText]) => {
+      const left = Number(xText);
+      return { left, right: left + Number(scaleText) * 16 };
+    });
+  const bounds = [...textBounds, ...glyphBounds];
+  assert.ok(bounds.length, "header visual exposes SVG text or glyph geometry");
+  return { left: Math.min(...bounds.map((bound) => bound.left)), right: Math.max(...bounds.map((bound) => bound.right)) };
+}
+
+function svgGroupVerticalBounds(group: string): { top: number; bottom: number } {
+  const textBounds = [...group.matchAll(/<text\b([^>]*)>([^<]*)<\/text>/g)].map(([, attributes]) => {
+    const y = Number(/y="([\d.]+)"/.exec(attributes!)?.[1]);
+    const fontSize = Number(/font-size="([\d.]+)"/.exec(attributes!)?.[1]);
+    return { top: y - fontSize * 0.8, bottom: y + fontSize * 0.25 };
+  });
+  const glyphBounds = [...group.matchAll(/<g data-health-glyph="[^"]+" aria-hidden="true" transform="translate\(([\d.]+) ([\d.]+)\) scale\(([\d.]+)\)"/g)]
+    .map(([, _xText, yText, scaleText]) => {
+      const top = Number(yText);
+      return { top, bottom: top + Number(scaleText) * 16 };
+    });
+  const bounds = [...textBounds, ...glyphBounds];
+  assert.ok(bounds.length, "header visual exposes SVG text or glyph geometry");
+  return { top: Math.min(...bounds.map((bound) => bound.top)), bottom: Math.max(...bounds.map((bound) => bound.bottom)) };
+}
+
+function assertCompactIncidentClearsLongTally(svg: string, width: number, height: number): void {
+  const incidentStart = svg.indexOf('<g role="status" aria-label="Incident:');
+  const tallyStart = svg.indexOf('<g data-status-label="source"');
+  assert.ok(incidentStart >= 0 && tallyStart >= 0, `${width}x${height} renders compact incident and long source tally`);
+  const incidentGroup = svgGroupAt(svg, incidentStart);
+  const tallyGroup = svgGroupAt(svg, tallyStart);
+  const incident = svgGroupHorizontalBounds(incidentGroup);
+  const tally = svgGroupHorizontalBounds(tallyGroup);
+  const incidentVertical = svgGroupVerticalBounds(incidentGroup);
+  const tallyVertical = svgGroupVerticalBounds(tallyGroup);
+  const horizontalOverlap = Math.min(incident.right, tally.right) - Math.max(incident.left, tally.left);
+  const gap = horizontalOverlap >= 0
+    ? Math.max(tallyVertical.top - incidentVertical.bottom, incidentVertical.top - tallyVertical.bottom)
+    : Math.max(tally.left - incident.right, incident.left - tally.right);
+  assert.ok(gap >= Math.max(6, width / 320),
+    `${width}x${height} compact incident cue and long tally leave a visible gap in SVG glyph/text bounds (measured ${gap}px)`);
+}
+
 function assertTallyRowClearance(svg: string, width: number, height: number, scenario: string): void {
   const statusIndex = svg.indexOf('<g data-status-label="source"');
   const rowIndex = svg.indexOf('<g role="img" data-service-row="true"');
@@ -491,6 +543,20 @@ function syntheticMixedIncident(): DashboardSource[] {
   return mixed;
 }
 
+function syntheticCompactIncidentSources(): DashboardSource[] {
+  const statuspage = syntheticRegion("event-statuspage", "atlassian-statuspage", 51);
+  statuspage.groups = [{ id: "event-flight", name: "Flight services", order: 0 }, { id: "event-services", name: "Services", order: 1 }];
+  statuspage.components.forEach((component, index) => {
+    component.groupId = index < 26 ? "event-flight" : "event-services";
+    component.groupName = index < 26 ? "Flight services" : "Services";
+    component.status = index === 0 ? "down" : index === 1 ? "degraded" : index === 2 ? "unknown" : "operational";
+  });
+  statuspage.status = "down";
+  statuspage.incidents = [{ id: "synthetic-long-tally-incident", name: "Synthetic regional incident", status: "investigating",
+    impact: "major", updatedAt: "2026-01-01T11:30:00.000Z" }];
+  return [statuspage, syntheticRegion("event-kuma", "uptime-kuma", 51)];
+}
+
 async function renderMixedIncident(runtime: WorkerRasterRuntime, reference: Buffer): Promise<void> {
   const mixed = syntheticMixedIncident();
   for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]] as const) {
@@ -512,6 +578,17 @@ async function renderMixedIncident(runtime: WorkerRasterRuntime, reference: Buff
       await saveCapturePreview(`wallboard-mixed-incident-${width}x${height}`, output);
     }
   }
+}
+
+async function renderCompactIncidentLongTally(runtime: WorkerRasterRuntime): Promise<void> {
+  const sources = syntheticCompactIncidentSources();
+  const width = 640;
+  const height = 360;
+  const svg = dashboardSVG(sources, width, height);
+  assertCompactIncidentClearsLongTally(svg, width, height);
+  const output = await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "cards" } },
+    width, height, label: "compact incident with long source tally" });
+  await saveCapturePreview("wallboard-compact-incident-long-tally-640x360", output);
 }
 
 function syntheticLongAddressSources() {
@@ -537,6 +614,7 @@ async function renderLongAddressCases(runtime: WorkerRasterRuntime, reference: B
 async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources: DashboardSource[], reference: Buffer): Promise<void> {
   await renderStandardStatusCases(runtime, healthySources, reference);
   await renderMixedIncident(runtime, reference);
+  await renderCompactIncidentLongTally(runtime);
   await renderLongAddressCases(runtime, reference);
 }
 

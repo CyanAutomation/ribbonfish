@@ -109,7 +109,7 @@ export function svgStatusLabel(input: { dotX: number; dotY: number; radius: numb
   return `<g data-status-label="source" data-dot-gap="${gap}">${svgHealthGlyph(dotX, dotY, radius * 2, input.state ?? label)}<text x="${textX}" y="${y}"${anchor} fill="${svgText(color)}" font-size="${fontSize}" font-weight="700">${svgText(label)}</text></g>`;
 }
 
-export interface SvgHealthCount {
+interface SvgHealthCount {
   label: string;
   count: number;
   color: string;

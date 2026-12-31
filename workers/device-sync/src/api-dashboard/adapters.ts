@@ -724,7 +724,7 @@ async function fetchStatuspageSource(context: SourceFetchContext): Promise<Dashb
   });
 }
 
-export interface FetchSourceOptions {
+interface FetchSourceOptions {
   requestScheduler?: HostRequestScheduler;
   captureIntervalSeconds?: number;
 }
