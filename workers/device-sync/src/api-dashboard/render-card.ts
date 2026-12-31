@@ -421,10 +421,41 @@ function compactKumaSummaryRows(source: DashboardSource): ServiceDisplayRow[] {
   return [{ kind: "summary", count: services.length, components: services, label: "services", history: recentGroupChecks(services, source.fetchedAt) }];
 }
 
+function serviceGroupCount(source: DashboardSource): number {
+  const services = source.components.filter((component) => !component.isGroup);
+  const namedGroups = new Set(services.flatMap((component) => component.groupName ? [component.groupName] : []));
+  return Math.max(namedGroups.size, source.groups?.length ?? 0, source.components.filter((component) => component.isGroup).length);
+}
+
+function compactStatuspageRows(source: DashboardSource, showIndividualHistory: boolean): ServiceDisplayRow[] {
+  const rows = buildServiceRows(source, showIndividualHistory);
+  if (source.freshness !== "fresh" || source.disabled) return rows;
+
+  const services = source.components.filter((component) => !component.isGroup);
+  const exceptions = rows.filter((row): row is Extract<ServiceDisplayRow, { kind: "service" }> =>
+    row.kind === "service" && row.component.status !== "operational")
+    .toSorted((first, second) => healthOrder(first.component.status) - healthOrder(second.component.status)
+      || compareServiceIdentity(first.component, second.component));
+  if (!exceptions.length && source.status !== "operational") return rows;
+
+  const operational = services.filter((component) => component.status === "operational");
+  const groupCount = serviceGroupCount(source);
+  return [
+    ...exceptions,
+    ...(operational.length ? [{
+      kind: "summary" as const,
+      count: operational.length,
+      components: operational,
+      label: groupCount ? `more operational · ${groupCount} ${groupCount === 1 ? "group" : "groups"}` : "more operational",
+      history: [] as HistoryPipState[],
+    }] : []),
+  ];
+}
+
 function buildCardServiceRows(source: DashboardSource, showIndividualHistory: boolean, compact: boolean): ServiceDisplayRow[] {
-  return compact && source.provider === "uptime-kuma"
-    ? compactKumaSummaryRows(source)
-    : buildServiceRows(source, showIndividualHistory);
+  if (!compact) return buildServiceRows(source, showIndividualHistory);
+  if (source.provider === "uptime-kuma") return compactKumaSummaryRows(source);
+  return source.provider === "atlassian-statuspage" ? compactStatuspageRows(source, showIndividualHistory) : buildServiceRows(source, showIndividualHistory);
 }
 
 function buildServiceRows(source: DashboardSource, showIndividualHistory: boolean): ServiceDisplayRow[] {
@@ -502,16 +533,43 @@ function cardContentOffset(source: DashboardSource, width: number, scale: number
   return width < scale * 520 ? 140 : 120;
 }
 
+function minimumServiceRowHeight(source: DashboardSource, compact: boolean, scale: number): number {
+  if (source.provider === "atlassian-statuspage" || source.freshness !== "fresh" || source.disabled) return Math.max(24, scale * 36);
+  return scale * (compact ? 24 : 20);
+}
+
+function compactStatuspageTallyRepresentsRows(source: DashboardSource, compact: boolean): boolean {
+  return compact && source.provider === "atlassian-statuspage" && source.freshness === "fresh";
+}
+
+function cardSourceStatusLabel(source: DashboardSource, compact: boolean): string {
+  if (!compact) return serviceTally(source);
+  const tally = compactServiceTally(source);
+  if (source.provider !== "atlassian-statuspage") return tally;
+  const groups = serviceGroupCount(source);
+  return groups ? `${tally} · ${groups} ${groups === 1 ? "group" : "groups"}` : tally;
+}
+
+function cardRowTextScale(source: DashboardSource, services: DashboardSource["components"], compact: boolean, scale: number, lineHeight: number): number {
+  if (!compact) return Math.max(scale, Math.min(scale * 1.35, lineHeight / (46 * scale)));
+  const hasException = source.freshness !== "fresh" || services.some((component) => component.status !== "operational");
+  return source.provider === "atlassian-statuspage" && hasException ? Math.max(scale, 10 / 14) : scale;
+}
+
 function rowsAtCardSpace(input: CardRowsFitInput, availableContentHeight: number, rowSpace: number): Omit<CardRowsFit, "contentOffset"> & { nextRowSpace: number } {
   const { source, width, scale, pad, services, serviceRows } = input;
-  const lineHeight = Math.min(scale * (input.compact ? 48 : 78), Math.max(scale * (input.compact ? 24 : 20), rowSpace / Math.max(1, serviceRows.length)));
+  const minimumRowHeight = minimumServiceRowHeight(source, input.compact, scale);
+  const lineHeight = Math.min(scale * (input.compact ? 48 : 78), Math.max(minimumRowHeight, rowSpace / Math.max(1, serviceRows.length)));
   const rows = visibleRows(serviceRows, Math.floor(rowSpace / lineHeight));
   const hidden = hiddenComponents(services, rows);
+  // A compact Statuspage card's source tally already counts every confirmed service state,
+  // so row details can collapse without a second footer displacing the remaining exception rows.
+  const overflowHidden = compactStatuspageTallyRepresentsRows(source, input.compact) ? [] : hidden;
   const hiddenGroups = Math.max(0, serviceRows.filter((row) => row.kind === "group").length - rows.filter((row) => row.kind === "group").length);
-  const lines = overflowLines(source, hidden, hiddenGroups, width - pad * 2, scale);
+  const lines = overflowLines(source, overflowHidden, hiddenGroups, width - pad * 2, scale);
   const footerHeight = scale * 12 + lines.length * Math.max(15, Math.max(12, scale * 15) * 1.16);
   const nextRowSpace = lines.length ? Math.max(0, availableContentHeight - footerHeight - scale * 6) : rowSpace;
-  return { lineHeight, visibleRows: rows, hiddenServices: hidden.length, hiddenGroups, overflowLines: lines, nextRowSpace };
+  return { lineHeight, visibleRows: rows, hiddenServices: overflowHidden.length, hiddenGroups, overflowLines: lines, nextRowSpace };
 }
 
 function fitCardRows(input: CardRowsFitInput): CardRowsFit {
@@ -546,7 +604,7 @@ function buildCardLayout(props: CardProps): CardLayout {
   const hasDetails = serviceRows.some((row) => row.kind === "service" || row.kind === "empty" || row.kind === "summary");
   const fit = fitCardRows({ source, width, height, scale, pad, compact, services, serviceRows, eventAreaHeight, hasDetails });
   const contentY = y + s(fit.contentOffset) + s(8);
-  const sourceStatusLabel = compact ? compactServiceTally(source) : serviceTally(source);
+  const sourceStatusLabel = cardSourceStatusLabel(source, compact);
   const statusDotRadius = sourceStatusGlyphRadius(source, scale);
   const statusGap = Math.max(6, s(6));
   const statusTextX = left + statusDotRadius + statusGap;
@@ -554,7 +612,7 @@ function buildCardLayout(props: CardProps): CardLayout {
   const titleMaxChars = compact
     ? Math.max(8, Math.floor((width - pad * 2 - (visibleEvents.length ? s(176) : 0)) / (Math.max(12, s(17)) * 0.58)))
     : Math.max(8, Math.floor((width - pad * 2 - s(16)) / s(17)));
-  const rowTextScale = compact ? scale : Math.max(scale, Math.min(s(1.35), fit.lineHeight / s(46)));
+  const rowTextScale = cardRowTextScale(source, services, compact, scale, fit.lineHeight);
   return { ...props, health, compact, pad, left, services, hasParentGroups, serviceRows, events, visibleEvents,
     eventAreaHeight, hasDetails, contentY, lineHeight: fit.lineHeight, visibleRows: fit.visibleRows,
     hiddenServices: fit.hiddenServices, hiddenGroups: fit.hiddenGroups, rowTextScale, overflowLines: fit.overflowLines, showIndividualHistory,

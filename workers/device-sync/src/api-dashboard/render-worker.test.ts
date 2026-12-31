@@ -221,6 +221,26 @@ function assertWallboardCardTextFits(sources: DashboardSource[], width: number, 
   }
 }
 
+type ServiceRowGeometry = { state: string; status: string; ariaLabel: string; y: number; fontSize: number; name: string };
+
+function wallboardServiceRowGeometry(svg: string): ServiceRowGeometry[] {
+  return [...svg.matchAll(/<g role="img" data-service-row="true" data-service-state="([^"]+)" data-service-status="([^"]*)" aria-label="([^"]+)"[^>]*>[\s\S]*?<text x="[\d.]+" y="([\d.]+)" fill="#f4f7fa" font-size="([\d.]+)"[^>]*>([\s\S]*?)<\/text>/g)]
+    .map(([, state, status, ariaLabel, y, fontSize, rawName]) => ({
+      state: state!, status: decodeSvgTextOnce(status!), ariaLabel: decodeSvgTextOnce(ariaLabel!),
+      y: Number(y), fontSize: Number(fontSize), name: decodeSvgTextOnce(rawName!),
+    }));
+}
+
+function assertServiceRowsHaveIconClearance(svg: string, width: number, height: number, predicate: (row: ServiceRowGeometry) => boolean, scenario: string): void {
+  const scale = Math.max(0.5, width / 1920);
+  const rows = wallboardServiceRowGeometry(svg).filter(predicate);
+  const minimumGap = Math.max(24, 36 * scale);
+  for (let index = 1; index < rows.length; index++) {
+    assert.ok(rows[index]!.y - rows[index - 1]!.y >= minimumGap,
+      `${width}x${height} ${scenario} service rows have ${minimumGap}px minimum icon clearance (${rows[index - 1]!.name} → ${rows[index]!.name})`);
+  }
+}
+
 async function renderCardViewports(runtime: WorkerRasterRuntime, sources: DashboardSource[]): Promise<Buffer[]> {
   const outputs: Buffer[] = [];
   for (const [width, height] of wallboardSizes) {
@@ -289,21 +309,45 @@ async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources
       assert.notDeepEqual(output, reference, `${scenario.name} status is visible in generated Worker output at ${width}x${height}`);
       await saveCapturePreview(`wallboard-${scenario.name}-${width}x${height}`, output);
       assertWallboardCardTextFits(sources, width, height);
+      const svg = dashboardSVG(sources, width, height);
+      if (scenario.name === "stale") {
+        assertServiceRowsHaveIconClearance(svg, width, height, (row) => row.ariaLabel.includes("source data stale and unconfirmed"), "stale");
+      }
+      if (scenario.name === "unknown") {
+        assertServiceRowsHaveIconClearance(svg, width, height, (row) => row.state === "unknown", "unknown");
+      }
     }
   }
-  const mixed = structuredClone(healthySources);
-  const region = mixed[0]!;
-  region.components.forEach((component, index) => {
-    component.status = index < 25 ? "down" : index < 40 ? "degraded" : index < 43 ? "unknown" : "operational";
+  const mixed = [syntheticRegion("mixed-kuma", "uptime-kuma", 51), syntheticRegion("mixed-statuspage", "atlassian-statuspage", 51)];
+  mixed[1]!.groups = [{ id: "mixed-flight", name: "Flight services", order: 0 }, { id: "mixed-services", name: "Services", order: 1 }];
+  mixed[1]!.components.forEach((component, index) => {
+    component.groupId = index < 26 ? "mixed-flight" : "mixed-services";
+    component.groupName = index < 26 ? "Flight services" : "Services";
+    component.status = index === 50 ? "down" : index === 0 ? "degraded" : index === 1 ? "unknown" : "operational";
+    if (index === 50) component.name = "Z OData (synthetic)";
     if (index < 8) component.history = [
       { at: "2026-01-01T11:00:00.000Z", status: component.status },
       { at: "2026-01-01T07:00:00.000Z", status: index % 2 ? "operational" : component.status },
     ];
   });
-  region.status = "down";
-  const output = await renderWorkerPNG({ ...runtime, payload: { sources: mixed, width: 1280, height: 720, display: { layout: "cards" } },
-    width: 1280, height: 720, label: "many exceptions with mixed synthetic history" });
-  assert.notDeepEqual(output, reference, "the Worker raster includes beyond-capacity exceptions and observed/no-data history");
+  mixed[1]!.status = "down";
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]] as const) {
+    const output = await renderWorkerPNG({ ...runtime, payload: { sources: mixed, width, height, display: { layout: "cards" } },
+      width, height, label: `mixed synthetic incident ${width}x${height}` });
+    assert.notDeepEqual(output, reference, `mixed incident is rendered in the real Worker raster at ${width}x${height}`);
+    const svg = dashboardSVG(mixed, width, height);
+    assertWallboardCardTextFits(mixed, width, height);
+    assertServiceRowsHaveIconClearance(svg, width, height,
+      (row) => row.status === "Down" || row.status === "Degraded" || row.status === "Unknown", "mixed incident");
+    if (width === 640) {
+      const odata = wallboardServiceRowGeometry(svg).find((row) => row.name === "Z OData (synthetic)");
+      assert.ok(odata?.state === "down" && odata.status === "Down",
+        "the compact mixed incident keeps the affected OData service name and down status visible");
+      await saveCapturePreview("wallboard-down-640x360", output);
+    } else {
+      await saveCapturePreview(`wallboard-mixed-incident-${width}x${height}`, output);
+    }
+  }
 }
 
 function assertAdapterSourceScenarios(scenarios: Awaited<ReturnType<typeof buildKumaHistoryCaptureSources>>): void {

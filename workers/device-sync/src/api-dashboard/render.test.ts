@@ -1513,11 +1513,120 @@ test("dense Statuspage cards keep stable service order and account for healthy o
   };
   const svg = dashboardSVG([source], 1280, 720);
   const visibleServices = [...svg.matchAll(/data-service-row="true" data-service-state="[^"]+" data-service-status="[^"]*"[^>]*>[\s\S]*?<text x="[^"]+" y="[^"]+" fill="#f4f7fa" font-size="[\d.]+"[^>]*>(Service \d+)<\/text>/g)].map(([, name]) => name);
+  const stableNames = source.components.filter((component) => !component.isGroup).map((component) => component.name)
+    .toSorted((first, second) => first.toLowerCase() < second.toLowerCase() ? -1 : first.toLowerCase() > second.toLowerCase() ? 1 : 0);
   assert.equal(visibleServices[0], "Service 1", "stable service identity order does not change with health state");
-  assert.ok(visibleServices.includes("Service 3"), "the stable ordering keeps a representative service visible");
+  assert.deepEqual(visibleServices, stableNames.slice(0, visibleServices.length), "visible rows stay in deterministic service identity order");
   assert.match(svg, /services omitted/);
   assert.match(svg, /1 down/);
   assert.doesNotMatch(svg, /Service 48/);
+});
+
+test("640x360 compact Statuspage cards keep the affected service visible and summarize healthy rows", () => {
+  const source: DashboardSource = {
+    ...sample,
+    id: "compact-incident",
+    provider: "atlassian-statuspage",
+    displayName: "Synthetic west region",
+    status: "down",
+    groups: [{ id: "flight", name: "Flight services", order: 0 }, { id: "services", name: "Services", order: 1 }],
+    components: [
+      { ...sample.components[0], id: "flight", name: "Flight services", isGroup: true, groupId: null, groupName: null },
+      { ...sample.components[0], id: "services", name: "Services", isGroup: true, groupId: null, groupName: null },
+      ...Array.from({ length: 24 }, (_, index) => ({
+        ...sample.components[0], id: `healthy-${index + 1}`, name: `Synthetic service ${String(index + 1).padStart(2, "0")}`,
+        status: "operational" as const, groupId: index < 12 ? "flight" : "services",
+        groupName: index < 12 ? "Flight services" : "Services", componentOrder: index,
+      })),
+      { ...sample.components[0], id: "odata", name: "Z OData (synthetic)", status: "down", groupId: "services", groupName: "Services", componentOrder: 25 },
+    ],
+  };
+
+  const comparisonRegion: DashboardSource = {
+    ...source,
+    id: "compact-healthy",
+    provider: "uptime-kuma",
+    displayName: "Synthetic north region",
+    status: "operational",
+    components: Array.from({ length: 24 }, (_, index) => ({
+      ...sample.components[0], id: `north-${index + 1}`, name: `North synthetic service ${index + 1}`,
+      status: "operational" as const, groupId: null, groupName: null, componentOrder: index,
+    })),
+  };
+  const svg = dashboardSVG([source, comparisonRegion], 640, 360);
+  const visibleRows = [...svg.matchAll(/<g role="img" data-service-row="true" data-service-state="([^"]+)" data-service-status="([^"]*)"[^>]*aria-label="([^"]+)"[^>]*>[\s\S]*?<text x="[\d.]+" y="[\d.]+" fill="#f4f7fa" font-size="[\d.]+"[^>]*>([^<]+)<\/text>/g)];
+
+  assert.ok(visibleRows.some(([, state, status, , name]) => state === "down" && status.includes("Down") && name === "Z OData (synthetic)"),
+    `the affected OData component remains a named, status-labeled service row at 640x360 (${visibleRows.map(([, state, status, , name]) => `${name}:${state}:${status}`).join(", ")}; tags=${svg.match(/<g role="img" data-service-row="true"[^>]*>/g)?.join(" | ") ?? "none"})`);
+  assert.match(svg, />24\/25 operational · 1 down · 2 groups<\/text>/,
+    "the card tally summarizes the healthy components when there is room for the named incident row");
+  assert.match(svg, /fill="#f4f7fa" font-size="10">Z OData \(synthetic\)<\/text>/,
+    "the compact exception label keeps a 10px minimum font size");
+  assert.doesNotMatch(svg, /Synthetic service 24/);
+});
+
+test("dense stale Statuspage rows preserve icon clearance and report exact overflow", () => {
+  const total = 51;
+  const source: DashboardSource = {
+    ...sample,
+    id: "dense-stale",
+    provider: "atlassian-statuspage",
+    displayName: "Dense synthetic stale region",
+    freshness: "stale",
+    status: "stale",
+    groups: [{ id: "platform", name: "Platform", order: 0 }],
+    components: [
+      { ...sample.components[0], id: "platform", name: "Platform", isGroup: true, groupId: null, groupName: null },
+      ...Array.from({ length: total }, (_, index) => ({
+        ...sample.components[0], id: `stale-${index + 1}`, name: `Synthetic stale service ${index + 1}`,
+        status: "stale" as const, groupId: "platform", groupName: "Platform", componentOrder: index,
+      })),
+    ],
+  };
+
+  const svg = dashboardSVG([source], 1920, 1080);
+  const rows = [...svg.matchAll(/data-service-row="true"[\s\S]*?<text x="[\d.]+" y="([\d.]+)" fill="#f4f7fa" font-size="([\d.]+)"[^>]*>([^<]+)<\/text>/g)]
+    .map(([, y, fontSize, name]) => ({ y: Number(y), fontSize: Number(fontSize), name }));
+
+  assert.ok(rows.length > 1, "the dense stale card keeps multiple service rows visible");
+  assert.ok(rows.slice(1).every((row, index) => row.y - rows[index]!.y >= 36),
+    `stale icon and text rows keep at least 36px between baselines: ${rows.slice(0, 4).map(({ y }) => y)}`);
+  const overflow = svg.match(/data-health-overflow="true" data-hidden-services="(\d+)"/);
+  assert.ok(overflow, "overflow remains explicitly summarized after rows gain legible spacing");
+  assert.equal(rows.length + Number(overflow![1]), total,
+    "every stale service is either visible or included in the exact unconfirmed overflow count");
+});
+
+test("dense unknown Statuspage rows preserve icon clearance and report exact overflow", () => {
+  const total = 51;
+  const source: DashboardSource = {
+    ...sample,
+    id: "dense-unknown",
+    provider: "atlassian-statuspage",
+    displayName: "Dense synthetic unknown region",
+    freshness: "fresh",
+    status: "unknown",
+    groups: [{ id: "platform", name: "Platform", order: 0 }],
+    components: [
+      { ...sample.components[0], id: "platform", name: "Platform", isGroup: true, groupId: null, groupName: null },
+      ...Array.from({ length: total }, (_, index) => ({
+        ...sample.components[0], id: `unknown-${index + 1}`, name: `Synthetic unknown service ${index + 1}`,
+        status: "unknown" as const, groupId: "platform", groupName: "Platform", componentOrder: index,
+      })),
+    ],
+  };
+
+  const svg = dashboardSVG([source], 1920, 1080);
+  const rows = [...svg.matchAll(/data-service-row="true"[\s\S]*?<text x="[\d.]+" y="([\d.]+)" fill="#f4f7fa" font-size="([\d.]+)"[^>]*>([^<]+)<\/text>/g)]
+    .map(([, y]) => Number(y));
+
+  assert.ok(rows.length > 1, "the dense unknown card keeps multiple service rows visible");
+  assert.ok(rows.slice(1).every((y, index) => y - rows[index]! >= 36),
+    `unknown glyph rows keep at least 36px between baselines: ${rows.slice(0, 4)}`);
+  const overflow = svg.match(/data-health-overflow="true" data-hidden-services="(\d+)"/);
+  assert.ok(overflow, "unknown overflow remains explicitly summarized");
+  assert.equal(rows.length + Number(overflow![1]), total,
+    "every unknown service is either visible or included in the exact overflow count");
 });
 
 test("regional cards show confirmed service totals and label the 51-service healthy overflow as omitted", () => {
