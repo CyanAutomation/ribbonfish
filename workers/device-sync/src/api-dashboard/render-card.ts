@@ -8,6 +8,7 @@ import {
   svgProviderLabel,
   svgServiceRow,
   shortRegionHeading,
+  svgSourceAddress,
   svgSourceNotice,
   svgStatusLabel,
   svgHistoryAxis,
@@ -626,7 +627,8 @@ function sourceStatusGlyphRadius(source: DashboardSource, scale: number): number
 function renderFullCardHeader(layout: CardLayout): string {
   const { source, y, scale, left, health, statusDotX } = layout;
   const metrics = fullCardHeaderMetrics(layout);
-  let svg = svgProviderLabel(left, y + scale * 70, scale, metrics.provider);
+  let svg = svgSourceAddress({ x: left, y: y + scale * 60, width: layout.width - layout.pad * 2, scale, source });
+  svg += svgProviderLabel(left, y + scale * 84, scale, metrics.provider);
   if (source.provider === "uptime-kuma" && source.freshness !== "fresh") return svg;
   svg += svgFreshnessBadge(metrics.stacked ? left : metrics.freshnessX, metrics.freshnessY, scale, metrics.freshnessText, freshnessColor(source));
   const statusRadius = sourceStatusGlyphRadius(source, scale);
@@ -642,23 +644,29 @@ function fullCardHeaderMetrics(layout: CardLayout) {
   const freshnessTextWidth = freshnessText.length * Math.max(scale * 9, 7.5);
   const freshnessX = x + width - pad - freshnessTextWidth - scale * 12;
   const stacked = freshnessX - (x + pad) < scale * 230;
-  const freshnessY = y + scale * (stacked ? 92 : 70);
-  const statusY = y + scale * (stacked ? 116 : 96);
-  const statusDotY = y + scale * (stacked ? 110 : 90);
+  const freshnessY = y + scale * (stacked ? 104 : 84);
+  const statusY = y + scale * (stacked ? 128 : 108);
+  const statusDotY = y + scale * (stacked ? 122 : 102);
   return { provider, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY };
 }
 
 function renderCardHeader(layout: CardLayout): string {
   const { source, x, y, width, scale, pad, left, health, compact, titleMaxChars, statusDotX, statusTextX } = layout;
   const s = (n: number) => n * scale;
-  let svg = `<text x="${left}" y="${y + (compact ? Math.max(s(25), 16) : s(42))}" fill="#f5f8fc" font-size="${compact ? Math.max(12, s(17)) : s(32)}" font-weight="700">${svgText(truncateText(shortRegionHeading(source.displayName), titleMaxChars))}</text>`;
+  const titleFontSize = compact ? Math.max(12, s(17)) : s(32);
+  const innerWidth = width - pad * 2;
+  const compactTitleMaxChars = Math.max(8, Math.floor(innerWidth * 0.43 / (titleFontSize * 0.58)));
+  const shownTitle = truncateText(shortRegionHeading(source.displayName), compact ? compactTitleMaxChars : titleMaxChars);
+  const titleY = y + (compact ? Math.max(s(25), 16) : s(42));
+  let svg = `<text x="${left}" y="${titleY}" fill="#f5f8fc" font-size="${titleFontSize}" font-weight="700">${svgText(shownTitle)}</text>`;
   if (compact) {
-    const titleBaseline = y + Math.max(s(25), 16);
+    const titleBaseline = titleY;
     if (layout.visibleEvents[0]) svg += svgCompactIncidentBadge({ x: x + width - pad - s(176), y: titleBaseline, width: s(176), scale,
       event: layout.visibleEvents[0] });
     const radius = sourceStatusGlyphRadius(source, scale);
     svg += svgStatusLabel({ dotX: statusDotX, dotY: y + Math.max(s(37), 25), radius, gap: Math.max(6, s(6)),
       y: y + Math.max(s(43), 29), color: colors[health], fontSize: Math.max(11, s(13)), label: layout.sourceStatusLabel, state: health });
+    svg += svgSourceAddress({ x: x + width - pad, y: titleY, width: innerWidth * 0.55, scale, source, compact: true, align: "end" });
     return svg;
   }
   return svg + renderFullCardHeader(layout);

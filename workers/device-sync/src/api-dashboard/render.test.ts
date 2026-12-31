@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dashboardSVG, renderDashboardPNG } from "./render.ts";
 import { dashboardColors } from "./render-health.ts";
-import { dashboardLayoutMetrics, dashboardLayoutTokens, historyLegendMetrics, shortRegionHeading, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgProviderLabel, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusBadgeWidth, svgStatusDot, svgText, truncateText } from "./render-components.ts";
+import { dashboardLayoutMetrics, dashboardLayoutTokens, historyLegendMetrics, shortRegionHeading, sourcePublicAddress, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgProviderLabel, svgServiceRow, svgSourceAddress, svgSourceNotice, svgStatusBadge, svgStatusBadgeWidth, svgStatusDot, svgText, truncateText } from "./render-components.ts";
 import type { DashboardDisplayModel, DashboardSource } from "./model.ts";
 
 const sample: DashboardSource = { id: "source-1", provider: "uptime-kuma", displayName: "<SCRIPT>alert('x')</SCRIPT>", fetchedAt: "2026-01-01T00:00:00.000Z", freshness: "fresh", status: "operational", statusDescription: "All systems operational", incidents: [], maintenance: [], components: [
@@ -495,19 +495,21 @@ test("long text uses supported ASCII ellipses rather than missing font glyphs", 
   assert.doesNotMatch(svg, /…/);
 });
 
-test("small source sets use full-height cards and identify provider and update time without source hosts", () => {
+test("small source sets show their public page addresses, provider, and update time", () => {
   const kuma: DashboardSource = {
     ...sample,
     displayName: "Operations status",
     hostname: "monitor-west.example.org",
+    slug: "west",
     fetchedAt: "2026-01-01T12:34:00.000Z",
   };
-  const svg = dashboardSVG([kuma, { ...kuma, id: "source-2", displayName: "Operations status", hostname: "monitor-east.example.org" }]);
+  const svg = dashboardSVG([kuma, { ...kuma, id: "source-2", displayName: "Operations status", hostname: "monitor-east.example.org", slug: "east" }]);
   const cards = sourceCardRects(svg);
   assert.equal(cards.length, 2);
   assert.ok(Number(cards[0][3]) > 800, "two sources should use wide cards on a 1920px canvas");
   assert.ok(Number(cards[0][4]) > 700, "source cards should use the available vertical screen space");
-  assert.doesNotMatch(svg, /monitor-(?:west|east)\.example\.org/);
+  assert.match(svg, /https:\/\/monitor-west\.example\.org\/status\/west/);
+  assert.match(svg, /https:\/\/monitor-east\.example\.org\/status\/east/);
   assert.match(svg, /Checked 12:34 UTC/);
 });
 
@@ -517,7 +519,7 @@ test("regional cards use concise headings and align service identities across re
     id,
     provider: "atlassian-statuspage",
     displayName,
-    hostname: `${id}.private.example.org`,
+    hostname: `${id}.synthetic.example.org`,
     groups: [{ id: groupID, name: "Services", order: id === "west" ? 9 : 1 }],
     components: services.map((service) => ({
       ...sample.components[0], id: `${id}-${service.name.toLowerCase().replaceAll(" ", "-")}`,
@@ -540,7 +542,9 @@ test("regional cards use concise headings and align service identities across re
 
   assert.match(svg, />West Europe &amp; UK<\/text>/);
   assert.match(svg, />North America<\/text>/);
-  assert.doesNotMatch(svg, /private\.example\.org|Status Page (?:West|North)/);
+  assert.doesNotMatch(svg, /Status Page (?:West|North)/);
+  assert.match(svg, /https:\/\/west\.synthetic\.example\.org\//);
+  assert.match(svg, /https:\/\/north\.synthetic\.example\.org\//);
   assert.equal(rowY("Crew swap", westCard), rowY("Crew swap", northCard), "the same service identity stays on the same row in both regions");
   assert.equal(rowY("OData", westCard), rowY("OData", northCard), "the same service identity stays on the same row in both regions");
   assert.ok(rowY("Crew swap", westCard)! < rowY("OData", westCard)!, "service rows use the same stable name order in each region");
@@ -583,15 +587,16 @@ test("source health badges do not squeeze longer card titles", () => {
   assert.match(svg, />1\/2 operational · 1 unknown<\/text>/);
 });
 
-test("narrow source cards keep freshness visible without showing source hosts", () => {
+test("narrow source cards keep public page addresses and freshness visible", () => {
   const sources = Array.from({ length: 4 }, (_, index) => ({
     ...sample,
     id: `source-${index}`,
     displayName: `Source ${index + 1}`,
     hostname: `monitor-${index + 1}.example.org`,
+    slug: `page-${index + 1}`,
   }));
   const svg = dashboardSVG(sources);
-  for (const source of sources) assert.doesNotMatch(svg, new RegExp(source.hostname!.replaceAll(".", "\\.")));
+  for (const source of sources) assert.match(svg, new RegExp(`https:\\/\\/${source.hostname}\\/status\\/${source.slug}`));
   assert.match(svg, /Checked 00:00 UTC/);
 });
 
@@ -617,6 +622,43 @@ test("shared SVG primitives escape text and render status panels, dots, and badg
   assert.match(summary, />check<\/text>/);
   assert.equal((svgCheckHistory({ x: 0, y: 0, width: 100, height: 8, states: ["operational", "down"] }).match(/<rect /g) ?? []).length, 2);
   assert.doesNotMatch(svgServiceRow({ x: 10, y: 30, right: 600, scale: 1, name: "API", status: "Operational", color: "#20c997" }), /120 ms/);
+});
+
+test("source identity derives public pages from validated hosts and provider paths", () => {
+  assert.equal(sourcePublicAddress({ provider: "atlassian-statuspage", hostname: "WEST.Example.org" }), "https://west.example.org/");
+  assert.equal(sourcePublicAddress({ provider: "uptime-kuma", hostname: "kuma.example.org", slug: "north_america-2" }), "https://kuma.example.org/status/north_america-2");
+  assert.equal(sourcePublicAddress({ provider: "atlassian-statuspage", hostname: "https://user:token@status.example.org/api/v2?key=secret#private" }), undefined);
+  assert.equal(sourcePublicAddress({ provider: "atlassian-statuspage", hostname: "status.example.org&token=secret" }), undefined);
+  assert.equal(sourcePublicAddress({ provider: "atlassian-statuspage", hostname: "status.internal" }), undefined);
+  assert.equal(sourcePublicAddress({ provider: "uptime-kuma", hostname: "kuma.example.org", slug: "../api?token=secret" }), undefined);
+});
+
+test("source address SVG is escaped, accessible, and clipped to its column without exposing query data", () => {
+  const longHost = `${Array.from({ length: 12 }, (_, index) => `long-subdomain-${index}`).join(".")}.status.example.org`;
+  const source = { provider: "uptime-kuma", hostname: longHost, slug: "north-1" } as const;
+  const address = sourcePublicAddress(source)!;
+  const svg = svgSourceAddress({ x: 10, y: 30, width: 240, scale: 1, source });
+  assert.match(svg, /data-source-address="true"/);
+  assert.match(svg, /aria-label="Public source address: https:\/\//);
+  assert.match(svg, /\.\.\./, "long address text uses a visible ellipsis instead of overflowing");
+  assert.match(svg, new RegExp(address.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "the full safe address remains available to assistive tools");
+  assert.doesNotMatch(svg, /\/api\/|token=|#private/);
+});
+
+test("card and comparison layouts show each source's own public address below its region name", () => {
+  const west: DashboardSource = { ...sample, id: "west-address", provider: "atlassian-statuspage", displayName: "Status Page West Europe", hostname: "west.synthetic.example.org" };
+  const north: DashboardSource = { ...sample, id: "north-address", provider: "uptime-kuma", displayName: "North America", hostname: "kuma.synthetic.example.org", slug: "north" };
+  const cardSvg = dashboardSVG([west, north], 1920, 1080);
+  assert.match(cardSvg, /https:\/\/west\.synthetic\.example\.org\//);
+  assert.match(cardSvg, /https:\/\/kuma\.synthetic\.example\.org\/status\/north/);
+  assert.ok(cardSvg.indexOf("West Europe") < cardSvg.indexOf("https://west.synthetic.example.org/"));
+  const comparison: DashboardDisplayModel = { layout: "comparison", comparison: { groups: [{ id: "core", name: "Core", rows: [
+    { id: "status", label: "Status", component_ids: { "west-address": "1", "north-address": "1" } },
+  ] }] } };
+  const comparisonSvg = dashboardSVG([west, north], 1920, 1080, comparison);
+  assert.match(comparisonSvg, /https:\/\/west\.synthetic\.example\.org\//);
+  assert.match(comparisonSvg, /https:\/\/kuma\.synthetic\.example\.org\/status\/north/);
+  assert.doesNotMatch(comparisonSvg, /\/api\/status-page\//);
 });
 
 test("source card outlines meet the minimum non-text contrast against the dashboard background", () => {

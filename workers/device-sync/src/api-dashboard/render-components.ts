@@ -1,4 +1,6 @@
 /** Small, shared SVG components used by the captured API status dashboard. */
+import { sourceConfigErrors } from "./config.ts";
+
 export const dashboardLayoutTokens = {
   canvas: "#0b1422",
   panel: "#142238",
@@ -163,6 +165,39 @@ export function svgProviderIdentity(x: number, y: number, scale: number, provide
 /** Provider label for primary wallboard display, which keeps source hosts in metadata only. */
 export function svgProviderLabel(x: number, y: number, scale: number, provider: string): string {
   return `<text x="${x}" y="${y}" fill="#f5f8fc" font-size="${17 * scale}" font-weight="700">${svgText(provider)}</text>`;
+}
+
+type PublicSourceIdentity = { provider: string; hostname?: string; slug?: string };
+
+/** Derives only the human-facing public status page address from existing source configuration. */
+export function sourcePublicAddress(source: PublicSourceIdentity): string | undefined {
+  const hostname = source.hostname?.trim().toLowerCase();
+  if (!hostname || hostname.length > 253) return undefined;
+  const errors = sourceConfigErrors({ id: "source", provider: source.provider, display_name: "source", enabled: true, hostname, slug: source.slug });
+  if (errors.provider || errors.hostname || errors.slug) return undefined;
+  if (source.provider === "atlassian-statuspage") return `https://${hostname}/`;
+  if (source.provider === "uptime-kuma" && source.slug && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(source.slug)) {
+    return `https://${hostname}/status/${source.slug}`;
+  }
+  return undefined;
+}
+
+function fitSourceAddress(value: string, maxCharacters: number): string {
+  if (value.length <= maxCharacters) return value;
+  if (maxCharacters < 12) return truncateText(value, maxCharacters);
+  const available = maxCharacters - 3;
+  const head = Math.ceil(available * 0.62);
+  return `${value.slice(0, head)}...${value.slice(value.length - (available - head))}`;
+}
+
+/** Shared muted public source address used by cards and comparison columns. */
+export function svgSourceAddress(input: { x: number; y: number; width: number; scale: number; source: PublicSourceIdentity; compact?: boolean; align?: "start" | "end" }): string {
+  const address = sourcePublicAddress(input.source);
+  if (!address) return "";
+  const fontSize = input.compact ? Math.max(11, input.scale * 14) : Math.max(12, input.scale * 16);
+  const maxCharacters = Math.max(8, Math.floor(input.width / (fontSize * 0.58)));
+  const anchor = input.align ?? "start";
+  return `<text data-source-address="true" aria-label="Public source address: ${svgText(address)}" x="${input.x}" y="${input.y}" text-anchor="${anchor}" fill="#b8c3cc" font-size="${fontSize}">${svgText(fitSourceAddress(address, maxCharacters))}</text>`;
 }
 
 function serviceStatusShare(statusLabel: string): number {

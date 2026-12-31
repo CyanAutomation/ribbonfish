@@ -73,6 +73,8 @@ test("Uptime Kuma maps latest heartbeat, group membership, latency, events and e
   const [config, heartbeat] = await Promise.all([fixture("kuma-config.json"), fixture("kuma-heartbeat.json")]);
   const source = await fetchSource(kumaConfig, allowed, async (input) => new Response(JSON.stringify(String(input).includes("heartbeat") ? heartbeat : config), { headers: { "Content-Type": "application/json" } }), new Date("2026-01-02T03:05:00Z"));
   assert.equal(source.freshness, "fresh");
+  assert.equal(source.hostname, kumaConfig.hostname);
+  assert.equal(source.slug, kumaConfig.slug, "the configured public page slug is available to the renderer separately from its API route");
   assert.deepEqual(source.components.map(({ name, groupName, status, latencyMs }) => ({ name, groupName, status, latencyMs })), [
     { name: "Primary service", groupName: "First group", status: "operational", latencyMs: 87 },
     { name: "Secondary service", groupName: "First group", status: "unknown", latencyMs: undefined },

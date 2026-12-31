@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { dashboardSVG } from "./render.ts";
 import { buildKumaHistoryCaptureSources, kumaHistoryStorageMeasurement } from "./kuma-history-synthetic.ts";
+import { sourcePublicAddress } from "./render-components.ts";
 import type { DashboardSource } from "./model.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -153,6 +154,7 @@ function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-status
     provider,
     displayName: `${provider === "uptime-kuma" ? "Kuma" : "Statuspage"} synthetic region ${id}`,
     hostname: `${id}.example.org`,
+    ...(provider === "uptime-kuma" ? { slug: "synthetic-status" } : {}),
     fetchedAt: "2026-01-01T12:00:00.000Z",
     freshness: "fresh",
     status: "operational",
@@ -221,6 +223,24 @@ function assertWallboardCardTextFits(sources: DashboardSource[], width: number, 
   }
 }
 
+function assertSourceAddresses(sources: DashboardSource[], svg: string, width: number, height: number): void {
+  const addresses = [...svg.matchAll(/<text data-source-address="true" aria-label="Public source address: ([^"]+)" x="([\d.]+)" y="([\d.]+)" text-anchor="(start|end)" fill="#[0-9a-f]+" font-size="([\d.]+)">([^<]*)<\/text>/g)]
+    .map(([, label, xText, yText, anchor, sizeText, text]) => ({ label: decodeSvgTextOnce(label!), x: Number(xText), y: Number(yText), anchor, size: Number(sizeText), text: decodeSvgTextOnce(text!) }));
+  const expected = sources.map(sourcePublicAddress).filter((address): address is string => Boolean(address));
+  assert.equal(addresses.length, expected.length, `${width}x${height} renders one safe address for each configured public source`);
+  assert.deepEqual(addresses.map((address) => address.label.replace("Public source address: ", "")).toSorted(), expected.toSorted(),
+    `${width}x${height} keeps each source's exact distinct public address in its accessible label`);
+  for (const address of addresses) {
+    const estimatedWidth = address.text.length * address.size * 0.58;
+    const estimatedLeft = address.anchor === "end" ? address.x - estimatedWidth : address.x;
+    const estimatedRight = address.anchor === "end" ? address.x : address.x + estimatedWidth;
+    assert.ok(address.text.length > 0 && estimatedLeft >= 0 && estimatedRight <= width,
+      `${width}x${height} displays the source address within the raster bounds`);
+    assert.ok(address.size >= 11, `${width}x${height} keeps the source address at a legible minimum font size`);
+    assert.doesNotMatch(address.label, /\/api\/|token=|#/, "source identity excludes provider APIs and sensitive URL parts");
+  }
+}
+
 type ServiceRowGeometry = { state: string; status: string; ariaLabel: string; y: number; fontSize: number; name: string };
 
 function wallboardServiceRowGeometry(svg: string): ServiceRowGeometry[] {
@@ -248,6 +268,7 @@ async function renderCardViewports(runtime: WorkerRasterRuntime, sources: Dashbo
       width, height, label: "synthetic regional cards" });
     outputs.push(output);
     await saveCapturePreview(`wallboard-healthy-${width}x${height}`, output);
+    assertSourceAddresses(sources, dashboardSVG(sources, width, height), width, height);
     assertWallboardCardTextFits(sources, width, height);
   }
   const kumaPair = sources.map((source) => ({ ...source, provider: "uptime-kuma" as const }));
@@ -275,8 +296,11 @@ async function renderComparisonViewports(runtime: WorkerRasterRuntime, cardOutpu
   const { sources, comparison } = buildComparisonFixture();
   const outputs: Buffer[] = [];
   for (const [width, height] of wallboardSizes) {
-    outputs.push(await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "comparison", comparison } },
-      width, height, label: "comparison" }));
+    const output = await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "comparison", comparison } },
+      width, height, label: "comparison" });
+    outputs.push(output);
+    assertSourceAddresses(sources, dashboardSVG(sources, width, height, { layout: "comparison", comparison }), width, height);
+    if (width === 1280) await saveCapturePreview("wallboard-comparison-healthy-1280x720", output);
   }
   assert.notDeepEqual(outputs[0], cardOutputs[0], "comparison layout is rasterized in the Worker renderer");
   assert.notDeepEqual(outputs[1], cardOutputs[1], "comparison layout stays rendered at 1280×720");
@@ -294,6 +318,7 @@ async function renderComparisonViewports(runtime: WorkerRasterRuntime, cardOutpu
 async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources: DashboardSource[], reference: Buffer): Promise<void> {
   const stateCases = [
     { name: "degraded", mutate: (sources: DashboardSource[]) => { sources[0]!.components[0]!.status = "degraded"; sources[0]!.status = "degraded"; } },
+    { name: "pending", mutate: (sources: DashboardSource[]) => { sources[0]!.components[0]!.status = "pending"; sources[0]!.status = "pending"; } },
     { name: "down", mutate: (sources: DashboardSource[]) => { sources[1]!.components[0]!.status = "down"; sources[1]!.status = "down"; } },
     { name: "maintenance", mutate: (sources: DashboardSource[]) => { sources[0]!.components[0]!.status = "maintenance"; sources[0]!.status = "maintenance"; } },
     { name: "unknown", mutate: (sources: DashboardSource[]) => { sources[1]!.components[0]!.status = "unknown"; sources[1]!.status = "unknown"; } },
@@ -310,6 +335,7 @@ async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources
       await saveCapturePreview(`wallboard-${scenario.name}-${width}x${height}`, output);
       assertWallboardCardTextFits(sources, width, height);
       const svg = dashboardSVG(sources, width, height);
+      assertSourceAddresses(sources, svg, width, height);
       if (scenario.name === "stale") {
         assertServiceRowsHaveIconClearance(svg, width, height, (row) => row.ariaLabel.includes("source data stale and unconfirmed"), "stale");
       }
@@ -336,6 +362,7 @@ async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources
       width, height, label: `mixed synthetic incident ${width}x${height}` });
     assert.notDeepEqual(output, reference, `mixed incident is rendered in the real Worker raster at ${width}x${height}`);
     const svg = dashboardSVG(mixed, width, height);
+    assertSourceAddresses(mixed, svg, width, height);
     assertWallboardCardTextFits(mixed, width, height);
     assertServiceRowsHaveIconClearance(svg, width, height,
       (row) => row.status === "Down" || row.status === "Degraded" || row.status === "Unknown", "mixed incident");
@@ -347,6 +374,17 @@ async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources
     } else {
       await saveCapturePreview(`wallboard-mixed-incident-${width}x${height}`, output);
     }
+  }
+  const longHost = `${Array.from({ length: 6 }, (_, index) => `synthetic-long-region-${index}-example`).join(".")}.example.org`;
+  const longSources = [
+    { ...syntheticRegion("long-statuspage", "atlassian-statuspage", 1), hostname: longHost },
+    { ...syntheticRegion("long-kuma", "uptime-kuma", 1), hostname: longHost, slug: "long-public-status-page-0123456789-abcdefghijklmnopqrstuvwxyz-0123456789" },
+  ];
+  for (const [width, height] of [[1920, 1080], [1280, 720], [640, 360]] as const) {
+    const output = await renderWorkerPNG({ ...runtime, payload: { sources: longSources, width, height, display: { layout: "cards" } },
+      width, height, label: `long synthetic public source address ${width}x${height}` });
+    assert.notDeepEqual(output, reference, `long public addresses render through the Worker at ${width}x${height}`);
+    assertSourceAddresses(longSources, dashboardSVG(longSources, width, height), width, height);
   }
 }
 

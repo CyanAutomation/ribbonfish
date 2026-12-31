@@ -1,6 +1,6 @@
 import { healthLabel, type DashboardComparison, type DashboardSource, type Health } from "./model.ts";
 import { dashboardColors } from "./render-health.ts";
-import { dashboardLayoutTokens, shortRegionHeading, svgHealthGlyph, svgText, truncateText } from "./render-components.ts";
+import { dashboardLayoutTokens, shortRegionHeading, svgHealthGlyph, svgSourceAddress, svgText, truncateText } from "./render-components.ts";
 
 const cellSurface = dashboardLayoutTokens.raised;
 const cellBorder = dashboardLayoutTokens.border;
@@ -121,12 +121,10 @@ export function renderComparisonGrid(input: {
     const columnX = x + labelWidth + index * sourceWidth;
     const name = truncateAtWidth(shortRegionHeading(source.displayName), sourceWidth - padX * 2, titleSize);
     const freshness = sourceFreshness(source);
-    const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
     const timestamp = formatClock(sourceTimestamp(source));
-    const identitySize = Math.max(12, 14 * scale);
     const freshnessSize = Math.max(12, 13 * scale);
     result += `<text x="${columnX + padX}" y="${top + 22 * scale}" fill="${foreground}" font-size="${titleSize}" font-weight="700">${svgText(name)}</text>`;
-    result += `<text x="${columnX + padX}" y="${top + 43 * scale}" fill="${muted}" font-size="${identitySize}">${svgText(provider)}</text>`;
+    result += svgSourceAddress({ x: columnX + padX, y: top + 43 * scale, width: sourceWidth - padX * 2, scale, source, compact: scale < 0.8 });
     result += `<text x="${columnX + padX}" y="${top + 63 * scale}" fill="${freshness.color}" font-size="${freshnessSize}" font-weight="700">${svgText(freshness.label)}${timestamp ? ` · last success ${svgText(timestamp)}` : ""}</text>`;
   });
 
