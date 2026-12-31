@@ -1,6 +1,6 @@
 import { healthLabel, type DashboardComparison, type DashboardSource, type Health } from "./model.ts";
 import { dashboardColors } from "./render-health.ts";
-import { dashboardLayoutTokens, svgText, truncateText } from "./render-components.ts";
+import { dashboardLayoutTokens, shortRegionHeading, svgHealthGlyph, svgSourceAddress, svgText, truncateText } from "./render-components.ts";
 
 const cellSurface = dashboardLayoutTokens.raised;
 const cellBorder = dashboardLayoutTokens.border;
@@ -25,21 +25,21 @@ function serviceComponent(source: DashboardSource, componentID: string) {
 
 function staleCellState(component: ReturnType<typeof serviceComponent>) {
   const last = component ? ` · last: ${healthLabel[component.status] ?? healthLabel.unknown}` : "";
-  return { label: `Unconfirmed${last}`, color: dashboardColors.stale };
+  return { label: `Unconfirmed${last}`, color: dashboardColors.stale, glyphState: "stale" };
 }
 
 function healthyCellState(component: NonNullable<ReturnType<typeof serviceComponent>>) {
   const status = component.status as Health;
-  return { label: healthLabel[status] ?? healthLabel.unknown, color: dashboardColors[status] ?? dashboardColors.unknown };
+  return { label: healthLabel[status] ?? healthLabel.unknown, color: dashboardColors[status] ?? dashboardColors.unknown, glyphState: status };
 }
 
 function cellState(source: DashboardSource, componentID: string | undefined) {
-  if (!componentID) return { label: "Not mapped", color: dashboardColors.unknown };
-  if (source.disabled) return { label: "Disabled", color: dashboardColors.unknown };
-  if (source.freshness === "unavailable") return { label: "Feed unavailable", color: dashboardColors.stale };
+  if (!componentID) return { label: "Not mapped", color: dashboardColors.unknown, glyphState: "unknown" };
+  if (source.disabled) return { label: "Disabled", color: dashboardColors.unknown, glyphState: "unknown" };
+  if (source.freshness === "unavailable") return { label: "Feed unavailable", color: dashboardColors.stale, glyphState: "unavailable" };
   const component = serviceComponent(source, componentID);
   if (source.freshness === "stale") return staleCellState(component);
-  if (!component) return { label: "Missing service", color: dashboardColors.unknown };
+  if (!component) return { label: "Missing service", color: dashboardColors.unknown, glyphState: "unknown" };
   return healthyCellState(component);
 }
 
@@ -119,15 +119,12 @@ export function renderComparisonGrid(input: {
   result += `<text x="${x + padX}" y="${top + headerHeight * 0.68}" fill="${muted}" font-size="${titleSize}" font-weight="700">SERVICE</text>`;
   sources.forEach((source, index) => {
     const columnX = x + labelWidth + index * sourceWidth;
-    const name = truncateAtWidth(source.displayName, sourceWidth - padX * 2, titleSize);
+    const name = truncateAtWidth(shortRegionHeading(source.displayName), sourceWidth - padX * 2, titleSize);
     const freshness = sourceFreshness(source);
-    const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
-    const hostname = source.hostname ?? "Public status page";
     const timestamp = formatClock(sourceTimestamp(source));
-    const identitySize = Math.max(12, 14 * scale);
     const freshnessSize = Math.max(12, 13 * scale);
     result += `<text x="${columnX + padX}" y="${top + 22 * scale}" fill="${foreground}" font-size="${titleSize}" font-weight="700">${svgText(name)}</text>`;
-    result += `<text x="${columnX + padX}" y="${top + 43 * scale}" fill="${muted}" font-size="${identitySize}">${svgText(truncateAtWidth(`${provider} · ${hostname}`, sourceWidth - padX * 2, identitySize))}</text>`;
+    result += svgSourceAddress({ x: columnX + padX, y: top + 43 * scale, width: sourceWidth - padX * 2, scale, source, compact: scale < 0.8 });
     result += `<text x="${columnX + padX}" y="${top + 63 * scale}" fill="${freshness.color}" font-size="${freshnessSize}" font-weight="700">${svgText(freshness.label)}${timestamp ? ` · last success ${svgText(timestamp)}` : ""}</text>`;
   });
 
@@ -150,13 +147,14 @@ export function renderComparisonGrid(input: {
         const columnX = x + labelWidth + sourceIndex * sourceWidth;
         const componentID = Object.hasOwn(row.component_ids, source.id) ? row.component_ids[source.id] : undefined;
         const state = cellState(source, componentID);
-        const iconX = columnX + padX + 5 * scale;
+        const iconSize = Math.max(16, Math.min(cellSize * 0.92, 26 * scale));
+        const iconX = columnX + padX + iconSize / 2;
         const iconY = rowTop + rowHeight * 0.5;
-        const circleSize = Math.max(5, Math.min(cellSize * 0.24, 8 * scale));
-        const cellTextWidth = sourceWidth - padX * 2 - 22 * scale;
+        const cellTextX = columnX + padX + iconSize + 8 * scale;
+        const cellTextWidth = sourceWidth - padX * 2 - iconSize - 8 * scale;
         const label = truncateAtWidth(state.label, cellTextWidth, cellSize);
-        result += `<circle cx="${iconX}" cy="${iconY}" r="${circleSize}" data-comparison-status-dot="true" fill="${state.color}"/>`;
-        result += `<text x="${columnX + padX + 16 * scale}" y="${cellBaseline}" data-comparison-cell-status="true" fill="${state.color}" font-size="${cellSize}" font-weight="700">${svgText(label)}</text>`;
+        result += `<g data-comparison-status-glyph="${svgText(state.glyphState)}">${svgHealthGlyph(iconX, iconY, iconSize, state.glyphState)}</g>`;
+        result += `<text x="${cellTextX}" y="${cellBaseline}" data-comparison-cell-status="true" fill="${state.color}" font-size="${cellSize}" font-weight="700">${svgText(label)}</text>`;
       });
       result += `<path d="M ${x} ${rowTop + rowHeight} H ${x + width}" stroke="${cellBorder}" stroke-width="${strokeWidth}"/>`;
       rowTop += rowHeight;

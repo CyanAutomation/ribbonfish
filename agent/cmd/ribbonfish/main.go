@@ -452,6 +452,7 @@ func runDeviceEnrollmentLoop(ctx context.Context, syncURL, deviceID string, key 
 			if ctx.Err() != nil {
 				return nil
 			}
+			pairing.SetConnectivity(display.ManagementUnavailable)
 			logger.Warn("automatic enrollment request failed; retrying", "error", err)
 			if !waitForContext(ctx, retryDelay) {
 				return nil
@@ -464,6 +465,7 @@ func runDeviceEnrollmentLoop(ctx context.Context, syncURL, deviceID string, key 
 			continue
 		}
 		retryDelay = 5 * time.Second
+		pairing.SetConnectivity(display.ManagementReachable)
 		if status.Status != lastStatus {
 			switch status.Status {
 			case "pending":

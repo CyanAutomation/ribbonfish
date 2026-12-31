@@ -1,6 +1,6 @@
 import { Resvg, initWasm } from "@resvg/resvg-wasm";
 import { healthLabel, overallHealth, type DashboardDisplayModel, type DashboardSource, type Health } from "./model.ts";
-import { dashboardLayoutMetrics, dashboardLayoutTokens, historyLegendMetrics, maintenanceAgendaMetrics, svgEventPanel, svgHealthGlyph, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgStatusBadge, svgStatusBadgeWidth, svgText, type SvgDashboardEvent, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
+import { dashboardLayoutMetrics, dashboardLayoutTokens, historyLegendMetrics, maintenanceAgendaMetrics, shortRegionHeading, svgEventPanel, svgHealthGlyph, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgStatusBadge, svgStatusBadgeWidth, svgText, type SvgDashboardEvent, type SvgMaintenanceAgendaEvent } from "./render-components.ts";
 import { renderCard, sourceHasHistoryStrip } from "./render-card.ts";
 import { dashboardColors, healthOrder, sourceHealth } from "./render-health.ts";
 import { renderComparisonGrid } from "./render-comparison.ts";
@@ -74,7 +74,7 @@ function mergeMaintenanceRecords(records: MaintenanceSourceRecord[]): SvgMainten
   const fetchedAt: string[] = [];
   const scheduledUntil: string[] = [];
   for (const { source, maintenance } of records) {
-    sources.add(source.displayName);
+    sources.add(shortRegionHeading(source.displayName));
     const componentNames = maintenance.componentNames?.length
       ? maintenance.componentNames
       : source.components.filter((component) => !component.isGroup && component.status === "maintenance").map((component) => component.name);
@@ -383,7 +383,7 @@ function dashboardIncidentEvents(sources: DashboardSource[]): SvgDashboardEvent[
   const rank: Record<string, number> = { critical: 0, major: 1, minor: 2, none: 3 };
   const events = sources.flatMap((source, sourceIndex) => activeIncidents(source).map((incident, incidentIndex) => ({
     kind: "Incident" as const,
-    name: `${source.displayName}: ${incident.name}`,
+    name: `${shortRegionHeading(source.displayName)}: ${incident.name}`,
     status: incident.status,
     impact: incident.impact,
     color: incident.impact.toLowerCase() === "critical" || incident.impact.toLowerCase() === "major" ? dashboardColors.down : dashboardColors.degraded,

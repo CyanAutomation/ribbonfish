@@ -225,7 +225,7 @@ function emptyRequestStats(): FetchTelemetry { return { requestCount: 0, notModi
 function staleSource(config: SourceConfig, fetchedAt: string, error: unknown, requestStats: FetchTelemetry): DashboardSource {
   const retryable = error instanceof StatusApiError && error.retryable;
   return { id: config.id, provider: config.provider, displayName: config.display_name.slice(0, 100), fetchedAt,
-    hostname: config.hostname, lastAttemptAt: fetchedAt,
+    hostname: config.hostname, ...(config.provider === "uptime-kuma" ? { slug: config.slug } : {}), lastAttemptAt: fetchedAt,
     ...(retryable ? { consecutiveFailures: 1, retryAfterAt: retryAfter(1, new Date(fetchedAt), true, error.retryAfterAt), retryableError: true } : {}),
     freshness: "unavailable", status: "stale", statusDescription: "Status source unavailable", components: [], incidents: [], maintenance: [],
     sourceKey: sourceKey(config), requestStats,
@@ -241,6 +241,7 @@ function retainedSource(config: SourceConfig, attemptedAt: string, error: unknow
     provider: config.provider,
     displayName: safeText(config.display_name),
     hostname: config.hostname,
+    ...(config.provider === "uptime-kuma" ? { slug: config.slug } : {}),
     sourceKey: sourceKey(config),
     freshness: "stale",
     status: "stale",
@@ -263,6 +264,8 @@ function cachedSource(config: SourceConfig, previous: DashboardSource, requestSt
     ...previous,
     id: config.id,
     displayName: safeText(config.display_name),
+    hostname: config.hostname,
+    ...(config.provider === "uptime-kuma" ? { slug: config.slug } : {}),
     requestStats,
     ...(staleByAge ? { freshness: "stale" as const, status: "stale" as const,
       lastKnownStatus: previous.lastKnownStatus ?? previous.status,
@@ -292,6 +295,7 @@ function freshSource(context: SourceFetchContext, data: FreshSourceData): Dashbo
     provider: context.config.provider,
     displayName: safeText(context.config.display_name),
     hostname: context.config.hostname,
+    ...(context.config.provider === "uptime-kuma" ? { slug: context.config.slug } : {}),
     sourceKey: context.key,
     fetchedAt: context.fetchedAt,
     freshness: "fresh",
@@ -720,7 +724,7 @@ async function fetchStatuspageSource(context: SourceFetchContext): Promise<Dashb
   });
 }
 
-export interface FetchSourceOptions {
+interface FetchSourceOptions {
   requestScheduler?: HostRequestScheduler;
   captureIntervalSeconds?: number;
 }

@@ -106,6 +106,7 @@ export interface DashboardSource {
   provider: Provider;
   displayName: string;
   hostname?: string;
+  slug?: string;
   sourceKey?: string;
   fetchedAt: string;
   lastAttemptAt?: string;
