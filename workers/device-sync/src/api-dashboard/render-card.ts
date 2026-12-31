@@ -9,7 +9,9 @@ import {
   svgServiceRow,
   shortRegionHeading,
   svgSourceAddress,
+  sourcePublicAddress,
   svgSourceNotice,
+  svgSourceNoticeHeight,
   svgStatusLabel,
   svgHistoryAxis,
   svgText,
@@ -59,6 +61,20 @@ type CardLayout = CardProps & {
   statusTextX: number;
   statusDotX: number;
   titleMaxChars: number;
+  fullHeaderMetrics?: FullCardHeaderMetrics;
+};
+
+type FullCardHeaderMetrics = {
+  provider: string;
+  freshnessX: number;
+  stacked: boolean;
+  freshnessText: string;
+  freshnessY: number;
+  statusY: number;
+  statusDotY: number;
+  headerBottom: number;
+  noticeY: number;
+  contentOffset: number;
 };
 
 type CardRowsFit = {
@@ -77,6 +93,7 @@ type CardRowsFitInput = Pick<CardProps, "source" | "width" | "height" | "scale">
   serviceRows: ServiceDisplayRow[];
   eventAreaHeight: number;
   hasDetails: boolean;
+  fullHeaderMetrics?: FullCardHeaderMetrics;
 };
 
 function formatClock(value: string | null | undefined): string | undefined {
@@ -534,6 +551,17 @@ function cardContentOffset(source: DashboardSource, width: number, scale: number
   return width < scale * 520 ? 140 : 120;
 }
 
+function staleNoticeDetails(source: DashboardSource, sourceStatusLabel: string): string[] {
+  return [sourceStatusLabel, lastSuccessfulCheck(source), source.error]
+    .filter((detail): detail is string => typeof detail === "string");
+}
+
+function unavailableNoticeDetails(source: DashboardSource, sourceStatusLabel: string): string[] {
+  const lastSuccessful = lastSuccessfulUpdate(source);
+  return [sourceStatusLabel, source.error, "Service status cannot be confirmed", lastSuccessful ? `Last successful feed data ${lastSuccessful}` : undefined]
+    .filter((detail): detail is string => typeof detail === "string");
+}
+
 function minimumServiceRowHeight(source: DashboardSource, compact: boolean, scale: number): number {
   if (source.provider === "atlassian-statuspage" || source.freshness !== "fresh" || source.disabled) return Math.max(24, scale * 36);
   return scale * (compact ? 24 : 20);
@@ -575,7 +603,7 @@ function rowsAtCardSpace(input: CardRowsFitInput, availableContentHeight: number
 
 function fitCardRows(input: CardRowsFitInput): CardRowsFit {
   const { height, scale, eventAreaHeight, hasDetails } = input;
-  const contentOffset = cardContentOffset(input.source, input.width, scale, input.compact);
+  const contentOffset = input.fullHeaderMetrics?.contentOffset ?? cardContentOffset(input.source, input.width, scale, input.compact);
   const availableContentHeight = height - scale * contentOffset - eventAreaHeight - scale * (hasDetails ? 20 : 8);
   let rowSpace = Math.max(0, availableContentHeight);
   let fit = rowsAtCardSpace(input, availableContentHeight, rowSpace);
@@ -603,9 +631,10 @@ function buildCardLayout(props: CardProps): CardLayout {
   const visibleEvents = events.slice(0, 3);
   const eventAreaHeight = visibleEvents.length && !compact ? s(18 + visibleEvents.length * 54) : 0;
   const hasDetails = serviceRows.some((row) => row.kind === "service" || row.kind === "empty" || row.kind === "summary");
-  const fit = fitCardRows({ source, width, height, scale, pad, compact, services, serviceRows, eventAreaHeight, hasDetails });
-  const contentY = y + s(fit.contentOffset) + s(8);
   const sourceStatusLabel = cardSourceStatusLabel(source, compact);
+  const fullHeaderMetrics = compact ? undefined : fullCardHeaderMetrics({ source, x, y, width, scale, pad, sourceStatusLabel });
+  const fit = fitCardRows({ source, width, height, scale, pad, compact, services, serviceRows, eventAreaHeight, hasDetails, fullHeaderMetrics });
+  const contentY = y + s(fit.contentOffset) + s(8);
   const statusDotRadius = sourceStatusGlyphRadius(source, scale);
   const statusGap = Math.max(6, s(6));
   const statusTextX = left + statusDotRadius + statusGap;
@@ -617,16 +646,51 @@ function buildCardLayout(props: CardProps): CardLayout {
   return { ...props, health, compact, pad, left, services, hasParentGroups, serviceRows, events, visibleEvents,
     eventAreaHeight, hasDetails, contentY, lineHeight: fit.lineHeight, visibleRows: fit.visibleRows,
     hiddenServices: fit.hiddenServices, hiddenGroups: fit.hiddenGroups, rowTextScale, overflowLines: fit.overflowLines, showIndividualHistory,
-    sourceStatusLabel, statusTextX, statusDotX, titleMaxChars };
+    sourceStatusLabel, statusTextX, statusDotX, titleMaxChars, fullHeaderMetrics };
 }
 
 function sourceStatusGlyphRadius(source: DashboardSource, scale: number): number {
   return source.provider === "atlassian-statuspage" ? Math.max(7, scale * 9) : Math.max(4, scale * 7);
 }
 
+function fullCardHeaderBottom(input: { source: DashboardSource; y: number; scale: number; statusY: number; statusDotY: number; freshnessY: number }): number {
+  const { source, y, scale, statusY, statusDotY, freshnessY } = input;
+  const bottoms = [y + scale * (84 + 17 * 0.25)];
+  if (sourcePublicAddress(source)) bottoms.push(y + scale * 60 + Math.max(12, scale * 16) * 0.25);
+  if (!(source.provider === "uptime-kuma" && source.freshness !== "fresh")) {
+    const radius = sourceStatusGlyphRadius(source, scale);
+    const fontSize = Math.max(13, scale * 16);
+    bottoms.push(Math.max(statusDotY + radius, statusY + fontSize * 0.25));
+    bottoms.push(Math.max(freshnessY + fontSize * 0.25, freshnessY + scale * 2.5));
+  }
+  return Math.max(...bottoms);
+}
+
+function fullCardNoticeMetrics(source: DashboardSource, sourceStatusLabel: string, y: number, scale: number, headerBottom: number, gap: number): { noticeY: number; contentBottom: number } {
+  if (source.freshness === "stale") {
+    const noticeY = Math.max(y + scale * 84, headerBottom + gap);
+    return { noticeY, contentBottom: noticeY + svgSourceNoticeHeight(scale, staleNoticeDetails(source, sourceStatusLabel)) };
+  }
+  if (source.freshness === "unavailable") {
+    const noticeY = Math.max(y + scale * 124, headerBottom + gap);
+    return { noticeY, contentBottom: noticeY + svgSourceNoticeHeight(scale, unavailableNoticeDetails(source, sourceStatusLabel), true) };
+  }
+  return { noticeY: y, contentBottom: headerBottom };
+}
+
+function fullCardFirstRowRise(source: DashboardSource, scale: number): number {
+  const glyphSize = source.provider === "atlassian-statuspage" ? Math.max(18, scale * 28) : Math.max(16, scale * 22);
+  return Math.max(scale * 7 + glyphSize / 2, scale * 1.35 * 20 * 0.8);
+}
+
+function fullCardContentOffset(source: DashboardSource, width: number, y: number, scale: number, bottomAnchor: number, gap: number, firstRowRise: number): number {
+  const minimumContentOffset = (bottomAnchor + gap + firstRowRise - y) / scale - 8;
+  return Math.max(cardContentOffset(source, width, scale, false), minimumContentOffset);
+}
+
 function renderFullCardHeader(layout: CardLayout): string {
   const { source, y, scale, left, health, statusDotX } = layout;
-  const metrics = fullCardHeaderMetrics(layout);
+  const metrics = layout.fullHeaderMetrics!;
   let svg = svgSourceAddress({ x: left, y: y + scale * 60, width: layout.width - layout.pad * 2, scale, source });
   svg += svgProviderLabel(left, y + scale * 84, scale, metrics.provider);
   if (source.provider === "uptime-kuma" && source.freshness !== "fresh") return svg;
@@ -637,8 +701,8 @@ function renderFullCardHeader(layout: CardLayout): string {
   return svg;
 }
 
-function fullCardHeaderMetrics(layout: CardLayout) {
-  const { source, x, y, width, scale, pad } = layout;
+function fullCardHeaderMetrics(input: Pick<CardProps, "source" | "x" | "y" | "width" | "scale"> & { pad: number; sourceStatusLabel: string }): FullCardHeaderMetrics {
+  const { source, x, y, width, scale, pad, sourceStatusLabel } = input;
   const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
   const freshnessText = freshnessLabel(source);
   const freshnessTextWidth = freshnessText.length * Math.max(scale * 9, 7.5);
@@ -647,7 +711,13 @@ function fullCardHeaderMetrics(layout: CardLayout) {
   const freshnessY = y + scale * (stacked ? 104 : 84);
   const statusY = y + scale * (stacked ? 128 : 108);
   const statusDotY = y + scale * (stacked ? 122 : 102);
-  return { provider, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY };
+  const headerBottom = fullCardHeaderBottom({ source, y, scale, statusY, statusDotY, freshnessY });
+  const gap = Math.max(10, scale * 10);
+  const notice = fullCardNoticeMetrics(source, sourceStatusLabel, y, scale, headerBottom, gap);
+  const firstRowRise = fullCardFirstRowRise(source, scale);
+  const contentOffset = fullCardContentOffset(source, width, y, scale, notice.contentBottom, gap, firstRowRise);
+  const { noticeY } = notice;
+  return { provider, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY, headerBottom, noticeY, contentOffset };
 }
 
 function renderCardHeader(layout: CardLayout): string {
@@ -835,17 +905,14 @@ function renderFreshnessContextNotice(layout: CardLayout): string | undefined {
 }
 
 function renderUnavailableSourceNotice(layout: CardLayout): string {
-  const lastSuccessful = lastSuccessfulUpdate(layout.source);
-  const details = [layout.sourceStatusLabel, layout.source.error, "Service status cannot be confirmed", lastSuccessful ? `Last successful feed data ${lastSuccessful}` : undefined]
-    .filter((detail): detail is string => typeof detail === "string");
-  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
+  const details = unavailableNoticeDetails(layout.source, layout.sourceStatusLabel);
+  return svgSourceNotice({ x: layout.left, y: layout.fullHeaderMetrics?.noticeY ?? layout.y + layout.scale * 124, width: layout.width - layout.pad * 2, scale: layout.scale,
     title: "Monitoring feed unavailable", detail: details, color: colors.stale, unavailable: true });
 }
 
 function renderStaleSourceNotice(layout: CardLayout): string {
-  const details = [layout.sourceStatusLabel, lastSuccessfulCheck(layout.source), layout.source.error]
-    .filter((detail): detail is string => typeof detail === "string");
-  return svgSourceNotice({ x: layout.left, y: layout.y + layout.scale * 84, width: layout.width - layout.pad * 2, scale: layout.scale,
+  const details = staleNoticeDetails(layout.source, layout.sourceStatusLabel);
+  return svgSourceNotice({ x: layout.left, y: layout.fullHeaderMetrics?.noticeY ?? layout.y + layout.scale * 84, width: layout.width - layout.pad * 2, scale: layout.scale,
     title: "Service data is stale; health unconfirmed", detail: details, color: colors.stale });
 }
 

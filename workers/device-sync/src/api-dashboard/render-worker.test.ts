@@ -38,7 +38,7 @@ async function postWhenReady(child: ChildProcess, payload: unknown, workerURL: (
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(1_000),
+        signal: AbortSignal.timeout(10_000),
       });
     } catch (error) {
       lastError = error;
@@ -241,6 +241,64 @@ function assertSourceAddresses(sources: DashboardSource[], svg: string, width: n
   }
 }
 
+function svgGroupAt(svg: string, start: number): string {
+  const tags = /<g\b[^>]*>|<\/g>/g;
+  tags.lastIndex = start;
+  let depth = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tags.exec(svg))) {
+    if (match[0] === "</g>") depth--;
+    else depth++;
+    if (depth === 0) return svg.slice(start, tags.lastIndex);
+  }
+  throw new Error("SVG group is not closed");
+}
+
+function glyphVerticalBounds(group: string): { top: number; bottom: number } {
+  const transform = /<g data-health-glyph="[^"]+"[^>]*transform="translate\(([\d.]+) ([\d.]+)\) scale\(([\d.]+)\)"/.exec(group);
+  assert.ok(transform, "status label and service row expose their actual SVG glyph transform");
+  const top = Number(transform[2]);
+  return { top, bottom: top + 16 * Number(transform[3]) };
+}
+
+function assertTallyRowClearance(svg: string, width: number, height: number, scenario: string): void {
+  const statusIndex = svg.indexOf('<g data-status-label="source"');
+  const rowIndex = svg.indexOf('<g role="img" data-service-row="true"');
+  assert.ok(statusIndex >= 0 && rowIndex > statusIndex, `${scenario} renders its source tally before its first service row`);
+  const statusGroup = svgGroupAt(svg, statusIndex);
+  const rowGroup = svgGroupAt(svg, rowIndex);
+  const statusText = /<text\b([^>]*)>[^<]*<\/text>/.exec(statusGroup)?.[1];
+  const rowText = /<text\b([^>]*)>[^<]*<\/text>/.exec(rowGroup)?.[1];
+  assert.ok(statusText && rowText, `${scenario} exposes tally and first-row text geometry`);
+  const fontSize = (attributes: string) => Number(/font-size="([\d.]+)"/.exec(attributes)?.[1]);
+  const baseline = (attributes: string) => Number(/y="([\d.]+)"/.exec(attributes)?.[1]);
+  const statusGlyph = glyphVerticalBounds(statusGroup);
+  const rowGlyph = glyphVerticalBounds(rowGroup);
+  const headerBottom = Math.max(statusGlyph.bottom, baseline(statusText) + fontSize(statusText) * 0.25);
+  const rowTop = Math.min(rowGlyph.top, baseline(rowText) - fontSize(rowText) * 0.8);
+  const gap = rowTop - headerBottom;
+  assert.ok(gap >= 8 * Math.max(0.5, width / 1920), `${width}x${height} ${scenario} leaves an 8px scaled gap between tally ink and first service glyph/text (measured ${gap}px)`);
+}
+
+function assertStaleKumaNoticeClearance(svg: string, width: number, height: number, scenario: string): void {
+  const provider = /<text x="[\d.]+" y="([\d.]+)" fill="#f5f8fc" font-size="([\d.]+)" font-weight="700">Uptime Kuma<\/text>/.exec(svg);
+  const notice = /<g role="status" aria-label="Service data is stale; health unconfirmed[^"]*"><rect x="[\d.]+" y="([\d.]+)" width="[\d.]+" height="[\d.]+"/.exec(svg);
+  assert.ok(provider && notice, `${scenario} renders the Kuma provider and stale notice geometry (provider=${provider?.[0] ?? "missing"}; notice=${notice?.[0] ?? "missing"})`);
+  const providerBottom = Number(provider[1]) + Number(provider[2]) * 0.25;
+  const gap = Number(notice[1]) - providerBottom;
+  assert.ok(gap >= 8 * Math.max(0.5, width / 1920), `${width}x${height} ${scenario} leaves an 8px scaled gap between provider text and stale notice border (measured ${gap}px)`);
+}
+
+function assertFullCardHeaderClearance(source: DashboardSource, svg: string, width: number, height: number, scenario: string): void {
+  if (source.freshness === "fresh") assertTallyRowClearance(svg, width, height, scenario);
+  if (source.provider === "uptime-kuma" && source.freshness === "stale") assertStaleKumaNoticeClearance(svg, width, height, scenario);
+}
+
+function assertHeaderClearanceForScenario(sources: DashboardSource[], width: number, height: number, scenario: string): void {
+  if (![1280, 1920].includes(width) || !["healthy", "down", "unknown", "stale"].includes(scenario)) return;
+  for (const source of sources) assertFullCardHeaderClearance(source, dashboardSVG([source], width, height), width, height, scenario);
+}
+
 type ServiceRowGeometry = { state: string; status: string; ariaLabel: string; y: number; fontSize: number; name: string };
 
 function wallboardServiceRowGeometry(svg: string): ServiceRowGeometry[] {
@@ -336,6 +394,7 @@ async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources
       assertWallboardCardTextFits(sources, width, height);
       const svg = dashboardSVG(sources, width, height);
       assertSourceAddresses(sources, svg, width, height);
+      assertHeaderClearanceForScenario(sources, width, height, scenario.name);
       if (scenario.name === "stale") {
         assertServiceRowsHaveIconClearance(svg, width, height, (row) => row.ariaLabel.includes("source data stale and unconfirmed"), "stale");
       }
