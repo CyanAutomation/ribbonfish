@@ -5,7 +5,7 @@ export const dashboardLayoutTokens = {
   raised: "#202d40",
   rowAlternate: "#1a2d48",
   group: "#172a45",
-  border: "#627d9e",
+  border: "#566e8c",
   text: "#f4f7fa",
   muted: "#b8c3cc",
   subtle: "#95a1aa",
@@ -29,6 +29,13 @@ export function svgText(value: string): string {
 
 export function truncateText(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, Math.max(0, max - 3))}...` : value;
+}
+
+/** Removes a redundant generic status-page prefix while keeping configured region names. */
+export function shortRegionHeading(value: string): string {
+  const normalized = value.trim().replace(/\s+/g, " ");
+  const shortened = normalized.replace(/^(?:(?:Atlassian\s+)?Status\s*Page|Statuspage)\s*(?:[:|–—-]\s*)?/i, "").trim();
+  return shortened || normalized;
 }
 
 export function svgStatusDot(cx: number, cy: number, radius: number, color: string): string {
@@ -128,17 +135,18 @@ export function svgPanel(x: number, y: number, width: number, height: number, sc
 }
 
 export function svgStatusBadge(x: number, y: number, width: number, height: number, scale: number, label: string, color: string): string {
-  const fontSize = Math.max(12, 20 * scale);
-  const textX = x + 56 * scale;
-  const maxCharacters = Math.max(6, Math.floor((width - 72 * scale) / (fontSize * 0.58)));
+  const fontSize = Math.max(13, 22 * scale);
+  const iconSize = Math.max(14, 20 * scale);
+  const textX = x + 60 * scale;
+  const maxCharacters = Math.max(6, Math.floor((width - 78 * scale) / (fontSize * 0.58)));
   const shownLabel = truncateText(label, maxCharacters);
   const baseline = y + height / 2 + fontSize * 0.35;
-  return `<g role="status" aria-label="${svgText(label)}" data-health-badge="true"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="${dashboardLayoutTokens.panel}" stroke="${svgText(color)}" stroke-width="${2 * scale}"/>${svgHealthGlyph(x + 34 * scale, y + height / 2, 18 * scale, label)}<text x="${textX}" y="${baseline}" fill="${svgText(color)}" font-family="Ribbon Sans" font-size="${fontSize}" font-weight="700">${svgText(shownLabel)}</text></g>`;
+  return `<g role="status" aria-label="${svgText(label)}" data-health-badge="true"><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${18 * scale}" fill="${dashboardLayoutTokens.panel}" stroke="${svgText(color)}" stroke-width="${2 * scale}"/>${svgHealthGlyph(x + 34 * scale, y + height / 2, iconSize, label)}<text x="${textX}" y="${baseline}" fill="${svgText(color)}" font-family="Ribbon Sans" font-size="${fontSize}" font-weight="700">${svgText(shownLabel)}</text></g>`;
 }
 
 export function svgStatusBadgeWidth(label: string, scale: number, preferredWidth: number, availableWidth: number): number {
-  const fontSize = Math.max(12, 20 * scale);
-  const requiredWidth = Math.ceil(72 * scale + label.length * fontSize * 0.62);
+  const fontSize = Math.max(13, 22 * scale);
+  const requiredWidth = Math.ceil(84 * scale + label.length * fontSize * 0.62);
   return Math.min(availableWidth, Math.max(preferredWidth, requiredWidth));
 }
 
@@ -150,6 +158,11 @@ export function svgFreshnessBadge(x: number, y: number, scale: number, label: st
 /** Provider identity kept visible in every source card header. */
 export function svgProviderIdentity(x: number, y: number, scale: number, provider: string, hostname: string): string {
   return `<text x="${x}" y="${y}" fill="#d0dbea" font-size="${17 * scale}"><tspan fill="#f5f8fc" font-weight="700">${svgText(provider)}</tspan><tspan> | ${svgText(hostname)}</tspan></text>`;
+}
+
+/** Provider label for primary wallboard display, which keeps source hosts in metadata only. */
+export function svgProviderLabel(x: number, y: number, scale: number, provider: string): string {
+  return `<text x="${x}" y="${y}" fill="#f5f8fc" font-size="${17 * scale}" font-weight="700">${svgText(provider)}</text>`;
 }
 
 function serviceStatusShare(statusLabel: string): number {
@@ -165,7 +178,7 @@ function serviceHistoryLayout(history: HistoryPipState[] | undefined, scale: num
   return { width, labelFontSize: 0, labelReserve: 0, gap: scale * 12 };
 }
 
-type ServiceRowInput = { x: number; y: number; right: number; scale: number; textScale?: number; name: string; status: string; color: string; statusMeta?: string; glyphState?: string; staleOverlay?: "stale" | "unavailable"; ariaLabel?: string; compact?: boolean; showStatus?: boolean; history?: HistoryPipState[] };
+type ServiceRowInput = { x: number; y: number; right: number; scale: number; textScale?: number; name: string; status: string; color: string; statusMeta?: string; glyphState?: string; glyphSize?: number; staleOverlay?: "stale" | "unavailable"; ariaLabel?: string; compact?: boolean; showStatus?: boolean; history?: HistoryPipState[] };
 
 function serviceRowStatusLayout(input: ServiceRowInput) {
   const { x, right, scale, status, statusMeta, history } = input;
@@ -183,7 +196,7 @@ function serviceRowGeometry(input: ServiceRowInput, statusLabel: string, statusC
   const compact = input.compact ?? false;
   const textScale = input.textScale ?? scale;
   const historyLayout = serviceHistoryLayout(history, scale, compact);
-  const glyphSize = Math.max(16, scale * 22);
+  const glyphSize = input.glyphSize ?? Math.max(16, scale * 22);
   const glyphX = x + scale * 2;
   const textX = glyphX + glyphSize + scale * 8;
   const historyX = right - historyLayout.width;
@@ -210,7 +223,7 @@ export function svgServiceRow(input: ServiceRowInput): string {
   const { textScale, glyphSize, glyphX, glyphCenterX, textX, historyX, maxName, statusRight, historyLayout, shownStatus } = serviceRowTextLayout(input);
   const compact = input.compact ?? false;
   const accessibleLabel = serviceRowAccessibleLabel(input);
-  const row = [`<g role="img" aria-label="${svgText(accessibleLabel)}">`,
+  const row = [`<g role="img" data-service-row="true" data-service-state="${svgText(input.glyphState ?? status)}" data-service-status="${svgText(shownStatus)}" aria-label="${svgText(accessibleLabel)}">`,
     svgHealthGlyph(glyphCenterX, y - scale * 7, glyphSize, input.glyphState ?? status)];
   if (input.staleOverlay) row.push(svgHealthGlyph(glyphX + glyphSize * 0.8, y - scale * 15, Math.max(9, scale * 11), input.staleOverlay));
   row.push(`<text x="${textX}" y="${y}" fill="${dashboardLayoutTokens.text}" font-size="${textScale * (compact ? 14 : 20)}">${svgText(truncateText(name, maxName))}</text>`);

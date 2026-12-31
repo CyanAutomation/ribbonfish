@@ -5,8 +5,9 @@ import {
   svgCompactIncidentBadge,
   svgGroupSummary,
   svgPanel,
-  svgProviderIdentity,
+  svgProviderLabel,
   svgServiceRow,
+  shortRegionHeading,
   svgSourceNotice,
   svgStatusLabel,
   svgHistoryAxis,
@@ -334,6 +335,87 @@ function addGroupRows(
   }
 }
 
+function normalizedServiceIdentity(value: string): string {
+  return value.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function compareServiceIdentity(first: { name: string; id: string }, second: { name: string; id: string }): number {
+  const firstName = normalizedServiceIdentity(first.name);
+  const secondName = normalizedServiceIdentity(second.name);
+  return firstName < secondName ? -1 : firstName > secondName ? 1 : first.id.localeCompare(second.id);
+}
+
+type ServiceComponent = DashboardSource["components"][number];
+type ServiceParent = { id: string; name: string; order: number };
+type GroupedServiceParent = { parent: ServiceParent; children: ServiceComponent[]; priority: number };
+type UngroupedServiceGroup = [string, ServiceComponent[]];
+
+function compareKumaService(first: ServiceComponent, second: ServiceComponent): number {
+  return healthOrder(first.status) - healthOrder(second.status)
+    || (first.componentOrder ?? 0) - (second.componentOrder ?? 0)
+    || compareServiceIdentity(first, second);
+}
+
+function compareStatuspageParent(first: ServiceParent, second: ServiceParent): number {
+  return compareServiceIdentity(first, second);
+}
+
+function compareKumaParent(first: ServiceParent, second: ServiceParent): number {
+  return first.order - second.order;
+}
+
+function compareStatuspageParentRows(first: GroupedServiceParent, second: GroupedServiceParent): number {
+  return compareStatuspageParent(first.parent, second.parent);
+}
+
+function compareKumaParentRows(first: GroupedServiceParent, second: GroupedServiceParent): number {
+  return first.priority - second.priority || first.parent.order - second.parent.order
+    || first.parent.name.localeCompare(second.parent.name) || first.parent.id.localeCompare(second.parent.id);
+}
+
+function compareStatuspageRemaining(first: ServiceComponent, second: ServiceComponent): number {
+  return normalizedServiceIdentity(first.groupName ?? "Services").localeCompare(normalizedServiceIdentity(second.groupName ?? "Services"))
+    || compareServiceIdentity(first, second);
+}
+
+function compareKumaRemaining(first: ServiceComponent, second: ServiceComponent): number {
+  return (first.groupOrder ?? 0) - (second.groupOrder ?? 0) || compareKumaService(first, second);
+}
+
+function serviceGroupPriority(components: ServiceComponent[]): number {
+  return Math.min(...components.map((component) => healthOrder(component.status)));
+}
+
+function compareStatuspageServiceGroups(first: UngroupedServiceGroup, second: UngroupedServiceGroup): number {
+  return normalizedServiceIdentity(first[0]).localeCompare(normalizedServiceIdentity(second[0]));
+}
+
+function compareKumaServiceGroups(first: UngroupedServiceGroup, second: UngroupedServiceGroup): number {
+  return serviceGroupPriority(first[1]) - serviceGroupPriority(second[1])
+    || (first[1][0]?.groupOrder ?? 0) - (second[1][0]?.groupOrder ?? 0)
+    || first[0].localeCompare(second[0]);
+}
+
+const statuspageServiceOrdering = {
+  compareParent: compareStatuspageParent,
+  compareChild: compareServiceIdentity,
+  compareParentRows: compareStatuspageParentRows,
+  compareRemaining: compareStatuspageRemaining,
+  compareGroups: compareStatuspageServiceGroups,
+};
+
+const kumaServiceOrdering = {
+  compareParent: compareKumaParent,
+  compareChild: compareKumaService,
+  compareParentRows: compareKumaParentRows,
+  compareRemaining: compareKumaRemaining,
+  compareGroups: compareKumaServiceGroups,
+};
+
+function serviceOrderingFor(provider: DashboardSource["provider"]) {
+  return provider === "atlassian-statuspage" ? statuspageServiceOrdering : kumaServiceOrdering;
+}
+
 function compactKumaSummaryRows(source: DashboardSource): ServiceDisplayRow[] {
   const services = source.components.filter((component) => !component.isGroup);
   return [{ kind: "summary", count: services.length, components: services, label: "services", history: recentGroupChecks(services, source.fetchedAt) }];
@@ -347,32 +429,30 @@ function buildCardServiceRows(source: DashboardSource, showIndividualHistory: bo
 
 function buildServiceRows(source: DashboardSource, showIndividualHistory: boolean): ServiceDisplayRow[] {
   const services = source.components.filter((component) => !component.isGroup);
+  const ordering = serviceOrderingFor(source.provider);
   const parentGroups = (source.groups ?? source.components.filter((component) => component.isGroup)
     .map((component) => ({ id: component.id, name: component.name, order: component.groupOrder ?? component.componentOrder ?? 0 })))
-    .sort((a, b) => a.order - b.order);
+    .sort(ordering.compareParent);
   const rows: ServiceDisplayRow[] = [];
   const seenServices = new Set<string>();
   const groupedParents = parentGroups.map((parent) => {
     const children = services.filter((component) => component.groupId === parent.id || (!component.groupId && component.groupName === parent.name))
-      .sort((a, b) => healthOrder(a.status) - healthOrder(b.status) || (a.componentOrder ?? 0) - (b.componentOrder ?? 0) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      .sort(ordering.compareChild);
     const priority = children.length ? Math.min(...children.map((component) => healthOrder(component.status))) : healthOrder("operational");
     return { parent, children, priority };
-  }).sort((a, b) => a.priority - b.priority || a.parent.order - b.parent.order || a.parent.name.localeCompare(b.parent.name) || a.parent.id.localeCompare(b.parent.id));
+  }).sort(ordering.compareParentRows);
   for (const { parent, children } of groupedParents) {
     addGroupRows(rows, source, parent.name, children, true, showIndividualHistory);
     for (const component of children) seenServices.add(component.id);
   }
   const remaining = services.filter((component) => !seenServices.has(component.id))
-    .sort((a, b) => (a.groupOrder ?? 0) - (b.groupOrder ?? 0) || healthOrder(a.status) - healthOrder(b.status) || (a.componentOrder ?? 0) - (b.componentOrder ?? 0) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    .sort(ordering.compareRemaining);
   const groups = new Map<string, typeof remaining>();
   for (const component of remaining) {
     const name = component.groupName ?? "Services";
     groups.set(name, [...(groups.get(name) ?? []), component]);
   }
-  const orderedGroups = [...groups.entries()].sort(([nameA, a], [nameB, b]) => {
-    const priority = (components: typeof remaining) => Math.min(...components.map((component) => healthOrder(component.status)));
-    return priority(a) - priority(b) || (a[0]?.groupOrder ?? 0) - (b[0]?.groupOrder ?? 0) || nameA.localeCompare(nameB);
-  });
+  const orderedGroups = [...groups.entries()].sort(ordering.compareGroups);
   for (const [groupName, components] of orderedGroups) {
     addGroupRows(rows, source, groupName, components, components.length > 0 && (parentGroups.length > 0 || orderedGroups.length > 1 || groupName !== "Services"), showIndividualHistory);
   }
@@ -467,7 +547,7 @@ function buildCardLayout(props: CardProps): CardLayout {
   const fit = fitCardRows({ source, width, height, scale, pad, compact, services, serviceRows, eventAreaHeight, hasDetails });
   const contentY = y + s(fit.contentOffset) + s(8);
   const sourceStatusLabel = compact ? compactServiceTally(source) : serviceTally(source);
-  const statusDotRadius = Math.max(4, s(7));
+  const statusDotRadius = sourceStatusGlyphRadius(source, scale);
   const statusGap = Math.max(6, s(6));
   const statusTextX = left + statusDotRadius + statusGap;
   const statusDotX = left + statusDotRadius;
@@ -481,42 +561,45 @@ function buildCardLayout(props: CardProps): CardLayout {
     sourceStatusLabel, statusTextX, statusDotX, titleMaxChars };
 }
 
+function sourceStatusGlyphRadius(source: DashboardSource, scale: number): number {
+  return source.provider === "atlassian-statuspage" ? Math.max(7, scale * 9) : Math.max(4, scale * 7);
+}
+
 function renderFullCardHeader(layout: CardLayout): string {
   const { source, y, scale, left, health, statusDotX } = layout;
   const metrics = fullCardHeaderMetrics(layout);
-  let svg = svgProviderIdentity(left, y + scale * 70, scale, metrics.provider, truncateText(metrics.identity, Math.max(8, metrics.identityMax - metrics.provider.length - 3)));
+  let svg = svgProviderLabel(left, y + scale * 70, scale, metrics.provider);
   if (source.provider === "uptime-kuma" && source.freshness !== "fresh") return svg;
   svg += svgFreshnessBadge(metrics.stacked ? left : metrics.freshnessX, metrics.freshnessY, scale, metrics.freshnessText, freshnessColor(source));
-  svg += svgStatusLabel({ dotX: statusDotX, dotY: metrics.statusDotY, radius: Math.max(4, scale * 7), gap: Math.max(6, scale * 6), y: metrics.statusY,
+  const statusRadius = sourceStatusGlyphRadius(source, scale);
+  svg += svgStatusLabel({ dotX: statusDotX, dotY: metrics.statusDotY, radius: statusRadius, gap: Math.max(6, scale * 6), y: metrics.statusY,
     color: colors[health], fontSize: Math.max(13, scale * 16), label: layout.sourceStatusLabel, state: health });
   return svg;
 }
 
 function fullCardHeaderMetrics(layout: CardLayout) {
-  const { source, x, y, width, scale, pad, left } = layout;
+  const { source, x, y, width, scale, pad } = layout;
   const provider = source.provider === "uptime-kuma" ? "Uptime Kuma" : "Statuspage";
-  const identity = source.hostname ?? "Public status page";
   const freshnessText = freshnessLabel(source);
   const freshnessTextWidth = freshnessText.length * Math.max(scale * 9, 7.5);
   const freshnessX = x + width - pad - freshnessTextWidth - scale * 12;
-  const identityLimit = Math.floor((freshnessX - left - scale * 16) / (scale * 8.5));
-  const stacked = identityLimit < 16;
-  const identityMax = stacked ? Math.floor((width - pad * 2) / (scale * 8.5)) : identityLimit;
+  const stacked = freshnessX - (x + pad) < scale * 230;
   const freshnessY = y + scale * (stacked ? 92 : 70);
   const statusY = y + scale * (stacked ? 116 : 96);
   const statusDotY = y + scale * (stacked ? 110 : 90);
-  return { provider, identity, identityMax, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY };
+  return { provider, freshnessX, stacked, freshnessText, freshnessY, statusY, statusDotY };
 }
 
 function renderCardHeader(layout: CardLayout): string {
   const { source, x, y, width, scale, pad, left, health, compact, titleMaxChars, statusDotX, statusTextX } = layout;
   const s = (n: number) => n * scale;
-  let svg = `<text x="${left}" y="${y + (compact ? Math.max(s(25), 16) : s(42))}" fill="#f5f8fc" font-size="${compact ? Math.max(12, s(17)) : s(32)}" font-weight="700">${svgText(truncateText(source.displayName, titleMaxChars))}</text>`;
+  let svg = `<text x="${left}" y="${y + (compact ? Math.max(s(25), 16) : s(42))}" fill="#f5f8fc" font-size="${compact ? Math.max(12, s(17)) : s(32)}" font-weight="700">${svgText(truncateText(shortRegionHeading(source.displayName), titleMaxChars))}</text>`;
   if (compact) {
     const titleBaseline = y + Math.max(s(25), 16);
     if (layout.visibleEvents[0]) svg += svgCompactIncidentBadge({ x: x + width - pad - s(176), y: titleBaseline, width: s(176), scale,
       event: layout.visibleEvents[0] });
-    svg += svgStatusLabel({ dotX: statusDotX, dotY: y + Math.max(s(37), 25), radius: Math.max(4, s(7)), gap: Math.max(6, s(6)),
+    const radius = sourceStatusGlyphRadius(source, scale);
+    svg += svgStatusLabel({ dotX: statusDotX, dotY: y + Math.max(s(37), 25), radius, gap: Math.max(6, s(6)),
       y: y + Math.max(s(43), 29), color: colors[health], fontSize: Math.max(11, s(13)), label: layout.sourceStatusLabel, state: health });
     return svg;
   }
@@ -560,8 +643,9 @@ function renderServiceComponentRow(component: DashboardSource["components"][numb
     : undefined;
   return svgServiceRow({ x: left, y: rowY, right: x + width - pad, scale, textScale: layout.rowTextScale, name,
     status: presentation.status, color: presentation.color, statusMeta: presentation.statusMeta,
-    glyphState: presentation.glyphState, staleOverlay: presentation.staleOverlay, ariaLabel: presentation.ariaLabel,
-    compact, showStatus: source.provider !== "uptime-kuma", history });
+    glyphState: presentation.glyphState, glyphSize: source.provider === "atlassian-statuspage" ? Math.max(18, scale * 28) : undefined,
+    staleOverlay: presentation.staleOverlay, ariaLabel: presentation.ariaLabel,
+    compact, showStatus: source.provider !== "uptime-kuma" && presentation.status !== "Operational", history });
 }
 
 function serviceStatusPresentation(component: DashboardSource["components"][number], source: DashboardSource) {

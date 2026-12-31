@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -159,7 +159,9 @@ function syntheticRegion(id: string, provider: "uptime-kuma" | "atlassian-status
     statusDescription: "Synthetic healthy state",
     components: Array.from({ length: count }, (_, index) => ({
       id: `${id}-service-${index + 1}`,
-      name: `Synthetic service ${index + 1}`,
+      name: id === "small-west" && index === 0
+        ? "North America flight planning and dispatch coordination service with an intentionally long synthetic label"
+        : `Synthetic service ${index + 1}`,
       status: "operational",
       sampledAt: "2026-01-01T11:59:00.000Z",
       groupId: null,
@@ -189,11 +191,44 @@ function syntheticComparisonSource(id: string, provider: "uptime-kuma" | "atlass
 type WorkerRasterRuntime = { child: ChildProcess; workerURL: () => string | undefined; logs: () => string };
 const wallboardSizes = [[1920, 1080], [1280, 720], [640, 360]] as const;
 
+async function saveCapturePreview(label: string, image: Buffer): Promise<void> {
+  const directory = process.env.RIBBONFISH_CAPTURE_PREVIEW_DIR;
+  if (!directory) return;
+  await mkdir(directory, { recursive: true });
+  const safeName = label.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  await writeFile(join(directory, `${safeName}.png`), image);
+}
+
+function assertWallboardCardTextFits(sources: DashboardSource[], width: number, height: number): void {
+  const svg = dashboardSVG(sources, width, height);
+  const scale = Math.max(0.5, width / 1920);
+  const serviceRows = [...svg.matchAll(/<g role="img" data-service-row="true"[^>]*>[\s\S]*?<text x="([\d.]+)" y="([\d.]+)"[^>]*font-size="([\d.]+)"[^>]*>([\s\S]*?)<\/text>/g)].map(([, xText, yText, fontText, labelText]) => {
+    assert.ok(labelText !== undefined, `${width}x${height} service row has a visible label`);
+    const x = Number(xText);
+    const y = Number(yText);
+    const fontSize = Number(fontText);
+    const text = decodeSvgTextOnce(labelText.replace(/<[^>]+>/g, ""));
+    const estimatedRight = x + text.length * fontSize * 0.58;
+    assert.ok(x >= 0 && estimatedRight <= width, `${width}x${height} service name “${text}” stays inside the viewport`);
+    return { y, fontSize };
+  });
+  for (let index = 1; index < serviceRows.length; index++) {
+    const prior = serviceRows[index - 1]!;
+    const current = serviceRows[index]!;
+    if (current.y <= prior.y || Math.abs(current.y - prior.y) < 2 * scale) continue;
+    assert.ok(current.y - prior.y >= Math.min(prior.fontSize, current.fontSize) * 0.9,
+      `${width}x${height} service rows do not overlap vertically`);
+  }
+}
+
 async function renderCardViewports(runtime: WorkerRasterRuntime, sources: DashboardSource[]): Promise<Buffer[]> {
   const outputs: Buffer[] = [];
   for (const [width, height] of wallboardSizes) {
-    outputs.push(await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "cards" } },
-      width, height, label: "synthetic regional cards" }));
+    const output = await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "cards" } },
+      width, height, label: "synthetic regional cards" });
+    outputs.push(output);
+    await saveCapturePreview(`wallboard-healthy-${width}x${height}`, output);
+    assertWallboardCardTextFits(sources, width, height);
   }
   const kumaPair = sources.map((source) => ({ ...source, provider: "uptime-kuma" as const }));
   const kuma = await renderWorkerPNG({ ...runtime, payload: { sources: kumaPair, width: 1920, height: 1080, display: { layout: "cards" } },
@@ -240,6 +275,7 @@ async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources
   const stateCases = [
     { name: "degraded", mutate: (sources: DashboardSource[]) => { sources[0]!.components[0]!.status = "degraded"; sources[0]!.status = "degraded"; } },
     { name: "down", mutate: (sources: DashboardSource[]) => { sources[1]!.components[0]!.status = "down"; sources[1]!.status = "down"; } },
+    { name: "maintenance", mutate: (sources: DashboardSource[]) => { sources[0]!.components[0]!.status = "maintenance"; sources[0]!.status = "maintenance"; } },
     { name: "unknown", mutate: (sources: DashboardSource[]) => { sources[1]!.components[0]!.status = "unknown"; sources[1]!.status = "unknown"; } },
     { name: "stale", mutate: (sources: DashboardSource[]) => { sources[0]!.freshness = "stale"; sources[0]!.status = "stale"; for (const component of sources[0]!.components) component.status = "stale"; } },
     { name: "unavailable", mutate: (sources: DashboardSource[]) => { sources[1]!.freshness = "unavailable"; sources[1]!.status = "stale"; sources[1]!.error = "Synthetic source failure"; sources[1]!.components = []; } },
@@ -247,9 +283,13 @@ async function renderStatusVariants(runtime: WorkerRasterRuntime, healthySources
   for (const scenario of stateCases) {
     const sources = structuredClone(healthySources);
     scenario.mutate(sources);
-    const output = await renderWorkerPNG({ ...runtime, payload: { sources, width: 1280, height: 720, display: { layout: "cards" } },
-      width: 1280, height: 720, label: `${scenario.name} synthetic status` });
-    assert.notDeepEqual(output, reference, `${scenario.name} status is visible in generated Worker output`);
+    for (const [width, height] of wallboardSizes) {
+      const output = await renderWorkerPNG({ ...runtime, payload: { sources, width, height, display: { layout: "cards" } },
+        width, height, label: `${scenario.name} synthetic status` });
+      assert.notDeepEqual(output, reference, `${scenario.name} status is visible in generated Worker output at ${width}x${height}`);
+      await saveCapturePreview(`wallboard-${scenario.name}-${width}x${height}`, output);
+      assertWallboardCardTextFits(sources, width, height);
+    }
   }
   const mixed = structuredClone(healthySources);
   const region = mixed[0]!;
@@ -302,7 +342,7 @@ async function renderAdapterHistoryRasters(runtime: WorkerRasterRuntime, scenari
   return { warmup, healthy, unavailable, history };
 }
 
-test("Worker raster output is valid and renders adapter-built Kuma history at wallboard sizes", { timeout: 120_000 }, async (t) => {
+test("Worker raster output is valid and renders adapter-built Kuma history at wallboard sizes", { timeout: 240_000 }, async (t) => {
   const userConfig = await mkdtemp(join(tmpdir(), "ribbonfish-wrangler-config-"));
   const child = spawn(process.execPath, [wrangler, "dev", "--config", "wrangler.api-render-test.toml", "--local", "--ip", "127.0.0.1", "--port", "0"], {
     cwd: root,

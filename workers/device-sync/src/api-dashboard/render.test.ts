@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dashboardSVG, renderDashboardPNG } from "./render.ts";
 import { dashboardColors } from "./render-health.ts";
-import { dashboardLayoutMetrics, dashboardLayoutTokens, historyLegendMetrics, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusBadgeWidth, svgStatusDot, svgText, truncateText } from "./render-components.ts";
+import { dashboardLayoutMetrics, dashboardLayoutTokens, historyLegendMetrics, shortRegionHeading, svgCheckHistory, svgEventPanel, svgFreshnessBadge, svgGroupSummary, svgHealthOverview, svgHistoryLegend, svgMaintenanceAgenda, svgPanel, svgProviderIdentity, svgProviderLabel, svgServiceRow, svgSourceNotice, svgStatusBadge, svgStatusBadgeWidth, svgStatusDot, svgText, truncateText } from "./render-components.ts";
 import type { DashboardDisplayModel, DashboardSource } from "./model.ts";
 
 const sample: DashboardSource = { id: "source-1", provider: "uptime-kuma", displayName: "<SCRIPT>alert('x')</SCRIPT>", fetchedAt: "2026-01-01T00:00:00.000Z", freshness: "fresh", status: "operational", statusDescription: "All systems operational", incidents: [], maintenance: [], components: [
@@ -49,7 +49,7 @@ test("dashboard surfaces retain the original shared navy palette hierarchy", () 
   assert.equal(dashboardLayoutTokens.canvas, "#0b1422");
   assert.equal(dashboardLayoutTokens.panel, "#142238");
   assert.equal(dashboardLayoutTokens.raised, "#202d40");
-  assert.equal(dashboardLayoutTokens.border, "#627d9e");
+  assert.equal(dashboardLayoutTokens.border, "#566e8c");
   assert.equal(dashboardLayoutTokens.group, "#172a45");
   assert.equal(dashboardLayoutTokens.rowAlternate, "#1a2d48");
 });
@@ -231,7 +231,7 @@ test("comparison grid uses explicit IDs, stable configured order, and labelled m
   assert.doesNotMatch(svg, /Database primary[\s\S]*?Database north provider label/);
 });
 
-test("sparse explicit comparison uses readable adaptive text aligned with the status dot", () => {
+test("sparse explicit comparison uses readable adaptive text aligned with the status glyph", () => {
   const logical = ["Search", "Public API", "Identity", "Billing", "Messaging", "Notifications"];
   const sources = [
     { ...sample, id: "status-west", provider: "atlassian-statuspage" as const, displayName: "West synthetic region", components: logical.map((name, index) => ({
@@ -247,16 +247,18 @@ test("sparse explicit comparison uses readable adaptive text aligned with the st
   })) }] } };
   const svg = dashboardSVG(sources, 1920, 1080, comparison);
   const statusText = /<text[^>]*data-comparison-cell-status="true"[^>]*font-size="([\d.]+)"[^>]*>(?:Operational|Degraded|Down|Maintenance|Pending|Unknown|Stale)<\/text>/.exec(svg);
-  const statusDot = /<circle[^>]*cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"[^>]*data-comparison-status-dot="true"/.exec(svg);
+  const statusGlyph = /<g data-comparison-status-glyph="operational"><g data-health-glyph="operational" aria-hidden="true" transform="translate\(([\d.]+) ([\d.]+)\) scale\(([\d.]+)\)"/.exec(svg);
 
-  assert.ok(statusText && statusDot, "the mapped status has a marked label and dot for bound checks");
+  assert.ok(statusText && statusGlyph, "the mapped status has a marked label and shape-led glyph for bound checks");
   assert.ok(Number(statusText![1]) >= 22, `sparse 1080p comparison state text is enlarged (${statusText![1]}px)`);
   const node = svgTextMetrics(svg).find((item) => item.text === "Operational" && item.fontSize === Number(statusText![1]));
   assert.ok(node, "comparison status text geometry is available");
-  const dotCenterY = Number(statusDot![2]);
+  const glyphScale = Number(statusGlyph![3]);
+  assert.ok(glyphScale * 16 >= 24, "comparison state glyphs have a clear shape at 1080p");
+  const dotCenterY = Number(statusGlyph![2]) + 8 * glyphScale;
   const textCenterY = node!.y - node!.fontSize * 0.35;
   assert.ok(Math.abs(dotCenterY - textCenterY) <= 4,
-    `comparison status dot and text center together (${dotCenterY}px vs ${textCenterY}px)`);
+    `comparison status glyph and text center together (${dotCenterY}px vs ${textCenterY}px)`);
 });
 
 test("comparison lookup treats prototype-named source IDs as unmapped unless explicitly mapped", () => {
@@ -493,7 +495,7 @@ test("long text uses supported ASCII ellipses rather than missing font glyphs", 
   assert.doesNotMatch(svg, /…/);
 });
 
-test("small source sets use full-height cards and identify the Kuma instance and update time", () => {
+test("small source sets use full-height cards and identify provider and update time without source hosts", () => {
   const kuma: DashboardSource = {
     ...sample,
     displayName: "Operations status",
@@ -505,9 +507,50 @@ test("small source sets use full-height cards and identify the Kuma instance and
   assert.equal(cards.length, 2);
   assert.ok(Number(cards[0][3]) > 800, "two sources should use wide cards on a 1920px canvas");
   assert.ok(Number(cards[0][4]) > 700, "source cards should use the available vertical screen space");
-  assert.match(svg, /monitor-west\.example\.org/);
-  assert.match(svg, /monitor-east\.example\.org/);
+  assert.doesNotMatch(svg, /monitor-(?:west|east)\.example\.org/);
   assert.match(svg, /Checked 12:34 UTC/);
+});
+
+test("regional cards use concise headings and align service identities across regions", () => {
+  const makeRegion = (id: string, displayName: string, groupID: string, services: Array<{ name: string; status: "operational" | "down"; order: number }>): DashboardSource => ({
+    ...sample,
+    id,
+    provider: "atlassian-statuspage",
+    displayName,
+    hostname: `${id}.private.example.org`,
+    groups: [{ id: groupID, name: "Services", order: id === "west" ? 9 : 1 }],
+    components: services.map((service) => ({
+      ...sample.components[0], id: `${id}-${service.name.toLowerCase().replaceAll(" ", "-")}`,
+      name: service.name, status: service.status, groupId: groupID, groupName: "Services", componentOrder: service.order,
+    })),
+  });
+  const west = makeRegion("west", "Status Page West Europe & UK", "west-services", [
+    { name: "OData", status: "down", order: 0 }, { name: "Crew swap", status: "operational", order: 1 },
+  ]);
+  const north = makeRegion("north", "Status Page North America", "north-services", [
+    { name: "Crew swap", status: "down", order: 0 }, { name: "OData", status: "operational", order: 1 },
+  ]);
+  const svg = dashboardSVG([west, north], 1920, 1080);
+  const textNodes = svgTextMetrics(svg);
+  const cards = sourceCardRects(svg);
+  const cardFor = (index: number) => ({ left: Number(cards[index]![1]), right: Number(cards[index]![1]) + Number(cards[index]![3]) });
+  const rowY = (name: string, card: ReturnType<typeof cardFor>) => textNodes.find((node) => node.text === name && node.x >= card.left && node.x < card.right)?.y;
+  const westCard = cardFor(0);
+  const northCard = cardFor(1);
+
+  assert.match(svg, />West Europe &amp; UK<\/text>/);
+  assert.match(svg, />North America<\/text>/);
+  assert.doesNotMatch(svg, /private\.example\.org|Status Page (?:West|North)/);
+  assert.equal(rowY("Crew swap", westCard), rowY("Crew swap", northCard), "the same service identity stays on the same row in both regions");
+  assert.equal(rowY("OData", westCard), rowY("OData", northCard), "the same service identity stays on the same row in both regions");
+  assert.ok(rowY("Crew swap", westCard)! < rowY("OData", westCard)!, "service rows use the same stable name order in each region");
+  const serviceRows = [...svg.matchAll(/<g role="img" data-service-row="true" data-service-state="([^"]+)" data-service-status="([^"]*)"/g)];
+  assert.equal(serviceRows.length, 4);
+  assert.equal(serviceRows.filter(([, state]) => state === "operational").length, 2);
+  assert.ok(serviceRows.filter(([, state]) => state === "operational").every(([, , status]) => status === ""), "healthy service glyphs do not repeat the word Operational on every row");
+  assert.ok(serviceRows.filter(([, state]) => state === "down").every(([, , status]) => status === "Down"), "exception rows keep an explicit status label");
+  const downGlyph = svg.match(/data-service-row="true" data-service-state="down"[\s\S]*?<g data-health-glyph="down" aria-hidden="true" transform="translate\([\d.]+ [\d.]+\) scale\(([\d.]+)\)"/);
+  assert.ok(downGlyph && Number(downGlyph[1]) * 16 >= 24, "service status glyphs have a clear shape at 1080p");
 });
 
 test("dense 720p layouts keep cards readable and center the final partial row", () => {
@@ -540,7 +583,7 @@ test("source health badges do not squeeze longer card titles", () => {
   assert.match(svg, />1\/2 operational · 1 unknown<\/text>/);
 });
 
-test("narrow source cards put freshness on its own line so hostnames remain readable", () => {
+test("narrow source cards keep freshness visible without showing source hosts", () => {
   const sources = Array.from({ length: 4 }, (_, index) => ({
     ...sample,
     id: `source-${index}`,
@@ -548,7 +591,8 @@ test("narrow source cards put freshness on its own line so hostnames remain read
     hostname: `monitor-${index + 1}.example.org`,
   }));
   const svg = dashboardSVG(sources);
-  for (const source of sources) assert.match(svg, new RegExp(source.hostname!.replaceAll(".", "\\.")));
+  for (const source of sources) assert.doesNotMatch(svg, new RegExp(source.hostname!.replaceAll(".", "\\.")));
+  assert.match(svg, /Checked 00:00 UTC/);
 });
 
 test("shared SVG primitives escape text and render status panels, dots, and badges", () => {
@@ -561,6 +605,10 @@ test("shared SVG primitives escape text and render status panels, dots, and badg
   assert.match(svgHealthOverview(10, 20, 1000, 1, [{ label: "Operational", count: 2, color: "#20c997" }, { label: "Down", count: 1, color: "#ff647c" }]), />2 Operational<\/text>/);
   assert.match(svgHealthOverview(10, 20, 1000, 1, [{ label: '<img onerror="x">', count: 1, color: "#20c997" }]), /&lt;img onerror=&quot;x&quot;&gt;/);
   assert.match(svgProviderIdentity(10, 20, 1, "Uptime Kuma", "status.example.com"), /Uptime Kuma<\/tspan><tspan> \| status\.example\.com/);
+  assert.match(svgProviderLabel(10, 20, 1, "Uptime Kuma"), />Uptime Kuma<\/text>/);
+  assert.equal(shortRegionHeading("Status Page West Europe & UK"), "West Europe & UK");
+  assert.equal(shortRegionHeading("  Statuspage: North   America  "), "North America");
+  assert.equal(shortRegionHeading("North America"), "North America");
   assert.doesNotMatch(svgProviderIdentity(10, 20, 1, "Uptime Kuma", "<SCRIPT>alert(1)</SCRIPT>"), /<\/?script\b/i);
   assert.match(svgServiceRow({ x: 10, y: 30, right: 600, scale: 1, name: "API <edge>", status: "Down", color: "#ff647c" }), /API &lt;edge&gt;/);
   const summary = svgGroupSummary({ x: 10, y: 30, right: 600, scale: 1, label: "more operational", count: 2, history: ["operational", "down"] });
@@ -644,7 +692,8 @@ test("large healthy Uptime Kuma groups list representative monitors and summariz
   assert.match(svg, /16 more operational/);
   assert.match(svg, /History key/, "the key also explains an empty group history strip");
   assert.doesNotMatch(svg, /Service 16|99 ms/);
-  assert.match(svg, /<tspan fill="#f5f8fc" font-weight="700">Uptime Kuma<\/tspan><tspan> \|/);
+  assert.match(svg, />Uptime Kuma<\/text>/);
+  assert.doesNotMatch(svg, /monitor-[\w.-]+/);
 });
 
 test("Uptime Kuma history bars include checks from all monitors in a large group", () => {
@@ -1428,7 +1477,8 @@ test("maintenance-free office cards keep service rows compact instead of stretch
   const baselines = labels.map((label) => Number(svg.match(new RegExp(`<text x="[^\"]+" y="([\\d.]+)"[^>]*>${label}</text>`))?.[1]));
 
   assert.ok(baselines.every(Number.isFinite));
-  assert.ok(baselines.slice(1).every((baseline, index) => baseline - baselines[index] <= 56), `sparse service row gaps should stay bounded: ${baselines}`);
+  const orderedBaselines = baselines.toSorted((first, second) => first - second);
+  assert.ok(orderedBaselines.slice(1).every((baseline, index) => baseline - orderedBaselines[index] <= 56), `sparse service row gaps should stay bounded: ${orderedBaselines}`);
   assert.ok(Number(svg.match(/<text x="[\d.]+" y="[\d.]+" fill="#f4f7fa" font-size="([\d.]+)">Flight search<\/text>/)?.[1]) > 13,
     "sparse 720p service names grow above their dense baseline");
   assert.doesNotMatch(svg, /Scheduled maintenance/);
@@ -1447,11 +1497,11 @@ test("healthy Statuspage groups show service names when they fit", () => {
   };
   const svg = dashboardSVG([source]);
   assert.match(svg, /Online check-in/);
-  assert.match(svg, />Operational<\/text>/);
+  assert.match(svg, /data-service-state="operational" data-service-status=""/);
   assert.match(svg, /Booking/);
 });
 
-test("dense Statuspage cards prioritize affected services and account for healthy overflow", () => {
+test("dense Statuspage cards keep stable service order and account for healthy overflow", () => {
   const source: DashboardSource = {
     ...sample,
     provider: "atlassian-statuspage",
@@ -1462,9 +1512,11 @@ test("dense Statuspage cards prioritize affected services and account for health
     ],
   };
   const svg = dashboardSVG([source], 1280, 720);
-  assert.ok(svg.indexOf("Service 51") < svg.indexOf("Service 1"), "the affected component should appear first");
-  assert.match(svg, />\d+ more operational<\/text>/);
-  assert.match(svg, /Service 7/);
+  const visibleServices = [...svg.matchAll(/data-service-row="true" data-service-state="[^"]+" data-service-status="[^"]*"[^>]*>[\s\S]*?<text x="[^"]+" y="[^"]+" fill="#f4f7fa" font-size="[\d.]+"[^>]*>(Service \d+)<\/text>/g)].map(([, name]) => name);
+  assert.equal(visibleServices[0], "Service 1", "stable service identity order does not change with health state");
+  assert.ok(visibleServices.includes("Service 3"), "the stable ordering keeps a representative service visible");
+  assert.match(svg, /services omitted/);
+  assert.match(svg, /1 down/);
   assert.doesNotMatch(svg, /Service 48/);
 });
 
